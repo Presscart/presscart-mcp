@@ -180,6 +180,8 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
   const serverCard = createServerCardHandler(config.mcpServerUrl);
   app.get(`/mcp${SERVER_CARD_PATH_SUFFIX}`, serverCard);
   app.options(`/mcp${SERVER_CARD_PATH_SUFFIX}`, serverCard);
+  app.get("/.well-known/mcp/server-card.json", serverCard);
+  app.options("/.well-known/mcp/server-card.json", serverCard);
 
   // app.use('/mcp') also matches every /mcp/<profile> path.
   app.use('/mcp', applyMcpCorsHeaders(allowedOrigins));

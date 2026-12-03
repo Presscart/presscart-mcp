@@ -378,6 +378,18 @@ test('serves the MCP Server Card publicly at /mcp/server-card, with caching and 
   assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
 });
 
+test('also serves the MCP Server Card at /.well-known/mcp/server-card.json with open CORS', async () => {
+  const { base } = await start(baseConfig({ oauth: oauthConfig() }));
+  const response = await fetch(`${base}/.well-known/mcp/server-card.json`, {
+    headers: { accept: 'application/mcp-server-card+json', origin: 'https://not-allowed.example' },
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type') ?? '', /^application\/mcp-server-card\+json/);
+  assert.equal(response.headers.get('access-control-allow-origin'), '*');
+  const card = (await response.json()) as { name: string };
+  assert.equal(card.name, 'com.presscart/presscart');
+});
+
 test('the Server Card route does not open the MCP endpoint itself', async () => {
   const { base } = await start(baseConfig({ oauth: oauthConfig() }));
   const response = await sendMcp(base, '/mcp', { method: 'POST', body: initializeRequest() });
