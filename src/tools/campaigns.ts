@@ -12,6 +12,7 @@ import {
   getArticleLiveUrl,
   omitInternalArticleUrls,
 } from '../utils/article-urls.js';
+import { formatServerError } from '../utils/errors.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
 import {
@@ -240,7 +241,11 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
       const [campaignId] = parsed.data.campaign_ids;
       const articleQueue = await readCampaignArticleQueue(api, input.team_slug, campaignId);
       return jsonResult(
-        buildAddOrderItemsToCampaignResult({ campaign_id: campaignId }, articleQueue)
+        buildAddOrderItemsToCampaignResult({ campaign_id: campaignId }, articleQueue, {
+          teamSlug: input.team_slug,
+          profileId: input.profile_id,
+          campaignId,
+        })
       );
     }
   );
@@ -309,12 +314,17 @@ type OrderLineItemsResponse = z.infer<typeof orderLineItemsResponseSchema>;
 export function collectPendingBaseOrderItemIds(
   order: OrderLineItemsResponse | null | undefined
 ): string[] {
+  const seen = new Set<string>();
   const ids: string[] = [];
   for (const lineItem of order?.line_items ?? []) {
     for (const item of lineItem?.order_items ?? []) {
       if (typeof item?.id !== 'string' || item.campaign_id) continue;
+      const id = item.id.trim();
+      if (id.length === 0) continue;
       if ((item.is_add_on ?? lineItem?.is_add_on) === true) continue;
-      ids.push(item.id);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
     }
   }
   return ids;
@@ -425,14 +435,15 @@ async function readCampaignArticleQueue(
   } catch (error) {
     return {
       available: false,
-      reason: error instanceof Error ? error.message : 'Unable to load campaign articles.',
+      reason: formatServerError(error),
     };
   }
 }
 
 export function buildAddOrderItemsToCampaignResult(
   response: AddedCampaign,
-  articleQueue: ArticleQueueResult
+  articleQueue: ArticleQueueResult,
+  urlContext?: CampaignArticleUrlContext
 ) {
   if (!articleQueue.available) {
     return {
@@ -448,7 +459,7 @@ export function buildAddOrderItemsToCampaignResult(
     };
   }
 
-  const summary = buildArticleQueueSummary(articleQueue);
+  const summary = buildArticleQueueSummary(articleQueue, urlContext);
 
   return {
     campaign_id: response.campaign_id,
@@ -592,12 +603,16 @@ function buildCampaignArticlePageUrlIfPossible(
 ) {
   if (!article.id || !urlContext?.profileId) return null;
 
-  return buildCampaignArticlePageUrl({
-    teamSlug: urlContext.teamSlug,
-    profileId: urlContext.profileId,
-    campaignId: urlContext.campaignId,
-    articleId: article.id,
-  });
+  try {
+    return buildCampaignArticlePageUrl({
+      teamSlug: urlContext.teamSlug,
+      profileId: urlContext.profileId,
+      campaignId: urlContext.campaignId,
+      articleId: article.id,
+    });
+  } catch {
+    return null;
+  }
 }
 
 function isString(value: string | null | undefined): value is string {

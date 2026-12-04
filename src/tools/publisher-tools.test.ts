@@ -6,10 +6,11 @@ process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 delete process.env.PRESSCART_APP_URL;
 
 const { createPresscartMcpServer } = await import('../server.js');
-const { connectInMemoryClient, jsonResponse, readTextContent } = await import(
+const { connectInMemoryClient, jsonResponse, readTextContent, withStubbedFetch } = await import(
   '../directory/mcp-client.fixtures.js'
 );
 const { callTool, getJsonBody } = await import('../directory/mcp-tool-call.fixtures.js');
+const { createPresscartResponseCache } = await import('../utils/ttl-cache.js');
 
 const TEAM_SLUG = 'acme-media';
 const TEAM_ID = '0f9c2a52-1d7b-4c55-9b0e-3f4f6c1a2b3c';
@@ -378,6 +379,10 @@ test('get_publisher_agreement_status stays unsigned when the team has no recorde
 for (const [label, value] of [
   ['an empty string', ''],
   ['whitespace', '   '],
+  ['non-date string false', 'false'],
+  ['non-date string pending', 'pending'],
+  ['numeric string 0', '0'],
+  ['numeric string 1', '1'],
   ['false', false],
   ['an object', { at: '2026-09-15' }],
   ['null', null],
@@ -504,4 +509,71 @@ test('create_order description warns about the card fee and the credit rule', as
   assert.match(description, /DUPLICATE_CREDIT_ORDER/);
   assert.match(description, /order_id and reference_number/);
   assert.match(description, /If a call times out/);
+});
+
+test('products location and product-type tools reuse responseCache per credential without cross-tenant bleed', async () => {
+  const responseCache = createPresscartResponseCache();
+  let currentToken = 'tenant-a-token';
+
+  const server = createPresscartMcpServer({
+    responseCache,
+    getSessionAuthInfo: () => ({
+      token: currentToken,
+      extra: { source: 'api_token', presscart_api_token: currentToken },
+    }),
+  });
+  const { client, close } = await connectInMemoryClient(server);
+
+  try {
+    await withStubbedFetch(
+      call => {
+        if (call.url.pathname === '/product-types') {
+          return jsonResponse({ records: [{ id: currentToken }] });
+        }
+        return jsonResponse({
+          countries: [`country-${currentToken}`],
+          states: [`state-${currentToken}`],
+          cities: [`city-${currentToken}`],
+        });
+      },
+      async calls => {
+        // First list_countries populates cache; list_states & list_cities with no filter reuse it
+        const countriesA = await client.callTool({
+          name: 'list_countries',
+          arguments: { team_slug: TEAM_SLUG },
+        });
+        const statesA = await client.callTool({
+          name: 'list_states',
+          arguments: { team_slug: TEAM_SLUG },
+        });
+        const citiesA = await client.callTool({
+          name: 'list_cities',
+          arguments: { team_slug: TEAM_SLUG },
+        });
+        assert.equal(calls.length, 1);
+        assert.deepEqual(countriesA.structuredContent, { countries: ['country-tenant-a-token'] });
+        assert.deepEqual(statesA.structuredContent, { states: ['state-tenant-a-token'] });
+        assert.deepEqual(citiesA.structuredContent, { cities: ['city-tenant-a-token'] });
+
+        // Product types cache hit for tenant A
+        await client.callTool({ name: 'list_product_types', arguments: {} });
+        const ptA2 = await client.callTool({ name: 'list_product_types', arguments: {} });
+        assert.equal(calls.length, 2);
+        assert.deepEqual(ptA2.structuredContent, { records: [{ id: 'tenant-a-token' }] });
+
+        // Tenant B gets isolated cache entries and never sees Tenant A's data
+        currentToken = 'tenant-b-token';
+        const countriesB = await client.callTool({
+          name: 'list_countries',
+          arguments: { team_slug: TEAM_SLUG },
+        });
+        const ptB = await client.callTool({ name: 'list_product_types', arguments: {} });
+        assert.equal(calls.length, 4);
+        assert.deepEqual(countriesB.structuredContent, { countries: ['country-tenant-b-token'] });
+        assert.deepEqual(ptB.structuredContent, { records: [{ id: 'tenant-b-token' }] });
+      }
+    );
+  } finally {
+    await close();
+  }
 });

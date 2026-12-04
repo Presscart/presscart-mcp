@@ -33,16 +33,20 @@ export class PresscartApiError extends Error {
 }
 
 export class PresscartApiClient {
+  private readonly normalizedBaseUrl: string;
+  private readonly baseOrigin: string;
   private readonly credential: {
     bearerToken: string;
     oauthGrantId?: string;
   };
 
   constructor(
-    private readonly baseUrl: string,
+    baseUrl: string,
     credential: PresscartApiCredential,
     private readonly requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
   ) {
+    this.normalizedBaseUrl = ensureTrailingSlash(baseUrl);
+    this.baseOrigin = new URL(this.normalizedBaseUrl).origin;
     this.credential =
       typeof credential === 'string'
         ? { bearerToken: credential }
@@ -110,7 +114,10 @@ export class PresscartApiClient {
     init: RequestInit,
     query?: Record<string, QueryValue>
   ): Promise<T> {
-    const url = new URL(path, ensureTrailingSlash(this.baseUrl));
+    const url = new URL(path, this.normalizedBaseUrl);
+    if (url.origin !== this.baseOrigin) {
+      throw new Error('Refusing Presscart API request outside configured base origin.');
+    }
 
     if (query) {
       for (const [key, value] of Object.entries(query)) {
@@ -120,6 +127,7 @@ export class PresscartApiClient {
     }
 
     let response: Response;
+    let text: string;
     try {
       response = await fetch(url, {
         ...init,
@@ -135,6 +143,7 @@ export class PresscartApiClient {
             : {}),
         },
       });
+      text = await response.text();
     } catch (error) {
       if (isTimeoutError(error)) {
         throw new PresscartApiError('Presscart API request timed out', 504, null);
@@ -143,7 +152,6 @@ export class PresscartApiClient {
       throw error;
     }
 
-    const text = await response.text();
     const body = tryParseJson(text);
 
     if (!response.ok) {
@@ -173,8 +181,23 @@ const MAX_INVALID_FIELDS = 5;
 const MAX_ERROR_REASON_LENGTH = 300;
 const FIELD_NAME_PATTERN = /^[A-Za-z0-9_]{1,64}$/;
 const ERROR_CODE_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
-const SENSITIVE_ERROR_TEXT =
-  /(authorization\s*[:=]|bearer\s+[a-z0-9._\-]+|sk_(live|test)_[a-z0-9]+|eyj[a-z0-9_-]{20,}\.[a-z0-9_-]+\.|postgres(ql)?:\/\/|password\s*[:=]|api[_-]?key\s*[:=]|x-presscart-)/i;
+const SENSITIVE_ERROR_TEXT = new RegExp(
+  [
+    'eyj[a-z0-9_-]{10,}\\.[a-z0-9_-]+\\.',
+    '\\bpc_[a-z0-9_-]{4,}',
+    '\\b(?:sk|rk|pk)_(?:live|test)_[a-z0-9]+',
+    '\\bwhsec_[a-z0-9_-]+',
+    '\\bsb_secret_[a-z0-9_-]+',
+    '\\bsbp_[a-z0-9_-]+',
+    '\\bsk-[a-z0-9_-]{16,}',
+    '\\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\\+srv)?|rediss?|amqps?):\\/\\/',
+    '(?:authorization|password|passwd|secret|client_secret|access_token|refresh_token|api[_-]?key|x-amz-signature)\\s*[:=]',
+    '[?&](?:token|secret|signature|access_token|api_key)=',
+    'x-presscart-',
+    'bearer\\s+[a-z0-9._\\-]+',
+  ].join('|'),
+  'i'
+);
 
 function getClientErrorReason(status: number, body: unknown): string {
   if (status !== 400 && status !== 409) return '';

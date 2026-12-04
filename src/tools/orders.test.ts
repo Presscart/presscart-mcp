@@ -3,7 +3,7 @@ import test from 'node:test';
 
 process.env.PRESSCART_API_URL = 'https://api.presscart.test';
 
-const { registerOrderTools } = await import('./orders.js');
+const { isCheckoutPaymentDue, registerOrderTools } = await import('./orders.js');
 
 const ids = {
   orderId: '0f9f6c55-4f8c-4c55-9a0a-3a7c1b2d4e5f',
@@ -180,6 +180,65 @@ test('create_order omits checkout_link when total is a zero numeric string', asy
       assert.equal(collectKeys(order).has('checkout_link'), false, `total ${total} should hide checkout_link`);
       assert.equal(order.total, total);
     }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('isCheckoutPaymentDue treats settled statuses and currency-prefixed zero totals as not due', () => {
+  for (const status of [' paid ', 'PAID', 'succeeded', 'REFUNDED', 'cancelled', 'CANCELED', 'void']) {
+    assert.equal(
+      isCheckoutPaymentDue({ payment_status: status, total: 100 }),
+      false,
+      `status ${status} should not be due`
+    );
+  }
+
+  for (const total of [0, -5, '0', '0.00', '$0', '$0.00', '$ 0.00', '-$0.00', '$-5.00']) {
+    assert.equal(
+      isCheckoutPaymentDue({ payment_status: 'requires_payment_method', total }),
+      false,
+      `total ${String(total)} should not be due`
+    );
+  }
+
+  assert.equal(isCheckoutPaymentDue({ payment_status: 'requires_payment_method', total: '$100.00' }), true);
+  assert.equal(isCheckoutPaymentDue({ payment_status: 'requires_payment_method', total: 250 }), true);
+  assert.equal(isCheckoutPaymentDue(null), false);
+});
+
+test('create_order keeps top-level checkout_link but strips nested checkout_link when payment is due', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    jsonResponse({
+      ...apiOrder(),
+      line_items: [
+        {
+          id: 'line-item-1',
+          product_id: ids.productId,
+          quantity: 1,
+          price: 3800,
+          checkout_link: 'https://app.presscart.com/orders/checkout/NESTED',
+        },
+      ],
+    })) as typeof fetch;
+
+  try {
+    const result = await registerTools()
+      .get('create_order')
+      ?.handler(
+        {
+          team_slug: 'raintech',
+          profile_id: ids.profileId,
+          line_items: [{ product_id: ids.productId, quantity: 1, is_add_on: false }],
+        },
+        apiTokenExtra()
+      );
+
+    const order = toolOutput(result);
+    assert.equal(order.checkout_link, checkoutLink);
+    const [lineItem] = order.line_items as Array<Record<string, unknown>>;
+    assert.equal('checkout_link' in lineItem, false);
   } finally {
     globalThis.fetch = originalFetch;
   }

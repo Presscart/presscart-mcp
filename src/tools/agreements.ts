@@ -84,9 +84,13 @@ async function readTeamAgreementSignedAt(
   teamId: string
 ): Promise<TeamSignatureRead> {
   try {
-    const team: unknown = await api.get<unknown>(`/teams/${teamId}`);
+    const team: unknown = await api.get<unknown>(`/teams/${encodeURIComponent(teamId)}`);
     const value = isRecord(team) ? team.agreement_signed_at : undefined;
-    const signedAt = typeof value === 'string' && value.trim() !== '' ? value : null;
+    const trimmed = typeof value === 'string' ? value.trim() : '';
+    const signedAt =
+      trimmed.length > 0 && !/^\d+$/.test(trimmed) && !Number.isNaN(Date.parse(trimmed))
+        ? trimmed
+        : null;
     return { checked: true, signedAt };
   } catch (error) {
     // Any API failure (including 401/403) means we cannot tell; never turn that into "unsigned".
