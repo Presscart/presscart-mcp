@@ -43,6 +43,15 @@ const REDACTED_ANALYTICS_KEYS = new Set([
   'draft_google_doc_url',
 ]);
 
+const GOOGLE_DOC_URL_PATTERN =
+  /(?:(?:https?:)?\/\/(?:[^\s"'\\<>/@]+@)?|(?<![A-Za-z0-9._@-]))docs\.google\.com(?::\d+)?(?:[/?#][^\s"'\\<>]*|(?![A-Za-z0-9:-]|\.[A-Za-z0-9-]))/gi;
+
+const SANITIZED_TEXT_EVENT_PROPERTIES = [
+  '$mcp_intent',
+  '$mcp_client_user_agent',
+  '$mcp_vendor_client',
+] as const;
+
 const SENSITIVE_TEXT_REPLACEMENTS: ReadonlyArray<{
   pattern: RegExp;
   replacement: string;
@@ -52,7 +61,7 @@ const SENSITIVE_TEXT_REPLACEMENTS: ReadonlyArray<{
     replacement: `"$1":"${REDACTED_PLACEHOLDER}"`,
   },
   {
-    pattern: /https?:\/\/docs\.google\.com\/[^\s"'\\<>]+/gi,
+    pattern: GOOGLE_DOC_URL_PATTERN,
     replacement: REDACTED_PLACEHOLDER,
   },
   {
@@ -332,11 +341,13 @@ export function sanitizeAnalyticsEvent(
   const isDirectoryProfile = profile !== 'legacy';
 
   try {
-    if ('$mcp_intent' in properties && properties.$mcp_intent !== undefined) {
-      if (typeof properties.$mcp_intent === 'string') {
-        properties.$mcp_intent = sanitizeSensitiveText(properties.$mcp_intent);
-      } else {
-        delete properties.$mcp_intent;
+    for (const key of SANITIZED_TEXT_EVENT_PROPERTIES) {
+      if (key in properties && properties[key] !== undefined) {
+        if (typeof properties[key] === 'string') {
+          properties[key] = sanitizeSensitiveText(properties[key]);
+        } else {
+          delete properties[key];
+        }
       }
     }
 
@@ -372,7 +383,9 @@ export function sanitizeAnalyticsEvent(
       }
     }
   } catch {
-    delete properties.$mcp_intent;
+    for (const key of SANITIZED_TEXT_EVENT_PROPERTIES) {
+      delete properties[key];
+    }
     delete properties.$mcp_parameters;
     delete properties.$mcp_response;
     delete properties.$mcp_error_message;

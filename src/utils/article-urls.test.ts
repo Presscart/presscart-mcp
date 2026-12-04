@@ -82,6 +82,8 @@ test('getArticleLiveUrl returns only clean http(s) URLs without userinfo or cont
     'javascript:alert(1)',
     'data:text/html,<script>alert(1)</script>',
     'file:///etc/passwd',
+    'https:publication.example/story',
+    'http:publication.example/story',
     '/relative/path',
     '//evil.example/path',
     'https://user:pass@publisher.example/story',

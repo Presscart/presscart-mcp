@@ -19,8 +19,26 @@ type CachedToolsListResult = {
   [key: string]: unknown;
 };
 
+type RegisteredToolSnapshot = {
+  name: string;
+  title: unknown;
+  description: unknown;
+  inputSchema: unknown;
+  outputSchema: unknown;
+  annotations: unknown;
+  execution: unknown;
+  meta: unknown;
+  enabled: unknown;
+};
+
+type CachedToolMetadata = {
+  name: string;
+  title: unknown;
+  description: unknown;
+};
+
 type CachedToolsListEntry = {
-  toolNames: ReadonlyArray<string>;
+  toolMetadata: ReadonlyArray<CachedToolMetadata>;
   result: CachedToolsListResult;
 };
 
@@ -81,21 +99,21 @@ export function createDirectoryMcpServer(
 function cacheStaticToolsList(server: McpServer, cacheKey: string) {
   const handlers = getRequestHandlers(server);
   const originalHandler = handlers?.get('tools/list');
-  const baselineToolNames = getRegisteredToolNames(server);
-  if (!handlers || !originalHandler || !baselineToolNames) return;
+  const baselineSnapshot = getRegisteredToolSnapshots(server);
+  if (!handlers || !originalHandler || !baselineSnapshot) return;
 
   handlers.set('tools/list', async (request, extra) => {
     if (hasCursor(request)) {
       return originalHandler(request, extra);
     }
 
-    const currentToolNames = getRegisteredToolNames(server);
-    if (!currentToolNames || !sameStringList(currentToolNames, baselineToolNames)) {
+    const currentSnapshot = getRegisteredToolSnapshots(server);
+    if (!currentSnapshot || !sameToolSnapshots(currentSnapshot, baselineSnapshot)) {
       return originalHandler(request, extra);
     }
 
     let cached = staticToolsListCache.get(cacheKey);
-    if (cached && !sameStringList(cached.toolNames, currentToolNames)) {
+    if (cached && !sameToolMetadata(cached.toolMetadata, currentSnapshot)) {
       return originalHandler(request, extra);
     }
 
@@ -105,7 +123,11 @@ function cacheStaticToolsList(server: McpServer, cacheKey: string) {
         return result;
       }
       cached = {
-        toolNames: currentToolNames,
+        toolMetadata: currentSnapshot.map(({ name, title, description }) => ({
+          name,
+          title,
+          description,
+        })),
         result,
       };
       staticToolsListCache.set(cacheKey, cached);
@@ -115,26 +137,79 @@ function cacheStaticToolsList(server: McpServer, cacheKey: string) {
   });
 }
 
-function getRegisteredToolNames(server: McpServer): string[] | undefined {
+function getRegisteredToolSnapshots(server: McpServer): RegisteredToolSnapshot[] | undefined {
   const registeredTools = (
     server as unknown as { _registeredTools?: Record<string, unknown> }
   )._registeredTools;
   if (!isRecord(registeredTools)) {
     return undefined;
   }
-  const names: string[] = [];
-  for (const key of Object.keys(registeredTools)) {
-    const entry = registeredTools[key];
-    if (isRecord(entry) && entry.enabled === false) continue;
-    names.push(key);
+  const snapshots: RegisteredToolSnapshot[] = [];
+  for (const name of Object.keys(registeredTools)) {
+    const entry = registeredTools[name];
+    if (!isRecord(entry)) {
+      return undefined;
+    }
+    if (entry.enabled === false) continue;
+    snapshots.push({
+      name,
+      title: entry.title,
+      description: entry.description,
+      inputSchema: entry.inputSchema,
+      outputSchema: entry.outputSchema,
+      annotations: entry.annotations,
+      execution: entry.execution,
+      meta: entry._meta,
+      enabled: entry.enabled,
+    });
   }
-  return names;
+  return snapshots;
 }
 
-function sameStringList(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
+function sameToolSnapshots(
+  a: ReadonlyArray<RegisteredToolSnapshot>,
+  b: ReadonlyArray<RegisteredToolSnapshot>,
+): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
+    const left = a[i];
+    const right = b[i];
+    if (
+      !left ||
+      !right ||
+      left.name !== right.name ||
+      left.title !== right.title ||
+      left.description !== right.description ||
+      left.inputSchema !== right.inputSchema ||
+      left.outputSchema !== right.outputSchema ||
+      left.annotations !== right.annotations ||
+      left.execution !== right.execution ||
+      left.meta !== right.meta ||
+      left.enabled !== right.enabled
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameToolMetadata(
+  a: ReadonlyArray<CachedToolMetadata>,
+  b: ReadonlyArray<RegisteredToolSnapshot>,
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i];
+    const right = b[i];
+    if (
+      !left ||
+      !right ||
+      left.name !== right.name ||
+      left.title !== right.title ||
+      left.description !== right.description
+    ) {
+      return false;
+    }
   }
   return true;
 }

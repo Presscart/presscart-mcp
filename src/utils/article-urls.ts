@@ -7,6 +7,7 @@ const OMITTED_ARTICLE_URL_FIELDS = new Set([
 ]);
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+const HTTP_URL_PREFIX_PATTERN = /^https?:\/\//i;
 const SAFE_UNRESERVED_SEGMENT = /^[A-Za-z0-9_~-]+$/;
 const ENCODED_SEGMENT_PATTERN = /^(?:[A-Za-z0-9\-_.!~*'()]|%[0-9A-Fa-f]{2})+$/;
 const GOOGLE_DOC_URL_LIKE_PATTERN = /^(?:https?:\/\/|\/\/|docs\.google\.com(?:\/|\?|#|$))/i;
@@ -150,7 +151,7 @@ export function getArticleLiveUrl(article: Record<string, unknown>) {
   if (typeof liveUrl !== 'string' || CONTROL_CHAR_PATTERN.test(liveUrl)) return null;
 
   const trimmed = liveUrl.trim();
-  if (!trimmed) return null;
+  if (!trimmed || !HTTP_URL_PREFIX_PATTERN.test(trimmed)) return null;
 
   try {
     const parsed = new URL(trimmed);

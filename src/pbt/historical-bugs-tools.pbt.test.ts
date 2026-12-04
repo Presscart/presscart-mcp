@@ -485,6 +485,9 @@ test('PBT [c5f11a5] agreements.ts: click-through 1-call fast path, valid ISO dat
       'not-a-date',
       'not signed 1',
       'signed maybe 2026',
+      '2026-02-31T00:00:00Z',
+      '2026-02-29',
+      '2026-04-31T00:00:00Z',
       null,
       undefined,
     ),
@@ -582,6 +585,30 @@ test('PBT [c5f11a5] agreements.ts: click-through 1-call fast path, valid ISO dat
     ),
     { numRuns: 30 },
   );
+
+  // Explicit deterministic checks for impossible calendar dates vs valid leap day
+  for (const [value, accepted] of [
+    ['2026-02-31T00:00:00Z', false],
+    ['2026-02-29', false],
+    ['2024-02-29T00:00:00Z', true],
+  ] as const) {
+    const outcome = await callMcpTool(
+      'get_publisher_agreement_status',
+      { team_id: TEAM_ID },
+      call =>
+        call.url.pathname.startsWith('/agreements/')
+          ? jsonResponse({
+              template: { name: 'Publisher Agreement' },
+              is_accepted: false,
+              acceptance: null,
+            })
+          : jsonResponse({ id: TEAM_ID, agreement_signed_at: value }),
+    );
+    assert.equal(outcome.isError, false);
+    assert.equal(outcome.parsed?.is_accepted, accepted, `agreement_signed_at=${value}`);
+    assert.equal(outcome.parsed?.signed_at, accepted ? value : null);
+    assert.equal(outcome.parsed?.signature_check, 'complete');
+  }
 });
 
 // ============================================================================

@@ -384,6 +384,9 @@ for (const [label, value] of [
   ['prose with year', 'signed maybe 2026'],
   ['numeric string 0', '0'],
   ['numeric string 1', '1'],
+  ['impossible date 2026-02-31', '2026-02-31T00:00:00Z'],
+  ['non-leap Feb 29', '2026-02-29'],
+  ['impossible date 2026-04-31', '2026-04-31T00:00:00Z'],
   ['false', false],
   ['an object', { at: '2026-09-15' }],
   ['null', null],
@@ -407,6 +410,23 @@ for (const [label, value] of [
     assert.equal(result.structuredContent?.signature_check, 'complete');
   });
 }
+
+test('get_publisher_agreement_status accepts a valid leap-day agreement_signed_at timestamp', async () => {
+  const { result } = await callTool(
+    'get_publisher_agreement_status',
+    { team_id: TEAM_ID },
+    call =>
+      call.url.pathname === `/teams/${TEAM_ID}`
+        ? jsonResponse({ id: TEAM_ID, agreement_signed_at: '2024-02-29T00:00:00Z' })
+        : jsonResponse(unsignedAgreement)
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.equal(result.structuredContent?.is_accepted, true);
+  assert.equal(result.structuredContent?.signed_at, '2024-02-29T00:00:00Z');
+  assert.equal(result.structuredContent?.signed_via, 'recorded_by_presscart');
+  assert.equal(result.structuredContent?.signature_check, 'complete');
+});
 
 for (const status of [403, 500]) {
   test(`get_publisher_agreement_status does not call the team unsigned when the team read returns ${status}`, async () => {

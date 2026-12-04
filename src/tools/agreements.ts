@@ -15,7 +15,7 @@ import { readOnlyTool } from './metadata.js';
 
 const PUBLISHER_AGREEMENT_KEY = 'publisher_agreement';
 const ISO_8601_TIMESTAMP_PATTERN =
-  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
 
 type TeamSignatureRead = { checked: boolean; signedAt: string | null };
 
@@ -89,14 +89,32 @@ async function readTeamAgreementSignedAt(
     const team: unknown = await api.get<unknown>(`/teams/${encodeURIComponent(teamId)}`);
     const value = isRecord(team) ? team.agreement_signed_at : undefined;
     const trimmed = typeof value === 'string' ? value.trim() : '';
-    const signedAt =
-      ISO_8601_TIMESTAMP_PATTERN.test(trimmed) && !Number.isNaN(Date.parse(trimmed))
-        ? trimmed
-        : null;
+    const signedAt = isValidIsoTimestamp(trimmed) ? trimmed : null;
     return { checked: true, signedAt };
   } catch (error) {
     // Any API failure (including 401/403) means we cannot tell; never turn that into "unsigned".
     if (error instanceof PresscartApiError) return { checked: false, signedAt: null };
     throw error;
   }
+}
+
+function isValidIsoTimestamp(value: string): boolean {
+  const match = ISO_8601_TIMESTAMP_PATTERN.exec(value);
+  if (!match) return false;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+
+  const calendarDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarDate.getUTCFullYear() !== year ||
+    calendarDate.getUTCMonth() !== month - 1 ||
+    calendarDate.getUTCDate() !== day
+  ) {
+    return false;
+  }
+
+  return !Number.isNaN(Date.parse(value));
 }

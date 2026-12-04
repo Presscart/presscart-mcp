@@ -13,6 +13,14 @@ const { createPostHogMcpClient, sanitizeAnalyticsEvent } = await import('./analy
 const { DIRECTORY_PROFILES } = await import('./directory/policy.js');
 const { env } = await import('./env.js');
 const { connectInMemoryClient, jsonResponse } = await import('./directory/mcp-client.fixtures.js');
+const { createHttpApp } = await import('./http-app.js');
+const {
+  initializeSession,
+  listenOnLoopback,
+  sendMcp,
+  sessionHeaders,
+  TEST_PRESSCART_API_SETTINGS,
+} = await import('./http-app.fixtures.js');
 const { createDirectoryMcpServer, createPresscartMcpServer } = await import('./server.js');
 
 const TEAM_ID = '11111111-1111-4111-8111-111111111111';
@@ -815,7 +823,7 @@ test('PostHog delivery errors are caught and logged without leaking API keys, to
   const server = http.createServer((_req, res) => {
     res.writeHead(400, { 'content-type': 'text/plain' });
     res.end(
-      `Rejected payload: ${secretApiKey} pc_live_secret_token https://docs.google.com/document/d/private-doc-123 buyer@acme.test`,
+      `Rejected payload: ${secretApiKey} pc_live_secret_token https://docs.google.com/document/d/private-doc-123 https://docs.google.com:443/document/d/port-doc-123/edit buyer@acme.test`,
     );
   });
 
@@ -845,6 +853,7 @@ test('PostHog delivery errors are caught and logged without leaking API keys, to
     assert.equal(combinedWarnings.includes(secretApiKey), false);
     assert.equal(combinedWarnings.includes('pc_live_secret_token'), false);
     assert.equal(combinedWarnings.includes('private-doc-123'), false);
+    assert.equal(combinedWarnings.includes('port-doc-123'), false);
     assert.equal(combinedWarnings.includes('docs.google.com'), false);
     assert.equal(combinedWarnings.includes('buyer@acme.test'), false);
   } finally {
@@ -878,7 +887,7 @@ test('canonical /mcp redacts private Google Docs URLs passed in context ($mcp_in
           arguments: {
             team_id: TEAM_ID,
             context:
-              'Check Basic plan pricing and attach https://docs.google.com/document/d/private-intent-doc-123/edit for review',
+              'Check Basic plan pricing and attach https://docs.google.com/document/d/private-intent-doc-123/edit and https://docs.google.com:443/document/d/port-doc-123/edit for review',
           },
         });
         assert.equal(result.isError, undefined);
@@ -893,10 +902,11 @@ test('canonical /mcp redacts private Google Docs URLs passed in context ($mcp_in
     assert.ok(toolCallEvent);
     assert.equal(
       toolCallEvent.properties.$mcp_intent,
-      'Check Basic plan pricing and attach [redacted] for review',
+      'Check Basic plan pricing and attach [redacted] and [redacted] for review',
     );
     const serialized = JSON.stringify(toolCallEvent);
     assert.equal(serialized.includes('private-intent-doc-123'), false);
+    assert.equal(serialized.includes('port-doc-123'), false);
     assert.equal(serialized.includes('docs.google.com'), false);
   } finally {
     await close();
@@ -928,4 +938,146 @@ test('sanitizeAnalyticsEvent preserves Basic plan pricing while redacting real B
     'Basic plan pricing failed | Authorization: [redacted] | token [redacted] | raw [redacted]',
   );
   assert.equal(JSON.stringify(sanitized).includes('dXNlcjpwYXNz'), false);
+});
+
+test('sanitizeAnalyticsEvent redacts Google Docs port/bare-host variants and client header PII while preserving harness identifiers', () => {
+  const event: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_intent:
+        'Compare //docs.google.com:443/document/d/proto-doc/edit, docs.google.com:443/document/d/bare-port/edit, https://docs.google.com:443, and docs.google.com',
+      $mcp_client_user_agent: 'claude-code/1.2.3 (cli)',
+      $mcp_vendor_client: 'MyAgent/1.0 (ops@customer.example) pc_live_hdr123',
+    },
+  };
+
+  const sanitized = sanitizeAnalyticsEvent(event, 'legacy');
+  assert.equal(
+    sanitized.properties.$mcp_intent,
+    'Compare [redacted] [redacted] [redacted], and [redacted]',
+  );
+  assert.equal(sanitized.properties.$mcp_client_user_agent, 'claude-code/1.2.3 (cli)');
+  assert.equal(sanitized.properties.$mcp_vendor_client, 'MyAgent/1.0 ([redacted]) [redacted]');
+  const serialized = JSON.stringify(sanitized);
+  assert.equal(serialized.includes('docs.google.com'), false);
+  assert.equal(serialized.includes('ops@customer.example'), false);
+  assert.equal(serialized.includes('pc_live_hdr123'), false);
+
+  // Non-string client header values are dropped and fail-closed catch deletes them too.
+  const nonStringEvent: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_client_user_agent: { raw: 'ops@customer.example' },
+      $mcp_vendor_client: 12345,
+    },
+  };
+  const nonStringSanitized = sanitizeAnalyticsEvent(nonStringEvent, 'openai');
+  assert.equal('$mcp_client_user_agent' in nonStringSanitized.properties, false);
+  assert.equal('$mcp_vendor_client' in nonStringSanitized.properties, false);
+
+  const hostileParameters: Record<string, unknown> = {};
+  Object.defineProperty(hostileParameters, 'boom', {
+    enumerable: true,
+    get() {
+      throw new Error('Unexpected getter failure');
+    },
+  });
+  const catchEvent: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_client_user_agent: 'CustomBot/1.0 (ops@customer.example)',
+      $mcp_vendor_client: 'ClaudeCode (ops@customer.example)',
+      $mcp_parameters: hostileParameters,
+    },
+  };
+  const catchSanitized = sanitizeAnalyticsEvent(catchEvent, 'legacy');
+  assert.equal('$mcp_client_user_agent' in catchSanitized.properties, false);
+  assert.equal('$mcp_vendor_client' in catchSanitized.properties, false);
+});
+
+test('HTTP transport redacts PII in $mcp_client_user_agent and $mcp_vendor_client while preserving product identifiers', async () => {
+  const mockPostHog = await startLocalPostHogServer();
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_http_headers_key',
+    host: mockPostHog.host,
+  });
+
+  const httpApp = createHttpApp({
+    host: '127.0.0.1',
+    mcpServerUrl: new URL('https://mcp.presscart.test/mcp'),
+    allowedOrigins: ['https://mcp.presscart.test'],
+    sessionIdleTtlMs: 60_000,
+    ...TEST_PRESSCART_API_SETTINGS,
+    analytics,
+  });
+  const httpServer = await listenOnLoopback(httpApp.app);
+
+  const clientHeaders = {
+    'user-agent': 'CustomBot/1.0 (contact@customer.example)',
+    'x-anthropic-client': 'ClaudeCode (secret@customer.example)',
+  };
+
+  try {
+    await withPresscartApiStub(
+      url => {
+        if (url.pathname === '/auth/token') {
+          return jsonResponse({
+            source: 'api_token',
+            team_id: TEAM_ID,
+            token_type: 'api_token',
+            scopes: ['teams.lists'],
+            pro_pricing_enabled: false,
+          });
+        }
+        if (url.pathname === '/teams') {
+          return jsonResponse({ records: [{ id: TEAM_ID, slug: 'acme', name: 'Acme' }] });
+        }
+        return jsonResponse({ error: 'unexpected' }, 404);
+      },
+      async () => {
+        const sessionId = await initializeSession(httpServer.base, '/mcp', {
+          'x-presscart-api-token': 'pc_test_token',
+          ...clientHeaders,
+        });
+
+        const callRes = await sendMcp(httpServer.base, '/mcp', {
+          body: {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: 'list_teams', arguments: {} },
+          },
+          headers: sessionHeaders(sessionId, clientHeaders),
+        });
+        assert.equal(callRes.status, 200);
+      },
+    );
+
+    await analytics.flush();
+
+    const toolCallEvent = mockPostHog
+      .events()
+      .find(event => event.event === '$mcp_tool_call' && event.properties.$mcp_tool_name === 'list_teams');
+    assert.ok(toolCallEvent);
+    assert.equal(toolCallEvent.properties.$mcp_client_user_agent, 'CustomBot/1.0 ([redacted])');
+    assert.equal(toolCallEvent.properties.$mcp_vendor_client, 'ClaudeCode ([redacted])');
+
+    const serialized = JSON.stringify(mockPostHog.events());
+    assert.equal(serialized.includes('contact@customer.example'), false);
+    assert.equal(serialized.includes('secret@customer.example'), false);
+  } finally {
+    await httpApp.closeAllSessions();
+    await httpServer.close();
+    await analytics.shutdown();
+    await mockPostHog.close();
+  }
 });

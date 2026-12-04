@@ -401,3 +401,37 @@ test('tools/list cache bypasses cached list when tools are mutated on an McpServ
     await fresh.close();
   }
 });
+
+test('tools/list cache detects in-place tool updates after initial listing without poisoning fresh servers', async () => {
+  const mutatedServer = createPresscartMcpServer({});
+  const mutated = await connectInMemoryClient(mutatedServer);
+  const fresh = await connectInMemoryClient(createPresscartMcpServer({}));
+
+  try {
+    const initialList = await mutated.client.listTools();
+    const initialGetUser = initialList.tools.find(tool => tool.name === 'get_user');
+    assert.ok(initialGetUser?.description);
+
+    const registeredTools = (
+      mutatedServer as unknown as {
+        _registeredTools: Record<
+          string,
+          { update: (updates: { description?: string }) => void }
+        >;
+      }
+    )._registeredTools;
+    const updatedDescription = 'Updated runtime description for get_user';
+    registeredTools.get_user.update({ description: updatedDescription });
+
+    const secondList = await mutated.client.listTools();
+    const updatedGetUser = secondList.tools.find(tool => tool.name === 'get_user');
+    assert.equal(updatedGetUser?.description, updatedDescription);
+
+    const freshList = await fresh.client.listTools();
+    const freshGetUser = freshList.tools.find(tool => tool.name === 'get_user');
+    assert.equal(freshGetUser?.description, initialGetUser.description);
+  } finally {
+    await mutated.close();
+    await fresh.close();
+  }
+});
