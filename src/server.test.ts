@@ -75,6 +75,8 @@ const LEGACY_TOOL_NAMES = [
   'list_publisher_articles',
   'upload_article',
   'replace_article_file',
+  'get_article_compliance_check',
+  'start_article_compliance_check',
   'submit_article',
   'request_article_writing',
   'get_publisher_agreement_status',
@@ -98,8 +100,8 @@ function directoryServer(profileId: (typeof DIRECTORY_PROFILE_IDS)[number]) {
   });
 }
 
-test('legacy server still lists exactly the current 61 tools', async () => {
-  assert.equal(LEGACY_TOOL_NAMES.length, 61);
+test('legacy server still lists exactly the current 63 tools', async () => {
+  assert.equal(LEGACY_TOOL_NAMES.length, 63);
   const { client, close } = await connectInMemoryClient(createPresscartMcpServer({}));
   try {
     const { tools } = await client.listTools();
