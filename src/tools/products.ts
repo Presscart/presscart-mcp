@@ -5,12 +5,10 @@ import { normalizePriceFields } from '../utils/price-fields.js';
 import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
 import {
   createPresscartApiClient,
-  getCredentialCacheKey,
   requirePermission,
   type ServerOptions,
   type ToolExtraLike,
 } from '../utils/tool-context.js';
-import type { CachedLocationsResponse } from '../utils/ttl-cache.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
 import { additiveWriteTool, readOnlyTool, updateTool } from './metadata.js';
@@ -238,32 +236,8 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
     },
     async (input, extra) => {
       requirePermission(extra, options, 'products.lists');
-      const credKey = options.responseCache ? getCredentialCacheKey(extra, options) : null;
-      const cacheKey = credKey
-        ? JSON.stringify([
-            credKey,
-            input.limit ?? null,
-            input.page ?? null,
-            input.sort_by ?? null,
-            input.order_by ?? null,
-            input.search || null,
-            input.include_archived ?? null,
-            input.fetch_all ?? null,
-          ])
-        : null;
-
-      if (cacheKey && options.responseCache) {
-        const cached = options.responseCache.productTypes.get(cacheKey);
-        if (cached !== undefined) {
-          return jsonResult(cached);
-        }
-      }
-
       const api = createPresscartApiClient(extra, options);
       const response = await api.get('/product-types', input);
-      if (cacheKey && options.responseCache) {
-        options.responseCache.productTypes.set(cacheKey, response);
-      }
       return jsonResult(response);
     }
   );
@@ -484,31 +458,21 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
   );
 }
 
+type MarketplaceLocationsResponse = {
+  countries: string[];
+  states: string[];
+  cities: string[];
+};
+
 async function fetchMarketplaceLocations(
   extra: ToolExtraLike | undefined,
   options: ServerOptions,
   teamSlug: string,
   query: { country?: string; state?: string }
-): Promise<CachedLocationsResponse> {
-  const credKey = options.responseCache ? getCredentialCacheKey(extra, options) : null;
-  const cacheKey = credKey
-    ? JSON.stringify([credKey, teamSlug, query.country || null, query.state || null])
-    : null;
-
-  if (cacheKey && options.responseCache) {
-    const cached = options.responseCache.locations.get(cacheKey);
-    if (cached !== undefined) {
-      return cached;
-    }
-  }
-
+): Promise<MarketplaceLocationsResponse> {
   const api = createPresscartApiClient(extra, options);
-  const response = await api.get<CachedLocationsResponse>(
+  return api.get<MarketplaceLocationsResponse>(
     teamRoute(teamSlug, '/marketplace/locations'),
     query
   );
-  if (cacheKey && options.responseCache) {
-    options.responseCache.locations.set(cacheKey, response);
-  }
-  return response;
 }

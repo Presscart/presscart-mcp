@@ -101,21 +101,60 @@ test('stops the container and rejects when readiness only receives HTTP 5xx resp
   assert.equal(container.running, false);
 });
 
-test('uses fast exponential backoff before reaching max retryDelayMilliseconds', async () => {
+test('uses deterministic exponential backoff and caps at retryDelayMilliseconds', async () => {
+  const delays: number[] = [];
   const { container, calls } = createFakeContainer(async attempt => {
     if (attempt < 4) throw new Error('connection refused');
     return new Response('ok', { status: 200 });
   });
 
-  const startedAt = Date.now();
   await waitForReadyContainer(container, {
-    timeoutMilliseconds: 1_000,
+    timeoutMilliseconds: 10_000,
     retryDelayMilliseconds: 200,
     requestTimeoutMilliseconds: 50,
+    sleep: async ms => {
+      delays.push(ms);
+    },
   });
-  const elapsedMs = Date.now() - startedAt;
 
   assert.equal(calls.probes.length, 4);
-  // 3 retries with 20ms + 40ms + 80ms = 140ms, far below 3 * 200ms = 600ms fixed delay.
-  assert.ok(elapsedMs < 400, `expected exponential backoff < 400ms, got ${elapsedMs}ms`);
+  assert.deepEqual(delays, [20, 40, 80]);
+
+  const cappedDelays: number[] = [];
+  const capped = createFakeContainer(async attempt => {
+    if (attempt < 7) throw new Error('connection refused');
+    return new Response('ok', { status: 200 });
+  });
+
+  await waitForReadyContainer(capped.container, {
+    timeoutMilliseconds: 10_000,
+    retryDelayMilliseconds: 100,
+    requestTimeoutMilliseconds: 50,
+    sleep: async ms => {
+      cappedDelays.push(ms);
+    },
+  });
+
+  assert.equal(capped.calls.probes.length, 7);
+  assert.deepEqual(cappedDelays, [20, 40, 80, 100, 100, 100]);
+});
+
+test('stops a previously healthy running container whose HTTP listener wedges', async () => {
+  let wedged = false;
+  const { container, calls } = createFakeContainer(async () => {
+    if (wedged) throw new Error('connection refused');
+    return new Response('ok', { status: 200 });
+  });
+
+  // Container initially answers readiness cleanly and stays running.
+  await waitForReadyContainer(container, fastTiming);
+  assert.equal(container.running, true);
+  assert.deepEqual(calls.destroyed, []);
+
+  // Later, its HTTP listener stops accepting connections while the container process stays running.
+  wedged = true;
+  await assert.rejects(waitForReadyContainer(container, fastTiming), /did not answer on port 8080/);
+
+  assert.deepEqual(calls.destroyed, ['did not become ready']);
+  assert.equal(container.running, false);
 });

@@ -3,10 +3,9 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
   instrumentPresscartMcpServer,
   type PostHogMcpAnalyticsClient,
-  type PostHogMcpProfile,
 } from './analytics.js';
 import { DIRECTORY_SERVER_INSTRUCTIONS } from './directory/instructions.js';
-import type { DirectoryProfile } from './directory/policy.js';
+import { DIRECTORY_PROFILES, type DirectoryProfile } from './directory/policy.js';
 import { registerDirectoryTools } from './directory/tools/index.js';
 import { registerPresscartTools } from './tools/index.js';
 import { isRecord } from './utils/is-record.js';
@@ -20,7 +19,7 @@ type CachedToolsListResult = {
   [key: string]: unknown;
 };
 
-const staticToolsListCache = new Map<PostHogMcpProfile, CachedToolsListResult>();
+const staticToolsListCache = new Map<string, CachedToolsListResult>();
 
 export function createPresscartMcpServer(
   options: ServerOptions = {},
@@ -60,7 +59,9 @@ export function createDirectoryMcpServer(
   );
 
   registerDirectoryTools(server, profile, options);
-  cacheStaticToolsList(server, profile.id);
+  if (profile === DIRECTORY_PROFILES[profile.id]) {
+    cacheStaticToolsList(server, `${profile.id}:${profile.tools.join(',')}`);
+  }
 
   if (analytics) {
     instrumentPresscartMcpServer(server, analytics, {
@@ -72,7 +73,7 @@ export function createDirectoryMcpServer(
   return server;
 }
 
-function cacheStaticToolsList(server: McpServer, cacheKey: PostHogMcpProfile) {
+function cacheStaticToolsList(server: McpServer, cacheKey: string) {
   const handlers = getRequestHandlers(server);
   const originalHandler = handlers?.get('tools/list');
   if (!handlers || !originalHandler) return;

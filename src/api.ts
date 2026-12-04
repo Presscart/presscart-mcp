@@ -131,6 +131,7 @@ export class PresscartApiClient {
     try {
       response = await fetch(url, {
         ...init,
+        redirect: 'manual',
         signal: init.signal ?? AbortSignal.timeout(this.requestTimeoutMs),
         headers: {
           Accept: 'application/json',
@@ -143,8 +144,19 @@ export class PresscartApiClient {
             : {}),
         },
       });
+      if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel().catch(() => {});
+        throw new PresscartApiError(
+          'Presscart API returned an unexpected redirect',
+          response.status,
+          null
+        );
+      }
       text = await response.text();
     } catch (error) {
+      if (error instanceof PresscartApiError) {
+        throw error;
+      }
       if (isTimeoutError(error)) {
         throw new PresscartApiError('Presscart API request timed out', 504, null);
       }

@@ -566,3 +566,178 @@ test('bounded sessions and tokenCache evict least-recently-used and oldest entri
   const authCallsAfter = api.calls.filter(call => call.url.pathname === '/auth/token').length;
   assert.equal(authCallsAfter, 4);
 });
+
+function createDeferred() {
+  let resolve: () => void = () => {};
+  const promise = new Promise<void>(res => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+test('legacy request awaiting token verification does not reinsert an evicted session', async () => {
+  const slowPostStarted = createDeferred();
+  const releaseSlowPost = createDeferred();
+  const slowDeleteStarted = createDeferred();
+  const releaseSlowDelete = createDeferred();
+
+  const api = stubPresscartApi(async call => {
+    if (call.url.pathname === '/auth/token') {
+      const auth = call.headers.get('authorization');
+      if (auth === 'Bearer slow-post-token') {
+        slowPostStarted.resolve();
+        await releaseSlowPost.promise;
+      } else if (auth === 'Bearer slow-delete-token') {
+        slowDeleteStarted.resolve();
+        await releaseSlowDelete.promise;
+      }
+      return apiJson({
+        source: 'api_token',
+        team_id: TEAM_ID,
+        token_type: 'api_token',
+        scopes: ['teams.lists'],
+        pro_pricing_enabled: false,
+      });
+    }
+    return apiJson({ error: 'unexpected' }, 404);
+  });
+  cleanups.push(api.restore);
+
+  const { base, httpApp } = await start(baseConfig({ maxSessions: 1 }));
+
+  // Initialize session 1 without an API token so the follow-up request verifies against /auth/token.
+  const s1 = await initializeSession(base, '/mcp');
+  assert.equal(httpApp.sessions.size, 1);
+
+  const stalePostPromise = sendMcp(base, '/mcp', {
+    body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    headers: sessionHeaders(s1, { 'x-presscart-api-token': 'slow-post-token' }),
+  });
+
+  await slowPostStarted.promise;
+
+  // Evict s1 by creating s2 while s1's /auth/token verification is still in flight.
+  const s2 = await initializeSession(base, '/mcp');
+  assert.equal(httpApp.sessions.size, 1);
+  assert.equal(httpApp.sessions.has(s1), false);
+  assert.equal(httpApp.sessions.has(s2), true);
+
+  releaseSlowPost.resolve();
+  const stalePost = await stalePostPromise;
+  assert.equal(stalePost.status, 404);
+  assert.deepEqual(stalePost.body, {
+    jsonrpc: '2.0',
+    error: { code: -32001, message: 'Session not found' },
+    id: null,
+  });
+  assert.equal(httpApp.sessions.size, 1);
+  assert.equal(httpApp.sessions.has(s1), false);
+  assert.equal(httpApp.sessions.has(s2), true);
+
+  // Also verify handleSessionRequest (DELETE) rejects an evicted session after slow verification.
+  const staleDeletePromise = sendMcp(base, '/mcp', {
+    method: 'DELETE',
+    headers: sessionHeaders(s2, { 'x-presscart-api-token': 'slow-delete-token' }),
+  });
+
+  await slowDeleteStarted.promise;
+
+  const s3 = await initializeSession(base, '/mcp');
+  assert.equal(httpApp.sessions.size, 1);
+  assert.equal(httpApp.sessions.has(s2), false);
+  assert.equal(httpApp.sessions.has(s3), true);
+
+  releaseSlowDelete.resolve();
+  const staleDelete = await staleDeletePromise;
+  assert.equal(staleDelete.status, 404);
+  assert.deepEqual(staleDelete.body, {
+    jsonrpc: '2.0',
+    error: { code: -32001, message: 'Session not found' },
+    id: null,
+  });
+  assert.equal(httpApp.sessions.size, 1);
+  assert.equal(httpApp.sessions.has(s2), false);
+  assert.equal(httpApp.sessions.has(s3), true);
+});
+
+test('stopAcceptingNewSessions and closeAllSessions reject new initialize requests with 503', async () => {
+  const api = stubApi();
+  const { base, httpApp } = await start(baseConfig());
+
+  await initializeSession(base, '/mcp', { 'x-presscart-api-token': API_TOKEN });
+  assert.equal(httpApp.sessions.size, 1);
+  const authCallsBeforeStop = api.calls.filter(call => call.url.pathname === '/auth/token').length;
+
+  httpApp.stopAcceptingNewSessions();
+
+  const rejectedAfterStop = await sendMcp(base, '/mcp', {
+    body: initializeRequest(),
+    headers: { 'x-presscart-api-token': 'another-token' },
+  });
+  assert.equal(rejectedAfterStop.status, 503);
+  assert.deepEqual(rejectedAfterStop.body, {
+    jsonrpc: '2.0',
+    error: { code: -32000, message: 'Server is shutting down' },
+    id: null,
+  });
+  assert.equal(httpApp.sessions.size, 1);
+  assert.equal(
+    api.calls.filter(call => call.url.pathname === '/auth/token').length,
+    authCallsBeforeStop,
+  );
+
+  await httpApp.closeAllSessions();
+  assert.equal(httpApp.sessions.size, 0);
+
+  const rejectedAfterClose = await sendMcp(base, '/mcp', {
+    body: initializeRequest(),
+  });
+  assert.equal(rejectedAfterClose.status, 503);
+  assert.deepEqual(rejectedAfterClose.body, {
+    jsonrpc: '2.0',
+    error: { code: -32000, message: 'Server is shutting down' },
+    id: null,
+  });
+  assert.equal(httpApp.sessions.size, 0);
+});
+
+test('in-flight initialize request is rejected with 503 if closeAllSessions runs before completion', async () => {
+  const authStarted = createDeferred();
+  const releaseAuth = createDeferred();
+
+  const api = stubPresscartApi(async call => {
+    if (call.url.pathname === '/auth/token') {
+      authStarted.resolve();
+      await releaseAuth.promise;
+      return apiJson({
+        source: 'api_token',
+        team_id: TEAM_ID,
+        token_type: 'api_token',
+        scopes: ['teams.lists'],
+        pro_pricing_enabled: false,
+      });
+    }
+    return apiJson({ error: 'unexpected' }, 404);
+  });
+  cleanups.push(api.restore);
+
+  const { base, httpApp } = await start(baseConfig());
+
+  const initPromise = sendMcp(base, '/mcp', {
+    body: initializeRequest(),
+    headers: { 'x-presscart-api-token': 'slow-init-token' },
+  });
+
+  await authStarted.promise;
+  await httpApp.closeAllSessions();
+  releaseAuth.resolve();
+
+  const response = await initPromise;
+  assert.equal(response.status, 503);
+  assert.deepEqual(response.body, {
+    jsonrpc: '2.0',
+    error: { code: -32000, message: 'Server is shutting down' },
+    id: null,
+  });
+  assert.equal(httpApp.sessions.size, 0);
+});

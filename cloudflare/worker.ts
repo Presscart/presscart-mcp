@@ -61,11 +61,14 @@ export class McpContainer extends DurableObject<Env> {
     try {
       return await this.getContainer().getTcpPort(CONTAINER_PORT).fetch(forwarded);
     } catch (error) {
-      // Only clear readiness if the container actually stopped, so a single client abort
-      // does not force every concurrent or subsequent request through startup again.
       if (!this.getContainer().running) {
         this.ready = false;
         this.inactivityTimeoutSet = false;
+      } else if (!request.signal.aborted) {
+        // The container is still running, but forwarding failed for a non-abort reason
+        // (for example, its HTTP listener stopped accepting connections). Force the next
+        // request to re-probe readiness and stop/restart the container if it is wedged.
+        this.ready = false;
       }
       console.error('presscart-mcp container request failed.', error);
       return getUnavailableResponse();
@@ -100,17 +103,6 @@ export class McpContainer extends DurableObject<Env> {
     const fingerprint = await getEnvironmentFingerprint(environment);
     const startedWith = await this.ctx.storage.get<string>(FINGERPRINT_STORAGE_KEY);
 
-    if (container.running && startedWith === fingerprint) {
-      if (!this.inactivityTimeoutSet) {
-        await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MILLISECONDS);
-        this.inactivityTimeoutSet = true;
-      }
-      if (container.running) {
-        this.ready = true;
-        return;
-      }
-    }
-
     if (container.running && startedWith !== fingerprint) {
       // Settings changed since this container started, so it restarts with the new ones.
       await stopContainer(container, 'settings changed');
@@ -127,8 +119,19 @@ export class McpContainer extends DurableObject<Env> {
       await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MILLISECONDS);
       this.inactivityTimeoutSet = true;
     }
-    await waitForReadyContainer(container);
-    await this.ctx.storage.put(FINGERPRINT_STORAGE_KEY, fingerprint);
+
+    try {
+      await waitForReadyContainer(container);
+    } catch (error) {
+      if (!container.running) {
+        this.inactivityTimeoutSet = false;
+      }
+      throw error;
+    }
+
+    if (startedWith !== fingerprint) {
+      await this.ctx.storage.put(FINGERPRINT_STORAGE_KEY, fingerprint);
+    }
     this.ready = container.running;
   }
 }

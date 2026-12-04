@@ -26,7 +26,7 @@ const QUESTIONNAIRE_MIME_TYPES = new Set([
 const MAX_UPLOAD_FILES = 5;
 const MAX_DOCUMENT_BYTES = 50 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
-const DATA_URL_BASE64_PREFIX = /^data:[^;,]+;base64,/i;
+const DATA_URL_BASE64_PREFIX = /^data:[^;,]+(?:;[^;,=]+=[^;,]+)*;base64,/i;
 const STRICT_BASE64_PATTERN =
   /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;

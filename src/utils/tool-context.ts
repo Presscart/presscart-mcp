@@ -1,8 +1,5 @@
-import { createHash } from 'node:crypto';
-
 import { PresscartApiClient } from '../api.js';
 import { env } from '../env.js';
-import type { PresscartResponseCache } from './ttl-cache.js';
 
 export type AuthInfoLike = {
   token: string;
@@ -17,7 +14,6 @@ export type ToolExtraLike = {
 
 export type ServerOptions = {
   getSessionAuthInfo?: (sessionId?: string) => AuthInfoLike | undefined;
-  responseCache?: PresscartResponseCache;
 };
 
 export function createPresscartApiClient(extra: ToolExtraLike | undefined, options: ServerOptions) {
@@ -70,34 +66,6 @@ export function isOAuthSession(authInfo: AuthInfoLike | undefined) {
     authInfo?.extra?.source === 'mcp' ||
     typeof authInfo?.extra?.oauth_grant_id === 'string'
   );
-}
-
-export function getCredentialCacheKey(
-  extra: ToolExtraLike | undefined,
-  options: ServerOptions
-): string | null {
-  const authInfo = getSessionAuthInfo(extra, options);
-  if (!authInfo) return null;
-
-  if (typeof authInfo.extra?.presscart_api_token === 'string' && authInfo.extra.presscart_api_token.length > 0) {
-    return hashCacheIdentity('api_token', authInfo.extra.presscart_api_token);
-  }
-
-  if (isOAuthSession(authInfo)) {
-    const grantId = authInfo.extra?.oauth_grant_id;
-    if (typeof grantId !== 'string' || grantId.length === 0) return null;
-    return hashCacheIdentity('oauth_grant', grantId);
-  }
-
-  if (typeof authInfo.token === 'string' && authInfo.token.length > 0) {
-    return hashCacheIdentity('token', authInfo.token);
-  }
-
-  return null;
-}
-
-function hashCacheIdentity(kind: string, value: string): string {
-  return createHash('sha256').update(`${kind}:${value}`).digest('hex');
 }
 
 function resolvePresscartApiCredential(authInfo: AuthInfoLike | undefined) {

@@ -66,13 +66,16 @@ async function shutdown() {
   shuttingDown = true;
   const forceExitTimer = setTimeout(() => process.exit(1), SHUTDOWN_TIMEOUT_MS);
   forceExitTimer.unref();
+  httpApp.stopAcceptingNewSessions();
+  const serverClosed = new Promise<void>(resolve => {
+    server.close(() => resolve());
+  });
   clearInterval(cleanupTimer);
   await httpApp.closeAllSessions();
   await analytics?.shutdown();
-  server.close(() => {
-    clearTimeout(forceExitTimer);
-    process.exit(0);
-  });
+  await serverClosed;
+  clearTimeout(forceExitTimer);
+  process.exit(0);
 }
 
 function resolveMcpServerUrl() {

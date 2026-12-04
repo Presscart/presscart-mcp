@@ -326,3 +326,43 @@ test('tools/list cache works cleanly with PostHog instrumentation across legacy 
     );
   }
 });
+
+test('custom directory profiles do not poison the canonical tools/list cache', async () => {
+  const customFirst = await connectInMemoryClient(
+    createDirectoryMcpServer(
+      { ...DIRECTORY_PROFILES.openai, tools: ['get_user'] },
+      { getSessionAuthInfo: () => oauthAuthInfo },
+    ),
+  );
+  const canonical = await connectInMemoryClient(directoryServer('openai'));
+  const customAfter = await connectInMemoryClient(
+    createDirectoryMcpServer(
+      { ...DIRECTORY_PROFILES.openai, tools: ['list_teams'] },
+      { getSessionAuthInfo: () => oauthAuthInfo },
+    ),
+  );
+
+  try {
+    const firstList = await customFirst.client.listTools();
+    assert.deepEqual(
+      firstList.tools.map(tool => tool.name),
+      ['get_user'],
+    );
+
+    const canonicalList = await canonical.client.listTools();
+    assert.deepEqual(
+      canonicalList.tools.map(tool => tool.name),
+      [...DIRECTORY_PROFILES.openai.tools],
+    );
+
+    const afterList = await customAfter.client.listTools();
+    assert.deepEqual(
+      afterList.tools.map(tool => tool.name),
+      ['list_teams'],
+    );
+  } finally {
+    await customFirst.close();
+    await canonical.close();
+    await customAfter.close();
+  }
+});

@@ -389,3 +389,45 @@ test('redacts expanded token, SaaS key, DB URI, and query-secret patterns from 4
     assert.equal(error.message, 'Presscart API request failed: 400 ', `leaked: ${message}`);
   }
 });
+
+for (const status of [307, 308]) {
+  test(`does not follow ${status} redirects and does not leak the Location header`, async t => {
+    const originalFetch = globalThis.fetch;
+    t.after(() => {
+      globalThis.fetch = originalFetch;
+    });
+
+    let capturedRedirect: RequestInit['redirect'];
+    let fetchCount = 0;
+
+    globalThis.fetch = ((_input, init) => {
+      fetchCount += 1;
+      capturedRedirect = init?.redirect;
+      return Promise.resolve(
+        new Response(null, {
+          status,
+          headers: {
+            Location: 'https://evil.example/steal?token=super_secret_redirect_token',
+          },
+        })
+      );
+    }) as typeof fetch;
+
+    const client = new PresscartApiClient('https://api.presscart.test', 'secret-token', 1_000);
+    await assert.rejects(
+      () => client.get('/teams'),
+      (error: unknown) => {
+        assert.ok(error instanceof PresscartApiError);
+        assert.equal(error.status, status);
+        assert.equal(error.body, null);
+        assert.equal(error.message, 'Presscart API returned an unexpected redirect');
+        assert.equal(error.message.includes('evil.example'), false);
+        assert.equal(error.message.includes('super_secret_redirect_token'), false);
+        return true;
+      }
+    );
+
+    assert.equal(fetchCount, 1);
+    assert.equal(capturedRedirect, 'manual');
+  });
+}

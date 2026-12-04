@@ -10,7 +10,6 @@ const { connectInMemoryClient, jsonResponse, readTextContent, withStubbedFetch }
   '../directory/mcp-client.fixtures.js'
 );
 const { callTool, getJsonBody } = await import('../directory/mcp-tool-call.fixtures.js');
-const { createPresscartResponseCache } = await import('../utils/ttl-cache.js');
 
 const TEAM_SLUG = 'acme-media';
 const TEAM_ID = '0f9c2a52-1d7b-4c55-9b0e-3f4f6c1a2b3c';
@@ -511,15 +510,12 @@ test('create_order description warns about the card fee and the credit rule', as
   assert.match(description, /If a call times out/);
 });
 
-test('products location and product-type tools reuse responseCache per credential without cross-tenant bleed', async () => {
-  const responseCache = createPresscartResponseCache();
-  let currentToken = 'tenant-a-token';
-
+test('products location and product-type tools revalidate against Presscart API on repeated calls', async () => {
+  let revoked = false;
   const server = createPresscartMcpServer({
-    responseCache,
     getSessionAuthInfo: () => ({
-      token: currentToken,
-      extra: { source: 'api_token', presscart_api_token: currentToken },
+      token: 'tenant-a-token',
+      extra: { source: 'api_token', presscart_api_token: 'tenant-a-token' },
     }),
   });
   const { client, close } = await connectInMemoryClient(server);
@@ -527,50 +523,45 @@ test('products location and product-type tools reuse responseCache per credentia
   try {
     await withStubbedFetch(
       call => {
+        if (revoked) {
+          return jsonResponse({ message: 'Unauthorized' }, 401);
+        }
         if (call.url.pathname === '/product-types') {
-          return jsonResponse({ records: [{ id: currentToken }] });
+          return jsonResponse({ records: [{ id: 'type-1' }] });
         }
         return jsonResponse({
-          countries: [`country-${currentToken}`],
-          states: [`state-${currentToken}`],
-          cities: [`city-${currentToken}`],
+          countries: ['US'],
+          states: ['NY'],
+          cities: ['New York'],
         });
       },
       async calls => {
-        // First list_countries populates cache; list_states & list_cities with no filter reuse it
-        const countriesA = await client.callTool({
+        const countries = await client.callTool({
           name: 'list_countries',
           arguments: { team_slug: TEAM_SLUG },
         });
-        const statesA = await client.callTool({
+        const states = await client.callTool({
           name: 'list_states',
           arguments: { team_slug: TEAM_SLUG },
         });
-        const citiesA = await client.callTool({
+        const productTypes1 = await client.callTool({ name: 'list_product_types', arguments: {} });
+        const productTypes2 = await client.callTool({ name: 'list_product_types', arguments: {} });
+
+        assert.equal(calls.length, 4);
+        assert.deepEqual(countries.structuredContent, { countries: ['US'] });
+        assert.deepEqual(states.structuredContent, { states: ['NY'] });
+        assert.deepEqual(productTypes1.structuredContent, { records: [{ id: 'type-1' }] });
+        assert.deepEqual(productTypes2.structuredContent, { records: [{ id: 'type-1' }] });
+
+        revoked = true;
+        const revokedLocations = await client.callTool({
           name: 'list_cities',
           arguments: { team_slug: TEAM_SLUG },
         });
-        assert.equal(calls.length, 1);
-        assert.deepEqual(countriesA.structuredContent, { countries: ['country-tenant-a-token'] });
-        assert.deepEqual(statesA.structuredContent, { states: ['state-tenant-a-token'] });
-        assert.deepEqual(citiesA.structuredContent, { cities: ['city-tenant-a-token'] });
-
-        // Product types cache hit for tenant A
-        await client.callTool({ name: 'list_product_types', arguments: {} });
-        const ptA2 = await client.callTool({ name: 'list_product_types', arguments: {} });
-        assert.equal(calls.length, 2);
-        assert.deepEqual(ptA2.structuredContent, { records: [{ id: 'tenant-a-token' }] });
-
-        // Tenant B gets isolated cache entries and never sees Tenant A's data
-        currentToken = 'tenant-b-token';
-        const countriesB = await client.callTool({
-          name: 'list_countries',
-          arguments: { team_slug: TEAM_SLUG },
-        });
-        const ptB = await client.callTool({ name: 'list_product_types', arguments: {} });
-        assert.equal(calls.length, 4);
-        assert.deepEqual(countriesB.structuredContent, { countries: ['country-tenant-b-token'] });
-        assert.deepEqual(ptB.structuredContent, { records: [{ id: 'tenant-b-token' }] });
+        const revokedTypes = await client.callTool({ name: 'list_product_types', arguments: {} });
+        assert.equal(calls.length, 6);
+        assert.equal(revokedLocations.isError, true);
+        assert.equal(revokedTypes.isError, true);
       }
     );
   } finally {

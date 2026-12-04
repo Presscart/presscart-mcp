@@ -2,8 +2,6 @@ import { PresscartApiError } from '../api.js';
 import { appendQueryFilters } from './query-filters.js';
 import {
   createPresscartApiClient,
-  getSessionAuthInfo,
-  isOAuthSession,
   type ServerOptions,
   type ToolExtraLike,
 } from './tool-context.js';
@@ -22,31 +20,11 @@ export async function fetchAccountName(
   extra: ToolExtraLike | undefined,
   options: ServerOptions
 ): Promise<string | null> {
-  const authInfo = getSessionAuthInfo(extra, options);
-  const grantId =
-    isOAuthSession(authInfo) &&
-    typeof authInfo?.extra?.presscart_api_token !== 'string' &&
-    typeof authInfo?.extra?.oauth_grant_id === 'string' &&
-    authInfo.extra.oauth_grant_id.length > 0
-      ? authInfo.extra.oauth_grant_id
-      : null;
-
-  if (grantId && options.responseCache) {
-    const cached = options.responseCache.accountName.get(grantId);
-    if (cached !== undefined) {
-      return cached.name;
-    }
-  }
-
   try {
     const api = createPresscartApiClient(extra, options);
-    const name = readAccountNameFromTeams(
+    return readAccountNameFromTeams(
       await api.get<unknown>(ACCOUNT_NAME_ROUTE, ACCOUNT_NAME_QUERY)
     );
-    if (grantId && options.responseCache) {
-      options.responseCache.accountName.set(grantId, { name });
-    }
-    return name;
   } catch (error) {
     console.error(
       JSON.stringify({

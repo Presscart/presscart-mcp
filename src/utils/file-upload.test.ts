@@ -76,6 +76,23 @@ test('validates strict base64, data URL prefixes, file names, extensions, and MI
     ])
   );
 
+  // Valid RFC 2397 MIME parameters before ;base64,
+  for (const dataUrl of [
+    `data:application/pdf;name=brief.pdf;base64,${validB64}`,
+    `data:application/pdf;charset=utf-8;name=brief.pdf;base64,${validB64}`,
+  ]) {
+    const formData = buildUploadFormData([
+      {
+        file_name: 'brief.pdf',
+        mime_type: 'application/pdf',
+        content_base64: dataUrl,
+      },
+    ]);
+    const uploaded = formData.get('files');
+    assert.ok(uploaded instanceof File);
+    assert.equal(uploaded.size, Buffer.from('hello pdf').byteLength);
+  }
+
   for (const badBase64 of [
     'data:text/plain,hello',
     `prefix,${validB64}`,
@@ -83,6 +100,8 @@ test('validates strict base64, data URL prefixes, file names, extensions, and MI
     'abc',
     'data:application/pdf;base64,',
     'data:;base64,YWJj',
+    `data:application/pdf;invalidparam;base64,${validB64}`,
+    `data:application/pdf;name=;base64,${validB64}`,
   ]) {
     assert.throws(
       () =>

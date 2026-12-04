@@ -288,9 +288,16 @@ function withPublisherArticleUrls(data: unknown) {
       const article = record as Record<string, unknown>;
       if (typeof article.id !== 'string') return record;
 
+      let articlePageUrl: string | null = null;
+      try {
+        articlePageUrl = buildPublisherArticlePageUrl(article.id);
+      } catch {
+        articlePageUrl = null;
+      }
+
       return {
         ...omitInternalArticleUrls(article),
-        article_page_url: buildPublisherArticlePageUrl(article.id),
+        article_page_url: articlePageUrl,
         live_url: getArticleLiveUrl(article),
       };
     }),

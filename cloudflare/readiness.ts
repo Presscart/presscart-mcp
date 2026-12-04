@@ -15,6 +15,11 @@ export interface ReadinessTiming {
   requestTimeoutMilliseconds: number;
 }
 
+/** Options for waiting on container readiness, including timing overrides and an optional sleeper for tests. */
+export interface WaitForReadyContainerOptions extends Partial<ReadinessTiming> {
+  sleep?: (ms: number) => Promise<void>;
+}
+
 /** Probes for up to one minute with exponential backoff capped at 200 milliseconds; each probe is allowed one second. */
 const INITIAL_RETRY_DELAY_MILLISECONDS = 20;
 const DEFAULT_READINESS_TIMING: ReadinessTiming = {
@@ -24,7 +29,11 @@ const DEFAULT_READINESS_TIMING: ReadinessTiming = {
 };
 
 /** Resolves once the container answers HTTP (<500) on its port before the deadline, and rejects early if the container exits. */
-async function waitForPort(container: ReadinessContainer, timing: ReadinessTiming): Promise<void> {
+async function waitForPort(
+  container: ReadinessContainer,
+  timing: ReadinessTiming,
+  sleep: (ms: number) => Promise<void>
+): Promise<void> {
   const port = container.getTcpPort(CONTAINER_PORT);
   const deadline = Date.now() + timing.timeoutMilliseconds;
   const maxRetryDelay = Math.max(0, timing.retryDelayMilliseconds);
@@ -55,7 +64,7 @@ async function waitForPort(container: ReadinessContainer, timing: ReadinessTimin
 
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
-    await wait(Math.min(retryDelay, remaining));
+    await sleep(Math.min(retryDelay, remaining));
     retryDelay = Math.min(retryDelay * 2, maxRetryDelay);
   }
 
@@ -72,10 +81,19 @@ export async function stopContainer(container: ReadinessContainer, reason: strin
 /** Resolves once the container is ready, and stops a container that is still running when it never became ready. */
 export async function waitForReadyContainer(
   container: ReadinessContainer,
-  timing: ReadinessTiming = DEFAULT_READINESS_TIMING
+  options: WaitForReadyContainerOptions = {}
 ): Promise<void> {
+  const timing: ReadinessTiming = {
+    timeoutMilliseconds: options.timeoutMilliseconds ?? DEFAULT_READINESS_TIMING.timeoutMilliseconds,
+    retryDelayMilliseconds:
+      options.retryDelayMilliseconds ?? DEFAULT_READINESS_TIMING.retryDelayMilliseconds,
+    requestTimeoutMilliseconds:
+      options.requestTimeoutMilliseconds ?? DEFAULT_READINESS_TIMING.requestTimeoutMilliseconds,
+  };
+  const sleep = options.sleep ?? wait;
+
   try {
-    await waitForPort(container, timing);
+    await waitForPort(container, timing, sleep);
   } catch (error) {
     // The next request would otherwise reuse a container that never answered.
     if (container.running) {

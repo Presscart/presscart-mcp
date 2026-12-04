@@ -545,6 +545,271 @@ test('sanitizeAnalyticsEvent redacts nested parameters, JSON-string responses, a
   assert.equal('$mcp_response' in fallbackResult.properties, false);
 });
 
+test('sanitizeAnalyticsEvent fails closed on truncated JSON responses and redacts non-JSON strings', () => {
+  const truncatedJsonText =
+    '{"id":"order-1","customer_email":"victim@example.com","checkout_link":"https://checkout.stripe.com/c/pay/cs_test_secret_123","tail":"cut_off... [truncated]';
+
+  const blockEvent: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_response: {
+        content: [
+          { type: 'text', text: truncatedJsonText },
+          {
+            type: 'text',
+            text: 'Non-JSON summary for victim@example.com checkout_link=https://pay.presscart.com/c/999 token pc_live_abc123 doc https://docs.google.com/document/d/doc-secret/edit',
+          },
+        ],
+        structuredContent: {
+          id: 'order-1',
+          customer_email: 'victim@example.com',
+          checkout_link: 'https://checkout.stripe.com/c/pay/cs_test_secret_123',
+        },
+      },
+    },
+  };
+
+  const sanitizedBlock = sanitizeAnalyticsEvent(blockEvent, 'legacy');
+  const response = sanitizedBlock.properties.$mcp_response as {
+    content: Array<{ type: string; text: string }>;
+    structuredContent: Record<string, unknown>;
+  };
+  assert.equal(response.content[0]?.text, '[redacted_truncated_json]');
+  assert.deepEqual(response.structuredContent, { id: 'order-1' });
+  const serializedBlock = JSON.stringify(sanitizedBlock);
+  assert.equal(serializedBlock.includes('victim@example.com'), false);
+  assert.equal(serializedBlock.includes('checkout.stripe.com'), false);
+  assert.equal(serializedBlock.includes('pay.presscart.com'), false);
+  assert.equal(serializedBlock.includes('pc_live_abc123'), false);
+  assert.equal(serializedBlock.includes('docs.google.com'), false);
+
+  const stringResponseEvent: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_response:
+        '[{"customer_email":"victim@example.com","checkout_link":"https://checkout.stripe.com/c/pay/cs_123"',
+    },
+  };
+  const sanitizedStringResponse = sanitizeAnalyticsEvent(stringResponseEvent, 'legacy');
+  assert.equal(sanitizedStringResponse.properties.$mcp_response, '[redacted_truncated_json]');
+  assert.equal(JSON.stringify(sanitizedStringResponse).includes('victim@example.com'), false);
+  assert.equal(JSON.stringify(sanitizedStringResponse).includes('checkout.stripe.com'), false);
+});
+
+test('sanitizeAnalyticsEvent redacts $mcp_error_message and $exception_list for directory and legacy profiles', async () => {
+  const sensitiveMessage = [
+    'Validation failed for victim@example.com',
+    'tokens pc_live_12345 sk_live_abc123 rk_test_def456 whsec_ghi789 phc_jkl012',
+    'jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMSJ9.sig123',
+    'Authorization: Bearer secret_bearer_tok',
+    'db postgres://admin:superpass@db.internal/app',
+    'url https://alice:pass123@api.example.com/v1?token=qsecret',
+    'client_secret=super_client_secret',
+    'doc https://docs.google.com/document/d/secret-doc-id/edit',
+    'checkout_link=https://checkout.stripe.com/c/pay/cs_secret_999',
+  ].join(' | ');
+
+  const errorEvent: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_is_error: true,
+      $mcp_error_message: sensitiveMessage,
+      $exception_list: [
+        {
+          type: 'PresscartApiError',
+          value: sensitiveMessage,
+          stacktrace: {
+            type: 'raw',
+            frames: [
+              {
+                platform: 'node:javascript',
+                filename: '/app/src/api.ts',
+                function: 'request',
+                lineno: 158,
+                colno: 13,
+                in_app: true,
+                vars: { token: 'pc_live_12345' },
+              },
+            ],
+          },
+        },
+      ],
+    },
+  };
+
+  // Directory profile strips $mcp_error_message and replaces exception values with [redacted]
+  const dirSanitized = sanitizeAnalyticsEvent(errorEvent, 'openai');
+  assert.equal('$mcp_error_message' in dirSanitized.properties, false);
+  const dirExceptions = dirSanitized.properties.$exception_list as Array<{
+    type?: string;
+    value?: string;
+    stacktrace?: { frames?: Array<Record<string, unknown>> };
+  }>;
+  assert.equal(dirExceptions.length, 1);
+  assert.equal(dirExceptions[0]?.type, 'PresscartApiError');
+  assert.equal(dirExceptions[0]?.value, '[redacted]');
+  assert.equal(dirExceptions[0]?.stacktrace?.frames?.[0]?.filename, '/app/src/api.ts');
+  assert.equal('vars' in (dirExceptions[0]?.stacktrace?.frames?.[0] ?? {}), false);
+  assert.equal(JSON.stringify(dirSanitized).includes('Validation failed'), false);
+  assert.equal(JSON.stringify(dirSanitized).includes('victim@example.com'), false);
+  assert.equal(JSON.stringify(dirSanitized).includes('pc_live_12345'), false);
+
+  // Legacy profile sanitizes secrets/PII out of $mcp_error_message and $exception_list[].value
+  const legacySanitized = sanitizeAnalyticsEvent(errorEvent, 'legacy');
+  assert.equal(typeof legacySanitized.properties.$mcp_error_message, 'string');
+  assert.match(String(legacySanitized.properties.$mcp_error_message), /^Validation failed for \[redacted\]/);
+  const legacyExceptions = legacySanitized.properties.$exception_list as Array<{
+    type?: string;
+    value?: string;
+    stacktrace?: { frames?: Array<Record<string, unknown>> };
+  }>;
+  assert.equal(legacyExceptions[0]?.type, 'PresscartApiError');
+  assert.equal(legacyExceptions[0]?.stacktrace?.frames?.[0]?.filename, '/app/src/api.ts');
+
+  const legacySerialized = JSON.stringify(legacySanitized);
+  for (const secret of [
+    'victim@example.com',
+    'pc_live_12345',
+    'sk_live_abc123',
+    'rk_test_def456',
+    'whsec_ghi789',
+    'phc_jkl012',
+    'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
+    'secret_bearer_tok',
+    'superpass',
+    'pass123',
+    'qsecret',
+    'super_client_secret',
+    'secret-doc-id',
+    'cs_secret_999',
+  ]) {
+    assert.equal(legacySerialized.includes(secret), false, `legacy leaked ${secret}`);
+  }
+
+  // End-to-end check: failed directory and legacy tool calls emitting $mcp_tool_call + $exception
+  const mockPostHog = await startLocalPostHogServer();
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_error_redaction_key',
+    host: mockPostHog.host,
+  });
+  const dirServer = createDirectoryMcpServer(
+    DIRECTORY_PROFILES.openai,
+    { getSessionAuthInfo: () => oauthAuthInfo },
+    analytics,
+  );
+  const legacyServer = createPresscartMcpServer(
+    { getSessionAuthInfo: () => oauthAuthInfo },
+    analytics,
+  );
+  const dirConn = await connectInMemoryClient(dirServer);
+  const legacyConn = await connectInMemoryClient(legacyServer);
+
+  try {
+    await withPresscartApiStub(
+      () =>
+        jsonResponse(
+          {
+            message:
+              'Upstream rejected victim@example.com with doc https://docs.google.com/document/d/doc-err-1/edit and checkout_link https://checkout.stripe.com/c/pay/cs_err_1',
+          },
+          400,
+        ),
+      async () => {
+        const dirRes = await dirConn.client.callTool({
+          name: 'get_team',
+          arguments: { team_slug: 'acme' },
+        });
+        assert.equal(dirRes.isError, true);
+
+        const legacyRes = await legacyConn.client.callTool({
+          name: 'get_team',
+          arguments: { team_slug: 'acme' },
+        });
+        assert.equal(legacyRes.isError, true);
+      },
+    );
+
+    await analytics.flush();
+
+    const dirEvents = mockPostHog.events().filter(e => e.properties.mcp_profile === 'openai');
+    const dirToolCall = dirEvents.find(e => e.event === '$mcp_tool_call');
+    const dirException = dirEvents.find(e => e.event === '$exception');
+    assert.ok(dirToolCall);
+    assert.ok(dirException);
+    assert.equal('$mcp_error_message' in dirToolCall.properties, false);
+    assert.equal(JSON.stringify(dirEvents).includes('Upstream rejected'), false);
+    assert.equal(JSON.stringify(dirEvents).includes('victim@example.com'), false);
+    const dirExList = dirException.properties.$exception_list as Array<{ value?: string }>;
+    assert.equal(dirExList[0]?.value, '[redacted]');
+
+    const legacyEvents = mockPostHog.events().filter(e => e.properties.mcp_profile === 'legacy');
+    const legacyToolCall = legacyEvents.find(e => e.event === '$mcp_tool_call');
+    const legacyException = legacyEvents.find(e => e.event === '$exception');
+    assert.ok(legacyToolCall);
+    assert.ok(legacyException);
+    const legacyErrSerialized = JSON.stringify([legacyToolCall, legacyException]);
+    assert.equal(legacyErrSerialized.includes('victim@example.com'), false);
+    assert.equal(legacyErrSerialized.includes('doc-err-1'), false);
+    assert.equal(legacyErrSerialized.includes('cs_err_1'), false);
+    assert.equal(legacyErrSerialized.includes('Upstream rejected'), true);
+  } finally {
+    await dirConn.close();
+    await legacyConn.close();
+    await analytics.shutdown();
+    await mockPostHog.close();
+  }
+});
+
+test('sanitizeAnalyticsEvent ignores own __proto__ keys so sibling sensitive fields are still stripped', () => {
+  const rawJson = '{"__proto__":{"polluted":true},"customer_email":"secret@example.com","ok":1}';
+  const parsedWithProto = JSON.parse(rawJson) as Record<string, unknown>;
+
+  const event: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_parameters: parsedWithProto,
+      $mcp_response: {
+        content: [{ type: 'text', text: rawJson }],
+        structuredContent: JSON.parse(rawJson) as Record<string, unknown>,
+      },
+    },
+  };
+
+  const sanitized = sanitizeAnalyticsEvent(event, 'legacy');
+  const params = sanitized.properties.$mcp_parameters as Record<string, unknown>;
+  const response = sanitized.properties.$mcp_response as {
+    content: Array<{ type: string; text: string }>;
+    structuredContent: Record<string, unknown>;
+  };
+
+  assert.equal(Object.getPrototypeOf(params), Object.prototype);
+  assert.equal('polluted' in params, false);
+  assert.equal('customer_email' in params, false);
+  assert.equal(params.ok, 1);
+
+  assert.equal(Object.getPrototypeOf(response.structuredContent), Object.prototype);
+  assert.equal('polluted' in response.structuredContent, false);
+  assert.equal('customer_email' in response.structuredContent, false);
+  assert.equal(response.structuredContent.ok, 1);
+
+  assert.equal(response.content[0]?.text, '{"ok":1}');
+  const serialized = JSON.stringify(sanitized);
+  assert.equal(serialized.includes('secret@example.com'), false);
+  assert.equal(serialized.includes('polluted'), false);
+});
+
 test('PostHog delivery errors are caught and logged without leaking API keys or PII', async () => {
   const secretApiKey = 'phc_secret_token_should_never_log';
   const server = http.createServer((_req, res) => {

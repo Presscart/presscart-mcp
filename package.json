@@ -20,7 +20,7 @@
     "release:staging:dry-run": "PRESSCART_RELEASE_TARGET=staging semantic-release --dry-run"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.22.0"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

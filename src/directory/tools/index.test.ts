@@ -602,8 +602,11 @@ for (const tool of slugTools) {
       'a&b',
       'a=b',
       'a\u0000b',
+      '\uD800',
       'acme\uD800co',
+      'a\uDC00b',
       '\uDC00',
+      '\uDC00\uD800',
     ];
     for (const team_slug of malformed) {
       await withStubbedFetch(
@@ -624,7 +627,7 @@ for (const tool of slugTools) {
   });
 
   test(`${tool.name} accepts real-world team slugs and encodes them in the path`, async () => {
-    for (const team_slug of ['acme-co', 'k3j9x0p2qa', "o'neil.co"]) {
+    for (const team_slug of ['acme-co', 'k3j9x0p2qa', "o'neil.co", 'studio-𠮷']) {
       await withStubbedFetch(
         () => jsonResponse(tool.response()),
         async requests => {

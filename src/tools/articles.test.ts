@@ -138,3 +138,53 @@ test('submit_article describes the compliance check and how to act on its result
   assert.match(description, /needs-compliance-fixes/);
   assert.match(description, /replace_article_file/);
 });
+
+test('list_publisher_articles sets article_page_url to null for rows with empty or invalid IDs instead of failing the page', async () => {
+  const tool = getTool('list_publisher_articles');
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        records: [
+          {
+            id: article.article_id,
+            title: 'Valid article',
+            draft_google_doc_url: docUrl,
+            live_url: 'https://outlet.example/valid-article',
+          },
+          {
+            id: '',
+            title: 'Empty ID article',
+            draft_google_doc_url: docUrl,
+            live_url: null,
+          },
+          {
+            id: '..',
+            title: 'Traversal ID article',
+            draft_google_doc_url: docUrl,
+            live_url: null,
+          },
+        ],
+      }),
+    async calls => {
+      const result = await tool.handler({ team_slug: article.team_slug }, extra);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.url.pathname, `/teams/${article.team_slug}/articles`);
+      const records = result.structuredContent.records as Array<Record<string, unknown>>;
+      assert.equal(records.length, 3);
+      assert.equal(
+        records[0]?.article_page_url,
+        `https://app.presscart.test/publisher/articles/${article.article_id}`,
+      );
+      assert.equal(records[0]?.live_url, 'https://outlet.example/valid-article');
+      assert.equal('draft_google_doc_url' in (records[0] ?? {}), false);
+
+      assert.equal(records[1]?.id, '');
+      assert.equal(records[1]?.article_page_url, null);
+      assert.equal('draft_google_doc_url' in (records[1] ?? {}), false);
+
+      assert.equal(records[2]?.id, '..');
+      assert.equal(records[2]?.article_page_url, null);
+      assert.equal('draft_google_doc_url' in (records[2] ?? {}), false);
+    },
+  );
+});

@@ -78,6 +78,12 @@ export function defineDirectoryTool<
 // Real team slugs are a 10-char nanoid or a slugify() of the team name, so punctuation such as
 // `.`, `'` or `~` is legitimate. Reject only whitespace, control characters and URL-structural ones.
 const DIRECTORY_TEAM_SLUG_PATTERN = /^[^\s/\\?#%&=\u0000-\u001f\u007f]+$/;
+const LONE_SURROGATE_PATTERN =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function hasLoneSurrogate(value: string): boolean {
+  return LONE_SURROGATE_PATTERN.test(value);
+}
 
 export const directoryTeamSlugSchema = z
   .string()
@@ -85,8 +91,8 @@ export const directoryTeamSlugSchema = z
   .min(1)
   .max(128)
   .regex(DIRECTORY_TEAM_SLUG_PATTERN, 'team_slug must not contain whitespace, control characters, or / \\ ? # % & =')
-  .refine(slug => !/[\uD800-\uDFFF]/.test(slug), {
-    message: 'team_slug must not contain UTF-16 surrogate code units',
+  .refine(slug => !hasLoneSurrogate(slug), {
+    message: 'team_slug must be valid Unicode',
   })
   .refine(slug => !/^\.+$/.test(slug), {
     message: 'team_slug must not consist only of dots (path traversal)',

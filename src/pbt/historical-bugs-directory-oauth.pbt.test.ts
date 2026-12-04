@@ -400,7 +400,10 @@ test('PBT [ac85d68, 85b8167, 6af212e, 99368f3] directory/results.ts: all 10 buil
 // 2. Directory Policy, Slug Validation, Error Formatting & get_order
 // ============================================================================
 
-test('PBT [645c818, 8441728] directory/tools/definition.ts: directoryTeamSlugSchema rejects dot-only, traversal, control, whitespace, and surrogates while accepting valid slugs', () => {
+test('PBT [645c818, 8441728] directory/tools/definition.ts: directoryTeamSlugSchema rejects dot-only, traversal, control, whitespace, and lone surrogates while accepting valid Unicode surrogate pairs', () => {
+  const loneSurrogatePattern =
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
   fc.assert(
     fc.property(
       fc.oneof(
@@ -421,8 +424,11 @@ test('PBT [645c818, 8441728] directory/tools/definition.ts: directoryTeamSlugSch
           'a&b=2',
           'a\u0000b',
           'a\u007fb',
+          '\uD800',
           'a\uD800b',
           'a\uDC00b',
+          '\uDC00\uD800',
+          'studio-𠮷',
           'team\uD83D\uDE00',
           'acme.co',
           "o'reilly",
@@ -437,7 +443,7 @@ test('PBT [645c818, 8441728] directory/tools/definition.ts: directoryTeamSlugSch
           trimmed.length >= 1 &&
           trimmed.length <= 128 &&
           !/[\s/\\?#%&=\u0000-\u001f\u007f]/.test(trimmed) &&
-          !/[\uD800-\uDFFF]/.test(trimmed) &&
+          !loneSurrogatePattern.test(trimmed) &&
           !/^\.+$/.test(trimmed);
 
         assert.equal(parsed.success, expectedValid, `slug=${JSON.stringify(raw)}`);
@@ -449,6 +455,21 @@ test('PBT [645c818, 8441728] directory/tools/definition.ts: directoryTeamSlugSch
     ),
     { numRuns: 100 },
   );
+
+  for (const validUnicode of ['studio-𠮷', 'team\uD83D\uDE00']) {
+    assert.equal(
+      directoryTeamSlugSchema.safeParse(validUnicode).success,
+      true,
+      `must accept valid surrogate pair ${JSON.stringify(validUnicode)}`,
+    );
+  }
+  for (const loneSurrogate of ['\uD800', 'a\uD800b', 'a\uDC00b', '\uDC00\uD800']) {
+    assert.equal(
+      directoryTeamSlugSchema.safeParse(loneSurrogate).success,
+      false,
+      `must reject lone surrogate ${JSON.stringify(loneSurrogate)}`,
+    );
+  }
 });
 
 test('PBT [5aeb180] directory/tools/index.ts: formatDirectoryToolError never leaks statusText, bodies, or non-400/409 messages', () => {

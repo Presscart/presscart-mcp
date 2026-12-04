@@ -20,7 +20,6 @@ import { resolveDirectoryResource } from './oauth-protocol.js';
 import { createDirectoryMcpServer, createPresscartMcpServer } from './server.js';
 import { createSupabaseJwkSet, type SupabaseJwkSet } from './supabase-oauth.js';
 import type { ServerOptions } from './utils/tool-context.js';
-import { createPresscartResponseCache, type PresscartResponseCache } from './utils/ttl-cache.js';
 import { createServerCardHandler, SERVER_CARD_PATH_SUFFIX } from './server-card.js';
 
 export type OAuthVerifierFactory = (args: {
@@ -53,7 +52,6 @@ export type HttpAppConfig = {
   // Served at OPENAI_APPS_CHALLENGE_PATH for OpenAI plugin-portal domain verification.
   openaiAppsChallengeToken?: string;
   analytics?: PostHogMcpAnalyticsClient;
-  responseCache?: PresscartResponseCache;
 };
 
 export type SessionProfile = 'legacy' | DirectoryProfileId;
@@ -77,6 +75,7 @@ export type HttpApp = {
   app: Express;
   sessions: ReadonlyMap<string, SessionState>;
   cleanupExpiredState: (nowMs?: number) => void;
+  stopAcceptingNewSessions: () => void;
   closeAllSessions: () => Promise<void>;
 };
 
@@ -110,7 +109,7 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
   const maxTokenCacheEntries = Math.max(1, config.maxTokenCacheEntries ?? MAX_TOKEN_CACHE_ENTRIES);
   const oauthEnabled = config.oauth !== undefined;
   const directoryProfiles = config.directoryProfiles ?? [];
-  const responseCache = config.responseCache ?? createPresscartResponseCache();
+  let acceptingNewSessions = true;
 
   const app = express();
   app.set('trust proxy', 1);
@@ -276,9 +275,19 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
           return;
         }
 
+        if (!sessionId && isInitializeRequest(req.body) && !acceptingNewSessions) {
+          sendJsonRpcError(res, 503, -32000, 'Server is shutting down');
+          return;
+        }
+
         const authInfo = oauthEnabled
           ? req.auth
           : await resolveLegacyRequestAuthInfo(req, existingSession);
+
+        if (sessionId && sessions.get(sessionId) !== existingSession) {
+          sendJsonRpcError(res, 404, -32001, 'Session not found');
+          return;
+        }
 
         if (oauthEnabled && existingSession) {
           existingSession.authInfo = validateOAuthSessionAuth(existingSession.authInfo, authInfo);
@@ -297,13 +306,22 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
           return;
         }
 
+        if (!acceptingNewSessions) {
+          sendJsonRpcError(res, 503, -32000, 'Server is shutting down');
+          return;
+        }
+
         const transport = createTransport(req.auth, endpoint.profile);
         const server = endpoint.createServer({
           getSessionAuthInfo: sid => (sid ? findSession(sid)?.authInfo : undefined),
-          responseCache,
         });
 
         await server.connect(transport);
+        if (!acceptingNewSessions) {
+          await transport.close().catch(() => undefined);
+          sendJsonRpcError(res, 503, -32000, 'Server is shutting down');
+          return;
+        }
         await transport.handleRequest(req, res, req.body);
       } catch (error) {
         next(error);
@@ -332,6 +350,11 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
           ? req.auth
           : await resolveLegacyRequestAuthInfo(req, existingSession);
 
+        if (sessions.get(sessionId) !== existingSession) {
+          sendJsonRpcError(res, 404, -32001, 'Session not found');
+          return;
+        }
+
         if (oauthEnabled) {
           existingSession.authInfo = validateOAuthSessionAuth(existingSession.authInfo, req.auth);
         }
@@ -356,6 +379,10 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
       enableDnsRebindingProtection: true,
       allowedOrigins,
       onsessioninitialized: initializedSessionId => {
+        if (!acceptingNewSessions) {
+          void transport.close().catch(() => undefined);
+          return;
+        }
         if (sessions.size >= maxSessions && !sessions.has(initializedSessionId)) {
           cleanupExpiredState();
           while (sessions.size >= maxSessions) {
@@ -390,6 +417,7 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
   }
 
   function touchSession(sessionId: string, session: SessionState) {
+    if (sessions.get(sessionId) !== session) return;
     session.lastSeenAtMs = Date.now();
     sessions.delete(sessionId);
     sessions.set(sessionId, session);
@@ -497,25 +525,25 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
       if (nowMs - cached.verifiedAtMs <= TOKEN_CACHE_TTL_MS) continue;
       tokenCache.delete(token);
     }
+  }
 
-    responseCache.accountName.prune(nowMs);
-    responseCache.locations.prune(nowMs);
-    responseCache.productTypes.prune(nowMs);
+  function stopAcceptingNewSessions() {
+    acceptingNewSessions = false;
   }
 
   async function closeAllSessions() {
-    for (const [sessionId, session] of sessions.entries()) {
+    acceptingNewSessions = false;
+    for (const [sessionId, session] of [...sessions.entries()]) {
+      sessions.delete(sessionId);
       try {
         await session.transport.close();
       } catch {
         // Ignore shutdown cleanup errors.
-      } finally {
-        sessions.delete(sessionId);
       }
     }
   }
 
-  return { app, sessions, cleanupExpiredState, closeAllSessions };
+  return { app, sessions, cleanupExpiredState, stopAcceptingNewSessions, closeAllSessions };
 }
 
 // OpenAI's plugin portal verifies the MCP hostname by fetching this path from the

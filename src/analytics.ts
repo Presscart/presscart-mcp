@@ -18,6 +18,23 @@ const MAX_ERROR_LOG_LENGTH = 300;
 const MAX_TEAM_SLUG_LENGTH = 128;
 
 const REDACTED_PLACEHOLDER = '[redacted]';
+const REDACTED_TRUNCATED_JSON_PLACEHOLDER = '[redacted_truncated_json]';
+
+const UNSAFE_PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+const SAFE_STACK_FRAME_KEYS = new Set([
+  'platform',
+  'filename',
+  'abs_path',
+  'function',
+  'module',
+  'lineno',
+  'colno',
+  'in_app',
+  'instruction_addr',
+  'addr_mode',
+  'chunk_id',
+]);
 
 const REDACTED_ANALYTICS_KEYS = new Set([
   'content_base64',
@@ -26,9 +43,86 @@ const REDACTED_ANALYTICS_KEYS = new Set([
   'draft_google_doc_url',
 ]);
 
-const GOOGLE_DOC_URL_PATTERN = /https?:\/\/docs\.google\.com\/[^\s"'\\<>]+/gi;
-const TRUNCATED_REDACTED_JSON_FIELD_PATTERN =
-  /"((?:brief_|draft_)?google_doc_url|content_base64)"\s*:\s*"[^"]*"?/gi;
+const SENSITIVE_TEXT_REPLACEMENTS: ReadonlyArray<{
+  pattern: RegExp;
+  replacement: string;
+}> = [
+  {
+    pattern: /"((?:brief_|draft_)?google_doc_url|content_base64)"\s*:\s*"[^"]*"?/gi,
+    replacement: `"$1":"${REDACTED_PLACEHOLDER}"`,
+  },
+  {
+    pattern: /https?:\/\/docs\.google\.com\/[^\s"'\\<>]+/gi,
+    replacement: REDACTED_PLACEHOLDER,
+  },
+  {
+    pattern: /https?:\/\/checkout\.stripe\.com\/[^\s"'\\<>]+/gi,
+    replacement: REDACTED_PLACEHOLDER,
+  },
+  {
+    pattern: /("?checkout_(?:link|url)"?(?:\s*[:=]\s*|\s+)["']?)https?:\/\/[^\s"'\\<>]+/gi,
+    replacement: `$1${REDACTED_PLACEHOLDER}`,
+  },
+  {
+    pattern:
+      /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^\s"'\\<>]+/gi,
+    replacement: REDACTED_PLACEHOLDER,
+  },
+  {
+    pattern: /(https?:\/\/)[^/\s@]+@/gi,
+    replacement: `$1${REDACTED_PLACEHOLDER}@`,
+  },
+  {
+    pattern: /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/-]+=*/gi,
+    replacement: REDACTED_PLACEHOLDER,
+  },
+  {
+    pattern: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g,
+    replacement: REDACTED_PLACEHOLDER,
+  },
+  {
+    pattern: /\bpc_[A-Za-z0-9_-]{4,}\b/gi,
+    replacement: REDACTED_PLACEHOLDER,
+  },
+  {
+    pattern: /\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]+\b/gi,
+    replacement: REDACTED_PLACEHOLDER,
+  },
+  {
+    pattern: /\bwhsec_[A-Za-z0-9_-]+\b/gi,
+    replacement: REDACTED_PLACEHOLDER,
+  },
+  {
+    pattern: /\bph[csx]_[A-Za-z0-9_-]+\b/g,
+    replacement: REDACTED_PLACEHOLDER,
+  },
+  {
+    pattern: /\bsb_secret_[A-Za-z0-9_-]+\b/gi,
+    replacement: REDACTED_PLACEHOLDER,
+  },
+  {
+    pattern: /\bsbp_[A-Za-z0-9_-]+\b/gi,
+    replacement: REDACTED_PLACEHOLDER,
+  },
+  {
+    pattern: /\bsk-[A-Za-z0-9_-]{16,}\b/g,
+    replacement: REDACTED_PLACEHOLDER,
+  },
+  {
+    pattern: /([?&](?:token|secret|signature|access_token|refresh_token|api_key|key)=)[^&\s"'\\<>]+/gi,
+    replacement: `$1${REDACTED_PLACEHOLDER}`,
+  },
+  {
+    pattern:
+      /(\b(?:authorization|password|passwd|secret|client_secret|access_token|refresh_token|api[_-]?key|x-amz-signature|x-presscart-api-token|x-presscart-oauth-grant-id)"?\s*[:=]\s*["']?)(?!\[redacted\])[^\s,;'"}\]]+/gi,
+    replacement: `$1${REDACTED_PLACEHOLDER}`,
+  },
+  {
+    pattern: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+    replacement: REDACTED_PLACEHOLDER,
+  },
+];
+
 const SENSITIVE_ERROR_PATTERNS = [
   /\bph[csx]_[A-Za-z0-9_-]+\b/g,
   /\bbearer\s+[A-Za-z0-9._~+/-]+=*/gi,
@@ -222,9 +316,17 @@ export function sanitizeAnalyticsEvent(
   event: AnalyticsCaptureEvent,
   profile: PostHogMcpProfile,
 ): AnalyticsCaptureEvent {
-  const properties: Record<string, unknown> = isRecord(event.properties)
-    ? { ...event.properties }
-    : {};
+  const properties: Record<string, unknown> = {};
+  if (isRecord(event.properties)) {
+    for (const key of Object.keys(event.properties)) {
+      if (!Object.hasOwn(event.properties, key) || isUnsafePrototypeKey(key)) {
+        continue;
+      }
+      setOwnProperty(properties, key, event.properties[key]);
+    }
+  }
+
+  const isDirectoryProfile = profile !== 'legacy';
 
   try {
     if ('$mcp_parameters' in properties && properties.$mcp_parameters !== undefined) {
@@ -233,22 +335,214 @@ export function sanitizeAnalyticsEvent(
       });
     }
 
-    if (profile !== 'legacy') {
+    if (isDirectoryProfile) {
       delete properties.$mcp_response;
-    } else if ('$mcp_response' in properties && properties.$mcp_response !== undefined) {
-      properties.$mcp_response = sanitizeAnalyticsPayload(properties.$mcp_response, {
-        parseJsonStrings: true,
-      });
+      delete properties.$mcp_error_message;
+    } else {
+      if ('$mcp_response' in properties && properties.$mcp_response !== undefined) {
+        properties.$mcp_response = sanitizeAnalyticsResponse(properties.$mcp_response);
+      }
+
+      if ('$mcp_error_message' in properties && properties.$mcp_error_message !== undefined) {
+        if (typeof properties.$mcp_error_message === 'string') {
+          properties.$mcp_error_message = sanitizeSensitiveText(properties.$mcp_error_message);
+        } else {
+          delete properties.$mcp_error_message;
+        }
+      }
+    }
+
+    if ('$exception_list' in properties && properties.$exception_list !== undefined) {
+      const sanitizedList = sanitizeExceptionList(properties.$exception_list, isDirectoryProfile);
+      if (sanitizedList) {
+        properties.$exception_list = sanitizedList;
+      } else {
+        delete properties.$exception_list;
+      }
     }
   } catch {
     delete properties.$mcp_parameters;
     delete properties.$mcp_response;
+    delete properties.$mcp_error_message;
+    delete properties.$exception_list;
   }
 
   return {
     ...event,
     properties,
   };
+}
+
+function sanitizeAnalyticsResponse(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (typeof value === 'string') {
+    return sanitizeAnalyticsString(value, true, seen);
+  }
+
+  if (Array.isArray(value)) {
+    return sanitizeAnalyticsPayload(value, { parseJsonStrings: false }, seen);
+  }
+
+  if (!isRecord(value)) {
+    return value;
+  }
+
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  try {
+    const cleaned: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      if (!Object.hasOwn(value, key) || isUnsafePrototypeKey(key) || isRedactedAnalyticsKey(key)) {
+        continue;
+      }
+      const entryValue = value[key];
+      if (key === 'content' && Array.isArray(entryValue)) {
+        setOwnProperty(cleaned, key, sanitizeResponseContentBlocks(entryValue, seen));
+        continue;
+      }
+      setOwnProperty(
+        cleaned,
+        key,
+        stripRedactedAnalyticsValues(entryValue, { parseJsonStrings: false }, seen),
+      );
+    }
+    return sanitizeSensitiveFields(cleaned);
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function sanitizeResponseContentBlocks(blocks: unknown[], seen: WeakSet<object>): unknown[] {
+  if (seen.has(blocks)) return ['[Circular]'];
+  seen.add(blocks);
+  try {
+    return blocks.map(block => {
+      if (!isRecord(block)) {
+        return stripRedactedAnalyticsValues(block, { parseJsonStrings: false }, seen);
+      }
+      if (seen.has(block)) return '[Circular]';
+      seen.add(block);
+      try {
+        const cleanedBlock: Record<string, unknown> = {};
+        for (const key of Object.keys(block)) {
+          if (
+            !Object.hasOwn(block, key) ||
+            isUnsafePrototypeKey(key) ||
+            isRedactedAnalyticsKey(key)
+          ) {
+            continue;
+          }
+          const entryValue = block[key];
+          if (key === 'text' && typeof entryValue === 'string') {
+            setOwnProperty(cleanedBlock, key, sanitizeAnalyticsString(entryValue, true, seen));
+            continue;
+          }
+          setOwnProperty(
+            cleanedBlock,
+            key,
+            stripRedactedAnalyticsValues(entryValue, { parseJsonStrings: false }, seen),
+          );
+        }
+        return cleanedBlock;
+      } finally {
+        seen.delete(block);
+      }
+    });
+  } finally {
+    seen.delete(blocks);
+  }
+}
+
+function sanitizeExceptionList(
+  exceptionList: unknown,
+  redactAllValues: boolean,
+): unknown[] | undefined {
+  if (!Array.isArray(exceptionList)) {
+    return undefined;
+  }
+
+  return exceptionList.map(entry => {
+    if (!isRecord(entry)) {
+      return { value: REDACTED_PLACEHOLDER };
+    }
+
+    const sanitized: Record<string, unknown> = {};
+    for (const key of Object.keys(entry)) {
+      if (!Object.hasOwn(entry, key) || isUnsafePrototypeKey(key)) {
+        continue;
+      }
+      const fieldValue = entry[key];
+      if (key === 'value') {
+        setOwnProperty(
+          sanitized,
+          key,
+          redactAllValues || typeof fieldValue !== 'string'
+            ? REDACTED_PLACEHOLDER
+            : sanitizeSensitiveText(fieldValue),
+        );
+        continue;
+      }
+      if (key === 'type' && typeof fieldValue === 'string') {
+        setOwnProperty(sanitized, key, sanitizeSensitiveText(fieldValue));
+        continue;
+      }
+      if (key === 'stacktrace' && isRecord(fieldValue)) {
+        setOwnProperty(sanitized, key, sanitizeStacktrace(fieldValue));
+        continue;
+      }
+      if (key === 'mechanism' && isRecord(fieldValue)) {
+        setOwnProperty(
+          sanitized,
+          key,
+          sanitizeAnalyticsPayload(fieldValue, { parseJsonStrings: false }),
+        );
+        continue;
+      }
+      if (key === 'module' || key === 'thread_id') {
+        setOwnProperty(
+          sanitized,
+          key,
+          typeof fieldValue === 'string' ? sanitizeSensitiveText(fieldValue) : fieldValue,
+        );
+      }
+    }
+
+    if (redactAllValues && !('value' in sanitized)) {
+      setOwnProperty(sanitized, 'value', REDACTED_PLACEHOLDER);
+    }
+
+    return sanitized;
+  });
+}
+
+function sanitizeStacktrace(stacktrace: Record<string, unknown>): Record<string, unknown> {
+  const cleaned: Record<string, unknown> = {};
+  if (typeof stacktrace.type === 'string') {
+    setOwnProperty(cleaned, 'type', stacktrace.type);
+  }
+  if (Array.isArray(stacktrace.frames)) {
+    setOwnProperty(
+      cleaned,
+      'frames',
+      stacktrace.frames
+        .filter((frame): frame is Record<string, unknown> => isRecord(frame))
+        .map(frame => {
+          const cleanedFrame: Record<string, unknown> = {};
+          for (const key of Object.keys(frame)) {
+            if (!Object.hasOwn(frame, key) || !SAFE_STACK_FRAME_KEYS.has(key)) {
+              continue;
+            }
+            const frameValue = frame[key];
+            setOwnProperty(
+              cleanedFrame,
+              key,
+              typeof frameValue === 'string' ? sanitizeSensitiveText(frameValue) : frameValue,
+            );
+          }
+          return cleanedFrame;
+        }),
+    );
+  }
+  return cleaned;
 }
 
 function sanitizeAnalyticsPayload(
@@ -287,11 +581,11 @@ function stripRedactedAnalyticsValues(
   seen.add(value);
   try {
     const cleaned: Record<string, unknown> = {};
-    for (const [key, entryValue] of Object.entries(value)) {
-      if (isRedactedAnalyticsKey(key)) {
+    for (const key of Object.keys(value)) {
+      if (!Object.hasOwn(value, key) || isUnsafePrototypeKey(key) || isRedactedAnalyticsKey(key)) {
         continue;
       }
-      cleaned[key] = stripRedactedAnalyticsValues(entryValue, options, seen);
+      setOwnProperty(cleaned, key, stripRedactedAnalyticsValues(value[key], options, seen));
     }
     return cleaned;
   } finally {
@@ -306,25 +600,42 @@ function sanitizeAnalyticsString(
 ): string {
   if (parseJsonStrings) {
     const trimmed = value.trim();
-    if (
-      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-      (trimmed.startsWith('[') && trimmed.endsWith(']'))
-    ) {
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
         const parsed: unknown = JSON.parse(trimmed);
         if (Array.isArray(parsed) || isRecord(parsed)) {
-          const sanitized = sanitizeAnalyticsPayload(parsed, { parseJsonStrings: true }, seen);
+          const sanitized = sanitizeAnalyticsPayload(parsed, { parseJsonStrings: false }, seen);
           return JSON.stringify(sanitized);
         }
       } catch {
-        // Fall through to string-level redaction (e.g. for truncated JSON payloads).
+        // Fail closed when @posthog/mcp truncated a JSON payload before beforeSend.
+        return REDACTED_TRUNCATED_JSON_PLACEHOLDER;
       }
     }
   }
 
-  return value
-    .replace(TRUNCATED_REDACTED_JSON_FIELD_PATTERN, `"$1":"${REDACTED_PLACEHOLDER}"`)
-    .replace(GOOGLE_DOC_URL_PATTERN, REDACTED_PLACEHOLDER);
+  return sanitizeSensitiveText(value);
+}
+
+function sanitizeSensitiveText(value: string): string {
+  let sanitized = value;
+  for (const { pattern, replacement } of SENSITIVE_TEXT_REPLACEMENTS) {
+    sanitized = sanitized.replace(pattern, replacement);
+  }
+  return sanitized;
+}
+
+function isUnsafePrototypeKey(key: string): boolean {
+  return UNSAFE_PROTOTYPE_KEYS.has(key);
+}
+
+function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
 }
 
 function toSnakeCase(key: string): string {

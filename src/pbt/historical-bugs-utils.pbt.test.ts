@@ -740,6 +740,24 @@ test('PBT [34e7564, 223b6ca, 3a91294] price-fields.ts: converts unit_amount pres
     return isPlainRecord(value);
   }
 
+  const oracleFormatters = new Map<string, Intl.NumberFormat | null>();
+  function formatPriceOracle(price: number, rawCurrency: string | undefined): string {
+    const currency =
+      typeof rawCurrency === 'string' && rawCurrency.trim().length > 0
+        ? rawCurrency.trim().toUpperCase()
+        : 'USD';
+    let formatter = oracleFormatters.get(currency);
+    if (formatter === undefined) {
+      try {
+        formatter = new Intl.NumberFormat('en-US', { style: 'currency', currency });
+      } catch {
+        formatter = null;
+      }
+      oracleFormatters.set(currency, formatter);
+    }
+    return formatter ? formatter.format(price) : `${price} ${currency}`;
+  }
+
   fc.assert(
     fc.property(
       fc.array(fc.oneof(priceRecordArb, fc.constant(null), fc.string({ maxLength: 8 })), {
@@ -816,7 +834,9 @@ test('PBT [34e7564, 223b6ca, 3a91294] price-fields.ts: converts unit_amount pres
             const original = recordInputs.find(p => p.id === entry.id);
             if (original) {
               const expectedNumeric = Number(String(original.unit_amount).trim());
-              assert.equal(entry.price, expectedNumeric === 0 ? 0 : expectedNumeric);
+              const expectedPrice = expectedNumeric === 0 ? 0 : expectedNumeric;
+              assert.equal(entry.price, expectedPrice);
+              assert.equal(entry.display_price, formatPriceOracle(expectedPrice, original.currency));
             }
           }
 
@@ -833,6 +853,91 @@ test('PBT [34e7564, 223b6ca, 3a91294] price-fields.ts: converts unit_amount pres
       },
     ),
     { numRuns: 100 },
+  );
+
+  // Exact Intl.NumberFormat oracle across valid ISO currencies and fast-path boundaries (0, -0, negatives, decimals, 1e12).
+  const validIsoCurrencies = [
+    'USD',
+    'EUR',
+    'GBP',
+    'JPY',
+    'KRW',
+    'KWD',
+    'BHD',
+    'CAD',
+    'AUD',
+    'CHF',
+    'INR',
+    'BRL',
+  ] as const;
+  const boundaryPrices = [
+    0,
+    -0,
+    -1,
+    -1234.56,
+    0.01,
+    0.5,
+    1,
+    999,
+    1_000,
+    1_005,
+    1_050,
+    999_999,
+    1_000_000,
+    999_999_999_998,
+    999_999_999_999,
+    1_000_000_000_000,
+    1_000_000_000_001,
+    1_234_567_890_123,
+  ] as const;
+
+  for (const currency of validIsoCurrencies) {
+    const formatter = new Intl.NumberFormat('en-US', { style: 'currency', currency });
+    for (const rawPrice of boundaryPrices) {
+      const out = normalizePriceFields({
+        prices: [{ id: 'p1', unit_amount: rawPrice, currency }],
+      });
+      assert.ok(isPlainRecord(out) && Array.isArray(out.prices));
+      const entry = out.prices[0];
+      assert.ok(isPlainRecord(entry));
+      const expectedPrice = rawPrice === 0 ? 0 : rawPrice;
+      assert.equal(entry.price, expectedPrice);
+      assert.equal(Object.is(entry.price, -0), false);
+      assert.equal(
+        entry.display_price,
+        formatter.format(expectedPrice),
+        `currency=${currency} price=${String(rawPrice)}`,
+      );
+    }
+  }
+
+  fc.assert(
+    fc.property(
+      fc.constantFrom(...validIsoCurrencies),
+      fc.oneof(
+        fc.constantFrom(...boundaryPrices),
+        fc.integer({ min: -1_000_000_000, max: 2_000_000_000_000 }),
+        fc.double({ min: -1_000_000_000, max: 1_000_000_000, noNaN: true, noDefaultInfinity: true }),
+      ),
+      (currency, rawPrice) => {
+        const out = normalizePriceFields({
+          prices: [{ id: 'p1', unit_amount: rawPrice, currency: currency.toLowerCase() }],
+        });
+        assert.ok(isPlainRecord(out) && Array.isArray(out.prices));
+        const entry = out.prices[0];
+        assert.ok(isPlainRecord(entry));
+        const expectedPrice = rawPrice === 0 ? 0 : rawPrice;
+        const expectedDisplay = new Intl.NumberFormat('en-US', {
+          style: 'currency',
+          currency,
+        }).format(expectedPrice);
+        assert.equal(entry.currency, currency);
+        assert.equal(entry.price, expectedPrice);
+        assert.equal(Object.is(entry.price, -0), false);
+        assert.equal(entry.display_price, expectedDisplay);
+      },
+    ),
+    { numRuns: 200 },
   );
 
   // __proto__ and circular safety
@@ -981,37 +1086,142 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
 
   // buildPublisherArticlePageUrl & buildCampaignArticlePageUrl origin & traversal safety
   const appOrigin = new URL(getPresscartAppUrl()).origin;
+  const validUrlSegmentUnits = [
+    ...ALPHA_NUM_CHARS,
+    '-',
+    '_',
+    '.',
+    '~',
+    ' ',
+    '/',
+    '?',
+    '#',
+    '&',
+    "'",
+    'é',
+    'ü',
+    '中',
+    'あ',
+    '𠮷',
+    '🚀',
+  ];
+  const validRawSegmentArb = fc.oneof(
+    SAFE_SEGMENT_ARB,
+    fc
+      .array(fc.constantFrom(...validUrlSegmentUnits), { minLength: 1, maxLength: 20 })
+      .map(units => units.join(''))
+      .filter(segment => !/^\.+$/.test(segment)),
+  );
+
+  // Property A (valid segments): no try/catch — builders must succeed and round-trip every segment safely.
   fc.assert(
     fc.property(
-      fc.string({ minLength: 1, maxLength: 24 }),
-      fc.string({ minLength: 1, maxLength: 24 }),
-      fc.string({ minLength: 1, maxLength: 24 }),
-      fc.string({ minLength: 1, maxLength: 24 }),
+      validRawSegmentArb,
+      validRawSegmentArb,
+      validRawSegmentArb,
+      validRawSegmentArb,
       (teamSlug, profileId, campaignId, articleId) => {
-        try {
-          const pubUrl = new URL(buildPublisherArticlePageUrl(articleId));
-          assert.equal(pubUrl.origin, appOrigin);
-          assert.equal(pubUrl.search, '');
-          assert.equal(pubUrl.hash, '');
-          assert.equal(pubUrl.pathname.split('/').length, 4);
-        } catch {
-          // Rejecting dot-only / lone-surrogate segments is expected.
-        }
+        const pubUrl = new URL(buildPublisherArticlePageUrl(articleId));
+        assert.equal(pubUrl.origin, appOrigin);
+        assert.equal(pubUrl.search, '');
+        assert.equal(pubUrl.hash, '');
+        const pubParts = pubUrl.pathname.split('/');
+        assert.equal(pubParts.length, 4);
+        assert.equal(pubParts[1], 'publisher');
+        assert.equal(pubParts[2], 'articles');
+        assert.equal(decodeURIComponent(pubParts[3]), articleId);
 
-        try {
-          const campUrl = new URL(
-            buildCampaignArticlePageUrl({ teamSlug, profileId, campaignId, articleId }),
-          );
-          assert.equal(campUrl.origin, appOrigin);
-          assert.equal(campUrl.search, '');
-          assert.equal(campUrl.hash, '');
-          assert.equal(campUrl.pathname.split('/').length, 8);
-        } catch {
-          // Rejecting dot-only / encoded-dot / lone-surrogate segments is expected.
-        }
+        const campUrl = new URL(
+          buildCampaignArticlePageUrl({ teamSlug, profileId, campaignId, articleId }),
+        );
+        assert.equal(campUrl.origin, appOrigin);
+        assert.equal(campUrl.search, '');
+        assert.equal(campUrl.hash, '');
+        const campParts = campUrl.pathname.split('/');
+        assert.equal(campParts.length, 8);
+        assert.equal(campParts[2], 'profiles');
+        assert.equal(campParts[4], 'campaigns');
+        assert.equal(campParts[6], 'articles');
+        assert.equal(decodeURIComponent(campParts[1]), teamSlug);
+        assert.equal(decodeURIComponent(campParts[3]), profileId);
+        assert.equal(decodeURIComponent(campParts[5]), campaignId);
+        assert.equal(decodeURIComponent(campParts[7]), articleId);
+
+        const preEncodedUrl = new URL(
+          buildCampaignArticlePageUrl({
+            teamSlug: encodeURIComponent(teamSlug),
+            profileId: encodeURIComponent(profileId),
+            campaignId: encodeURIComponent(campaignId),
+            articleId: encodeURIComponent(articleId),
+          }),
+        );
+        assert.equal(preEncodedUrl.origin, appOrigin);
+        assert.equal(preEncodedUrl.search, '');
+        assert.equal(preEncodedUrl.hash, '');
+        const preEncodedParts = preEncodedUrl.pathname.split('/');
+        assert.equal(preEncodedParts.length, 8);
+        assert.equal(decodeURIComponent(preEncodedParts[1]), teamSlug);
+        assert.equal(decodeURIComponent(preEncodedParts[3]), profileId);
+        assert.equal(decodeURIComponent(preEncodedParts[5]), campaignId);
+        assert.equal(decodeURIComponent(preEncodedParts[7]), articleId);
       },
     ),
     { numRuns: 100 },
+  );
+
+  // Property B (rejected segments): dot-only, encoded dots, and lone surrogates must always throw.
+  const dotOnlyArb = fc.oneof(
+    fc.constant(''),
+    fc.integer({ min: 1, max: 6 }).map(count => '.'.repeat(count)),
+  );
+  const loneSurrogateArb = fc
+    .tuple(
+      fc.string({ unit: fc.constantFrom(...SAFE_PATH_CHARS), maxLength: 6 }),
+      fc.constantFrom('\uD800', '\uDBFF', '\uDC00', '\uDFFF'),
+      fc.string({ unit: fc.constantFrom(...SAFE_PATH_CHARS), maxLength: 6 }),
+    )
+    .map(([prefix, surrogate, suffix]) => `${prefix}${surrogate}${suffix}`);
+  const rejectedRawSegmentArb = fc.oneof(dotOnlyArb, loneSurrogateArb);
+  const encodedDotSegmentArb = fc
+    .array(fc.constantFrom('.', '%2e', '%2E'), { minLength: 1, maxLength: 5 })
+    .map(parts => parts.join(''))
+    .filter(segment => segment.includes('%'));
+  const campaignPositionArb = fc.constantFrom<'teamSlug' | 'profileId' | 'campaignId' | 'articleId'>(
+    'teamSlug',
+    'profileId',
+    'campaignId',
+    'articleId',
+  );
+
+  fc.assert(
+    fc.property(rejectedRawSegmentArb, campaignPositionArb, (badSegment, position) => {
+      assert.throws(() => buildPublisherArticlePageUrl(badSegment));
+      assert.throws(() =>
+        buildCampaignArticlePageUrl({
+          teamSlug: 'acme',
+          profileId: 'p1',
+          campaignId: 'c1',
+          articleId: 'a1',
+          [position]: badSegment,
+        }),
+      );
+    }),
+    { numRuns: 100 },
+  );
+
+  fc.assert(
+    fc.property(encodedDotSegmentArb, campaignPositionArb, (encodedDot, position) => {
+      assert.throws(() =>
+        buildCampaignArticlePageUrl({
+          teamSlug: 'acme',
+          profileId: 'p1',
+          campaignId: 'c1',
+          articleId: 'a1',
+          [position]: encodedDot,
+        }),
+      );
+    }),
+    { numRuns: 60 },
   );
 
   for (const bad of ['', '.', '..', '...', '\uD800']) {
