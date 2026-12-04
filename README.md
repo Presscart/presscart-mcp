@@ -64,6 +64,14 @@ Optional OpenAI plugin domain verification:
 export OPENAI_APPS_CHALLENGE_TOKEN="<challenge_token_from_openai_portal>"
 ```
 
+Optional PostHog MCP Analytics settings:
+
+```bash
+export POSTHOG_PROJECT_TOKEN="<posthog_project_token>"
+export POSTHOG_HOST="https://us.i.posthog.com"
+export POSTHOG_MCP_SERVER_BUILD="<git-sha-or-container-digest>"
+```
+
 Notes:
 - `PRESSCART_API_URL` must point at the app API base that exposes `/teams/*` routes, not a public-api-only base.
 - `PRESSCART_APP_URL` controls direct application links returned by tools such as `list_publisher_articles`. Set it per environment so staging MCP links open staging.
@@ -224,6 +232,31 @@ Before submitting to a directory:
 1. Verify in staging that Supabase OAuth accepts the forwarded directory `resource` value.
 2. The Presscart API gives tokens from a directory sign-in that route's audience (presscart-app #910). Confirm this on staging before submission.
 
+## Analytics (PostHog MCP Analytics)
+
+When `POSTHOG_PROJECT_TOKEN` is set, the server instruments MCP sessions with `@posthog/mcp` and `posthog-node`. Leave `POSTHOG_PROJECT_TOKEN` unset to disable analytics completely.
+
+- `POSTHOG_PROJECT_TOKEN` — PostHog project token (required to enable analytics; keep out of git).
+- `POSTHOG_HOST` — Optional PostHog ingest host URL (defaults to `https://us.i.posthog.com`).
+- `POSTHOG_MCP_SERVER_BUILD` — Optional build identifier (such as a Git SHA or container image digest), recorded as `$mcp_server_build`.
+
+Profile behavior and directory compliance:
+
+- Canonical `/mcp` (`mcp_profile: "legacy"`) enables intent capture (`context` -> `$mcp_intent`), model capture (`llm_model` -> `$mcp_llm_model`), and conversation correlation (`conversation_id`), while keeping virtual feedback/missing-tool extensions off (`reportMissing: false`, `collectFeedback: false`).
+- Directory routes (`/mcp/openai` -> `mcp_profile: "openai"`, `/mcp/claude-directory` -> `mcp_profile: "claude-directory"`) disable all parameter injection and virtual tools (`context: false`, `captureModel: false`, `enableConversationId: false`, `reportMissing: false`, `collectFeedback: false`) so zero extra arguments or result text blocks are added, and omit `$mcp_response` completely.
+
+Captured events, attribution, and redaction:
+
+- Captures `$mcp_initialize`, `$mcp_tools_list`, `$mcp_tool_call`, `$mcp_unknown_tool`, and `$exception` (alongside failed tool calls), plus `mcp_profile`, `auth_mode`, and optional `team_slug` / `team_id`.
+- OAuth sessions identify by Supabase `sub` with `name`, `email`, and `auth_mode: "oauth"` (and attach `$groups.team` when `team_id` is passed). Legacy direct API-token sessions identify as `team:<team_id>` with `$groups.team` and `auth_mode: "api_token"`. Unauthenticated requests stay anonymous and personless.
+- Before sending to PostHog, `beforeSend` strips `content_base64` (including nested `document.content_base64` and `files[].content_base64`), `google_doc_url`, `brief_google_doc_url`, `draft_google_doc_url`, and sensitive fields (`sanitizeSensitiveFields`: secrets, Stripe/payment identifiers, checkout links, customer/invoice/email fields) from `$mcp_parameters` and (on `/mcp`) `$mcp_response`. On directory routes, `$mcp_response` is removed entirely.
+
+On Cloudflare Workers, configure the project token as a Worker secret:
+
+```bash
+npx -y wrangler@4.163.0 secret put POSTHOG_PROJECT_TOKEN
+```
+
 ## Hosted deployment shape
 
 ### MCP OAuth mode
@@ -294,7 +327,7 @@ npx -y wrangler@4.163.0 containers list                                     # th
 curl -s -o /dev/null -w '%{http_code}\n' https://mcp.presscart.com/health
 ```
 
-`MCP_INTERNAL_AUTH_TOKEN` is a Worker secret. Deploys keep it, so only set it on purpose with `npx -y wrangler@4.163.0 secret put MCP_INTERNAL_AUTH_TOKEN` (this deploys a new version right away). Vars in the config replace the deployed vars on every deploy.
+`MCP_INTERNAL_AUTH_TOKEN` and (when analytics is enabled) `POSTHOG_PROJECT_TOKEN` are Worker secrets. Deploys keep them, so only set them on purpose with `npx -y wrangler@4.163.0 secret put MCP_INTERNAL_AUTH_TOKEN` or `npx -y wrangler@4.163.0 secret put POSTHOG_PROJECT_TOKEN` (this deploys a new version right away). Vars in the config replace the deployed vars on every deploy.
 
 `wrangler rollback` only moves the Worker back. The container application keeps the newest image, so a broken server stays broken. To roll back the server, deploy the previous release again, either from its tag or with `image` pinned to its registry digest (`containers info <id>` shows the current one):
 
@@ -438,6 +471,6 @@ Notes:
 
 ## OpenAI plugin
 
-`plugins/openai/` holds the skills-only Presscart Placement Advisor 0.1.1 package for the OpenAI plugin directory. It has no MCP connection yet.
-Test and package it with `cd plugins/openai && npm test && npm run package` (output goes to the gitignored `dist/`). To rebuild, run `rm -rf dist && npm run package`; the packager intentionally refuses to overwrite an existing archive.
+`plugins/openai/` holds the Presscart `0.2.0` package for the OpenAI plugin directory, connecting to the read-only `/mcp/openai` directory endpoint with two account skills (`check-order-status`, `report-campaign-progress`).
+Test and package it with `cd plugins/openai && npm test && npm run package -- --mcp-url https://<production-mcp-host>/mcp/openai` (output goes to the gitignored `dist/`). To rebuild, run `rm -rf dist` first; the packager intentionally refuses to overwrite an existing archive.
 Release blockers and portal submission notes are in `plugins/openai/SUBMISSION.md`.

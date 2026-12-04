@@ -1,0 +1,585 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { test } from 'node:test';
+import { gunzipSync } from 'node:zlib';
+
+import type { AnalyticsCaptureEvent } from './analytics.js';
+
+process.env.PRESSCART_API_URL = 'https://api.presscart.test';
+process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
+delete process.env.PRESSCART_APP_URL;
+
+const { createPostHogMcpClient, sanitizeAnalyticsEvent } = await import('./analytics.js');
+const { DIRECTORY_PROFILES } = await import('./directory/policy.js');
+const { env } = await import('./env.js');
+const { connectInMemoryClient, jsonResponse } = await import('./directory/mcp-client.fixtures.js');
+const { createDirectoryMcpServer, createPresscartMcpServer } = await import('./server.js');
+
+const TEAM_ID = '11111111-1111-4111-8111-111111111111';
+const ARTICLE_ID = '22222222-2222-4222-8222-222222222222';
+const PRESSCART_API_ORIGIN = new URL(env.PRESSCART_API_URL).origin;
+
+type CapturedPostHogEvent = {
+  event: string;
+  distinct_id: string;
+  properties: Record<string, unknown>;
+  options?: Record<string, unknown>;
+  timestamp?: string;
+};
+
+type CapturedPostHogRequest = {
+  method: string;
+  path: string;
+  batch: CapturedPostHogEvent[];
+};
+
+type LocalPostHogServer = {
+  host: string;
+  requests: CapturedPostHogRequest[];
+  events: () => CapturedPostHogEvent[];
+  close: () => Promise<void>;
+};
+
+async function startLocalPostHogServer(): Promise<LocalPostHogServer> {
+  const requests: CapturedPostHogRequest[] = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks);
+      const bodyText =
+        req.headers['content-encoding'] === 'gzip'
+          ? gunzipSync(raw).toString('utf8')
+          : raw.toString('utf8');
+
+      let batch: CapturedPostHogEvent[] = [];
+      if (bodyText.length > 0) {
+        const parsed = JSON.parse(bodyText) as {
+          batch?: CapturedPostHogEvent[];
+          event?: string;
+          distinct_id?: string;
+          properties?: Record<string, unknown>;
+        };
+        if (Array.isArray(parsed.batch)) {
+          batch = parsed.batch;
+        } else if (typeof parsed.event === 'string') {
+          batch = [
+            {
+              event: parsed.event,
+              distinct_id: parsed.distinct_id ?? '',
+              properties: parsed.properties ?? {},
+            },
+          ];
+        }
+      }
+
+      requests.push({
+        method: req.method ?? 'POST',
+        path: req.url ?? '/',
+        batch,
+      });
+
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 1, results: {} }));
+    });
+  });
+
+  await new Promise<void>(resolve => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+
+  return {
+    host: `http://127.0.0.1:${address.port}`,
+    requests,
+    events: () => requests.flatMap(request => request.batch),
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close(error => (error ? reject(error) : resolve()));
+      }),
+  };
+}
+
+// Stubs only Presscart upstream API calls while letting loopback PostHog HTTP requests run normally.
+async function withPresscartApiStub<T>(
+  responder: (url: URL, init?: RequestInit) => Response | Promise<Response>,
+  run: () => Promise<T>,
+): Promise<T> {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin === PRESSCART_API_ORIGIN) {
+      return responder(url, init);
+    }
+    return originalFetch(input, init);
+  };
+
+  try {
+    return await run();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+const oauthAuthInfo = {
+  token: 'oauth-access-token',
+  extra: {
+    source: 'mcp',
+    sub: 'user-oauth-1',
+    oauth_grant_id: 'grant-1',
+    email: 'buyer@acme.test',
+    first_name: 'Ada',
+    last_name: 'Lovelace',
+  },
+};
+
+const apiTokenAuthInfo = {
+  token: 'pc_test_token',
+  extra: {
+    source: 'api_token',
+    team_id: TEAM_ID,
+    presscart_api_token: 'pc_test_token',
+  },
+};
+
+test('canonical /mcp injects analytics params, captures OAuth identity/groups, and redacts sensitive payloads', async () => {
+  const mockPostHog = await startLocalPostHogServer();
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_canonical_key',
+    host: mockPostHog.host,
+    serverBuild: 'sha-abc123',
+  });
+
+  const server = createPresscartMcpServer(
+    { getSessionAuthInfo: () => oauthAuthInfo },
+    analytics,
+  );
+  const { client, close } = await connectInMemoryClient(server);
+
+  try {
+    const listed = await client.listTools();
+    const listProfilesTool = listed.tools.find(tool => tool.name === 'list_profiles');
+    assert.ok(listProfilesTool);
+    const inputProps = (listProfilesTool.inputSchema.properties ?? {}) as Record<string, unknown>;
+    assert.ok('context' in inputProps);
+    assert.ok('llm_model' in inputProps);
+    assert.ok('conversation_id' in inputProps);
+
+    await withPresscartApiStub(
+      url => {
+        if (url.pathname === `/teams/${TEAM_ID}/profiles`) {
+          return jsonResponse({ records: [{ id: 'profile-1', name: 'Acme Brand' }] });
+        }
+        if (url.pathname === '/teams/acme/files/upload') {
+          return jsonResponse({
+            id: 'file-1',
+            file_name: 'brief.pdf',
+            stripe_customer_id: 'cus_secret_123',
+            checkout_link: 'https://checkout.stripe.com/secret',
+          });
+        }
+        if (url.pathname === `/teams/acme/articles/${ARTICLE_ID}/upload-own-article`) {
+          return jsonResponse({
+            id: ARTICLE_ID,
+            status: 'draft-ready-for-review',
+            google_doc_url: 'https://docs.google.com/document/d/secret-doc-id/edit',
+            brief_google_doc_url: 'https://docs.google.com/document/d/brief-doc-id/edit',
+            draft_google_doc_url: 'https://docs.google.com/document/d/draft-doc-id/edit',
+            client_secret: 'whsec_super_secret',
+            customer_email: 'private-customer@acme.test',
+          });
+        }
+        return jsonResponse({ ok: true });
+      },
+      async () => {
+        const profilesResult = await client.callTool({
+          name: 'list_profiles',
+          arguments: {
+            team_id: TEAM_ID,
+            context: 'Check profiles for client workspace',
+            llm_model: 'claude-sonnet-4-6',
+          },
+        });
+        assert.equal(profilesResult.isError, undefined);
+
+        const sampleBase64 = Buffer.from('%PDF-1.4 sensitive-base64-payload').toString('base64');
+        const uploadFilesResult = await client.callTool({
+          name: 'upload_files',
+          arguments: {
+            team_slug: 'acme',
+            files: [
+              {
+                file_name: 'brief.pdf',
+                mime_type: 'application/pdf',
+                content_base64: sampleBase64,
+              },
+            ],
+            context: 'Upload client brief PDF',
+            llm_model: 'claude-sonnet-4-6',
+          },
+        });
+        assert.equal(uploadFilesResult.isError, undefined);
+
+        const uploadArticleResult = await client.callTool({
+          name: 'upload_article',
+          arguments: {
+            team_slug: 'acme',
+            article_id: ARTICLE_ID,
+            source: 'google_doc',
+            google_doc_url: 'https://docs.google.com/document/d/secret-doc-id/edit',
+            context: 'Attach client Google Doc draft',
+            llm_model: 'claude-sonnet-4-6',
+          },
+        });
+        assert.equal(uploadArticleResult.isError, undefined);
+      },
+    );
+
+    await analytics.flush();
+
+    const captureRequests = mockPostHog.requests.filter(
+      req => req.path.includes('/batch') || req.path.includes('/i/v1/analytics/events'),
+    );
+    assert.ok(captureRequests.length >= 1);
+
+    const events = mockPostHog.events();
+    const toolCalls = events.filter(event => event.event === '$mcp_tool_call');
+    assert.equal(toolCalls.length, 3);
+
+    const profilesEvent = toolCalls.find(
+      event => event.properties.$mcp_tool_name === 'list_profiles',
+    );
+    assert.ok(profilesEvent);
+    assert.equal(profilesEvent.distinct_id, 'user-oauth-1');
+    assert.equal(profilesEvent.properties.$mcp_intent, 'Check profiles for client workspace');
+    assert.equal(profilesEvent.properties.$mcp_llm_model, 'claude-sonnet-4-6');
+    assert.deepEqual(profilesEvent.properties.$groups, { team: TEAM_ID });
+    assert.equal(profilesEvent.properties.mcp_profile, 'legacy');
+    assert.equal(profilesEvent.properties.auth_mode, 'oauth');
+    assert.equal(profilesEvent.properties.team_id, TEAM_ID);
+    assert.equal(profilesEvent.properties.$mcp_server_build, 'sha-abc123');
+    assert.deepEqual(profilesEvent.properties.$set, {
+      name: 'Ada Lovelace',
+      email: 'buyer@acme.test',
+      auth_mode: 'oauth',
+    });
+
+    const uploadFilesEvent = toolCalls.find(
+      event => event.properties.$mcp_tool_name === 'upload_files',
+    );
+    assert.ok(uploadFilesEvent);
+    assert.equal(uploadFilesEvent.properties.team_slug, 'acme');
+    const serializedUploadFiles = JSON.stringify(uploadFilesEvent);
+    const sampleBase64 = Buffer.from('%PDF-1.4 sensitive-base64-payload').toString('base64');
+    assert.equal(serializedUploadFiles.includes(sampleBase64), false);
+    assert.equal(serializedUploadFiles.includes('content_base64'), false);
+    assert.equal(serializedUploadFiles.includes('cus_secret_123'), false);
+    assert.equal(serializedUploadFiles.includes('checkout_link'), false);
+    assert.equal(serializedUploadFiles.includes('brief.pdf'), true);
+
+    const uploadArticleEvent = toolCalls.find(
+      event => event.properties.$mcp_tool_name === 'upload_article',
+    );
+    assert.ok(uploadArticleEvent);
+    const serializedUploadArticle = JSON.stringify(uploadArticleEvent);
+    const serializedArticleParams = JSON.stringify(uploadArticleEvent.properties.$mcp_parameters);
+    const serializedArticleResponse = JSON.stringify(uploadArticleEvent.properties.$mcp_response);
+    assert.equal(serializedUploadArticle.includes('secret-doc-id'), false);
+    assert.equal(serializedUploadArticle.includes('brief-doc-id'), false);
+    assert.equal(serializedUploadArticle.includes('draft-doc-id'), false);
+    assert.equal(serializedUploadArticle.includes('brief_google_doc_url'), false);
+    assert.equal(serializedUploadArticle.includes('draft_google_doc_url'), false);
+    assert.equal(serializedUploadArticle.includes('whsec_super_secret'), false);
+    assert.equal(serializedUploadArticle.includes('private-customer@acme.test'), false);
+    assert.equal(serializedArticleParams.includes('google_doc_url'), false);
+    assert.equal(serializedArticleResponse.includes('google_doc_url'), false);
+    assert.equal(serializedArticleResponse.includes('brief_google_doc_url'), false);
+    assert.equal(serializedArticleResponse.includes('draft_google_doc_url'), false);
+    assert.equal(serializedArticleResponse.includes('client_secret'), false);
+    assert.equal(serializedArticleResponse.includes('customer_email'), false);
+  } finally {
+    await close();
+    await analytics.shutdown();
+    await mockPostHog.close();
+  }
+});
+
+test('directory profile (openai) injects zero schema params, strips $mcp_response, and captures latency', async () => {
+  const mockPostHog = await startLocalPostHogServer();
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_directory_key',
+    host: mockPostHog.host,
+  });
+
+  const server = createDirectoryMcpServer(
+    DIRECTORY_PROFILES.openai,
+    { getSessionAuthInfo: () => oauthAuthInfo },
+    analytics,
+  );
+  const { client, close } = await connectInMemoryClient(server);
+
+  try {
+    const listed = await client.listTools();
+    assert.equal(listed.tools.length, DIRECTORY_PROFILES.openai.tools.length);
+    for (const tool of listed.tools) {
+      const props = (tool.inputSchema.properties ?? {}) as Record<string, unknown>;
+      assert.equal('context' in props, false, `${tool.name} must not inject context`);
+      assert.equal('llm_model' in props, false, `${tool.name} must not inject llm_model`);
+      assert.equal(
+        'conversation_id' in props,
+        false,
+        `${tool.name} must not inject conversation_id`,
+      );
+      assert.notEqual(tool.name, 'get_more_tools');
+      assert.notEqual(tool.name, 'send_feedback');
+    }
+
+    await withPresscartApiStub(
+      () =>
+        jsonResponse({
+          id: TEAM_ID,
+          name: 'Acme Press',
+          slug: 'acme',
+          profiles: [{ id: '33333333-3333-4333-8333-333333333333', name: 'Acme Brand' }],
+        }),
+      async () => {
+        const result = await client.callTool({
+          name: 'get_team',
+          arguments: { team_slug: 'acme' },
+        });
+        assert.equal(result.isError, undefined);
+        // Must not inject _mcp_instructions or extra conversation prompt-back blocks.
+        const structured = result.structuredContent as Record<string, unknown> | undefined;
+        assert.equal(structured && '_mcp_instructions' in structured, false);
+        assert.equal(Array.isArray(result.content) ? result.content.length : 0, 1);
+      },
+    );
+
+    await analytics.flush();
+
+    const toolCallEvent = mockPostHog
+      .events()
+      .find(event => event.event === '$mcp_tool_call' && event.properties.$mcp_tool_name === 'get_team');
+    assert.ok(toolCallEvent);
+    assert.equal(toolCallEvent.distinct_id, 'user-oauth-1');
+    assert.equal(toolCallEvent.properties.mcp_profile, 'openai');
+    assert.equal(toolCallEvent.properties.auth_mode, 'oauth');
+    assert.equal(toolCallEvent.properties.team_slug, 'acme');
+    assert.equal(typeof toolCallEvent.properties.$mcp_duration_ms, 'number');
+    assert.equal('$mcp_response' in toolCallEvent.properties, false);
+    assert.equal(JSON.stringify(toolCallEvent).includes('Acme Press'), false);
+  } finally {
+    await close();
+    await analytics.shutdown();
+    await mockPostHog.close();
+  }
+});
+
+test('API-token session attributes distinct_id to team:<id> and attaches team group', async () => {
+  const mockPostHog = await startLocalPostHogServer();
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_api_token_key',
+    host: mockPostHog.host,
+  });
+
+  const server = createPresscartMcpServer(
+    { getSessionAuthInfo: () => apiTokenAuthInfo },
+    analytics,
+  );
+  const { client, close } = await connectInMemoryClient(server);
+
+  try {
+    await withPresscartApiStub(
+      () => jsonResponse({ records: [{ id: TEAM_ID, slug: 'acme', name: 'Acme' }] }),
+      async () => {
+        const result = await client.callTool({
+          name: 'list_teams',
+          arguments: { context: 'Inspect available teams' },
+        });
+        assert.equal(result.isError, undefined);
+      },
+    );
+
+    await analytics.flush();
+
+    const toolCallEvent = mockPostHog
+      .events()
+      .find(event => event.event === '$mcp_tool_call');
+    assert.ok(toolCallEvent);
+    assert.equal(toolCallEvent.distinct_id, `team:${TEAM_ID}`);
+    assert.deepEqual(toolCallEvent.properties.$groups, { team: TEAM_ID });
+    assert.equal(toolCallEvent.properties.auth_mode, 'api_token');
+    assert.equal(toolCallEvent.properties.team_id, TEAM_ID);
+    assert.deepEqual(toolCallEvent.properties.$set, { auth_mode: 'api_token' });
+  } finally {
+    await close();
+    await analytics.shutdown();
+    await mockPostHog.close();
+  }
+});
+
+test('flush() and shutdown() deliver queued events and cleanly close the local PostHog mock server', async () => {
+  const mockPostHog = await startLocalPostHogServer();
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_flush_shutdown_key',
+    host: mockPostHog.host,
+  });
+
+  const server = createPresscartMcpServer({}, analytics);
+  const { client, close } = await connectInMemoryClient(server);
+
+  try {
+    await client.listTools();
+    await analytics.flush();
+    const afterFlushCount = mockPostHog.events().length;
+    assert.ok(afterFlushCount >= 1);
+
+    await client.listTools();
+    await close();
+    await analytics.shutdown();
+
+    const afterShutdownEvents = mockPostHog.events();
+    assert.ok(afterShutdownEvents.length > afterFlushCount);
+    const listEvents = afterShutdownEvents.filter(event => event.event === '$mcp_tools_list');
+    assert.equal(listEvents.length, 2);
+    // Unauthenticated session stays anonymous and personless.
+    assert.equal(listEvents[0]?.properties.auth_mode, 'anonymous');
+    assert.equal(
+      listEvents[0]?.options?.process_person_profile ??
+        listEvents[0]?.properties.$process_person_profile,
+      false,
+    );
+  } finally {
+    await mockPostHog.close();
+  }
+});
+
+test('sanitizeAnalyticsEvent redacts nested parameters, JSON-string responses, and falls back safely on error', () => {
+  const baseEvent: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_parameters: {
+        request: {
+          params: {
+            arguments: {
+              team_slug: 'acme',
+              document: {
+                file_name: 'draft.docx',
+                content_base64: 'BASE64_PAYLOAD_1',
+              },
+              files: [{ file_name: 'a.pdf', content_base64: 'BASE64_PAYLOAD_2' }],
+              google_doc_url: 'https://docs.google.com/document/d/doc-1/edit',
+              brief_google_doc_url: 'https://docs.google.com/document/d/doc-2/edit',
+              draft_google_doc_url: 'https://docs.google.com/document/d/doc-3/edit',
+              client_secret: 'secret-value',
+            },
+          },
+        },
+      },
+      $mcp_response: {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              id: 'article-1',
+              brief_google_doc_url: 'https://docs.google.com/document/d/brief-1/edit',
+              draft_google_doc_url: 'https://docs.google.com/document/d/draft-1/edit',
+              google_doc_url: 'https://docs.google.com/document/d/doc-4/edit',
+              stripe_payment_intent_id: 'pi_123',
+              customer_email: 'hidden@acme.test',
+            }),
+          },
+        ],
+        structuredContent: {
+          id: 'article-1',
+          brief_google_doc_url: 'https://docs.google.com/document/d/brief-1/edit',
+          checkout_link: 'https://checkout.stripe.com/pay/cs_test',
+        },
+      },
+    },
+  };
+
+  const legacySanitized = sanitizeAnalyticsEvent(baseEvent, 'legacy');
+  const legacySerialized = JSON.stringify(legacySanitized);
+  assert.equal(legacySerialized.includes('BASE64_PAYLOAD_1'), false);
+  assert.equal(legacySerialized.includes('BASE64_PAYLOAD_2'), false);
+  assert.equal(legacySerialized.includes('docs.google.com'), false);
+  assert.equal(legacySerialized.includes('secret-value'), false);
+  assert.equal(legacySerialized.includes('pi_123'), false);
+  assert.equal(legacySerialized.includes('hidden@acme.test'), false);
+  assert.equal(legacySerialized.includes('checkout.stripe.com'), false);
+  assert.equal(legacySerialized.includes('draft.docx'), true);
+  assert.equal(legacySerialized.includes('article-1'), true);
+
+  const claudeDirSanitized = sanitizeAnalyticsEvent(baseEvent, 'claude-directory');
+  assert.equal('$mcp_response' in claudeDirSanitized.properties, false);
+  assert.equal(JSON.stringify(claudeDirSanitized).includes('BASE64_PAYLOAD_1'), false);
+
+  const hostileParameters: Record<string, unknown> = {};
+  Object.defineProperty(hostileParameters, 'boom', {
+    enumerable: true,
+    get() {
+      throw new Error('Unexpected getter failure');
+    },
+  });
+  const failingEvent: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      mcp_profile: 'legacy',
+      $mcp_parameters: hostileParameters,
+      $mcp_response: { secret: 'must-not-leak' },
+    },
+  };
+  const fallbackResult = sanitizeAnalyticsEvent(failingEvent, 'legacy');
+  assert.equal(fallbackResult.properties.mcp_profile, 'legacy');
+  assert.equal('$mcp_parameters' in fallbackResult.properties, false);
+  assert.equal('$mcp_response' in fallbackResult.properties, false);
+});
+
+test('PostHog delivery errors are caught and logged without leaking API keys or PII', async () => {
+  const secretApiKey = 'phc_secret_token_should_never_log';
+  const server = http.createServer((_req, res) => {
+    res.writeHead(400, { 'content-type': 'text/plain' });
+    res.end(`Rejected token ${secretApiKey} for buyer@acme.test`);
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(arg => String(arg)).join(' '));
+  };
+
+  const analytics = createPostHogMcpClient({
+    apiKey: secretApiKey,
+    host: `http://127.0.0.1:${address.port}`,
+  });
+
+  try {
+    analytics.posthog.capture({ distinctId: 'user-1', event: 'test_error_resilience' });
+    await analytics.flush();
+    assert.ok(warnings.length >= 1);
+    const combinedWarnings = warnings.join('\n');
+    assert.equal(combinedWarnings.includes(secretApiKey), false);
+    assert.equal(combinedWarnings.includes('buyer@acme.test'), false);
+    assert.equal(combinedWarnings.includes('PostHog MCP analytics error.'), true);
+  } finally {
+    console.warn = originalWarn;
+    await analytics.shutdown();
+    await new Promise<void>((resolve, reject) =>
+      server.close(error => (error ? reject(error) : resolve())),
+    );
+  }
+});

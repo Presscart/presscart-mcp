@@ -4,8 +4,12 @@ import { test } from 'node:test';
 process.env.PRESSCART_API_URL = 'https://api.example.com';
 delete process.env.MCP_DIRECTORY_PROFILES;
 delete process.env.OPENAI_APPS_CHALLENGE_TOKEN;
+delete process.env.POSTHOG_PROJECT_TOKEN;
+delete process.env.POSTHOG_HOST;
+delete process.env.POSTHOG_MCP_SERVER_BUILD;
 
-const { booleanEnvSchema, env, optionalTrimmedEnvSchema } = await import('./env.js');
+const { booleanEnvSchema, env, optionalTrimmedEnvSchema, optionalTrimmedUrlEnvSchema } =
+  await import('./env.js');
 
 test('parses explicit true environment values', () => {
   for (const value of [true, 'true', '1']) {
@@ -38,4 +42,23 @@ test('treats blank optional values as unset and trims surrounding whitespace', (
     assert.equal(optionalTrimmedEnvSchema.parse(value), undefined);
   }
   assert.equal(optionalTrimmedEnvSchema.parse('  token-placeholder\n'), 'token-placeholder');
+});
+
+test('defaults PostHog analytics env vars to undefined when unset', () => {
+  assert.equal(env.POSTHOG_PROJECT_TOKEN, undefined);
+  assert.equal(env.POSTHOG_HOST, undefined);
+  assert.equal(env.POSTHOG_MCP_SERVER_BUILD, undefined);
+});
+
+test('treats blank optional URL values as unset, trims valid URLs, and rejects invalid URLs', () => {
+  for (const value of [undefined, '', '   ', '\n']) {
+    assert.equal(optionalTrimmedUrlEnvSchema.parse(value), undefined);
+  }
+  assert.equal(
+    optionalTrimmedUrlEnvSchema.parse('  https://us.i.posthog.com\n'),
+    'https://us.i.posthog.com',
+  );
+  for (const invalid of ['not-a-url', 'us.i.posthog.com', '://missing-scheme']) {
+    assert.throws(() => optionalTrimmedUrlEnvSchema.parse(invalid));
+  }
 });

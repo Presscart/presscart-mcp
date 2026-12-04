@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { test } from 'node:test';
+import { gunzipSync } from 'node:zlib';
 
 process.env.PRESSCART_API_URL = 'https://api.presscart.test';
 process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 delete process.env.PRESSCART_APP_URL;
 
+const { createPostHogMcpClient } = await import('./analytics.js');
 const { createDirectoryMcpServer, createPresscartMcpServer } = await import('./server.js');
 const { DIRECTORY_PROFILES, DIRECTORY_PROFILE_IDS, STAGE_A_TOOLS } = await import(
   './directory/policy.js'
@@ -211,5 +214,115 @@ test('directory tool descriptions stay neutral and mention only registered tools
     }
   } finally {
     await close();
+  }
+});
+
+test('tools/list cache returns identical schemas across multiple sessions without cross-contamination', async () => {
+  const first = await connectInMemoryClient(createPresscartMcpServer({}));
+  const second = await connectInMemoryClient(createPresscartMcpServer({}));
+  try {
+    const firstList = await first.client.listTools();
+    const secondList = await second.client.listTools();
+    assert.deepEqual(secondList.tools, firstList.tools);
+    assert.notEqual(secondList.tools, firstList.tools);
+    assert.notEqual(secondList.tools[0], firstList.tools[0]);
+  } finally {
+    await first.close();
+    await second.close();
+  }
+});
+
+test('tools/list cache works cleanly with PostHog instrumentation across legacy and directory servers', async () => {
+  const capturedEvents: Array<{ event?: string; properties?: Record<string, unknown> }> = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks);
+      const bodyText =
+        req.headers['content-encoding'] === 'gzip'
+          ? gunzipSync(raw).toString('utf8')
+          : raw.toString('utf8');
+      if (bodyText.length > 0) {
+        const parsed = JSON.parse(bodyText) as {
+          batch?: Array<{ event?: string; properties?: Record<string, unknown> }>;
+        };
+        if (Array.isArray(parsed.batch)) {
+          capturedEvents.push(...parsed.batch);
+        }
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 1, results: {} }));
+    });
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_server_cache_key',
+    host: `http://127.0.0.1:${address.port}`,
+    serverBuild: 'test-build-1',
+  });
+
+  const legacyUninstrumented = await connectInMemoryClient(createPresscartMcpServer({}));
+  const legacyFirst = await connectInMemoryClient(createPresscartMcpServer({}, analytics));
+  const legacySecond = await connectInMemoryClient(createPresscartMcpServer({}, analytics));
+  const dirUninstrumented = await connectInMemoryClient(directoryServer('openai'));
+  const dirInstrumented = await connectInMemoryClient(
+    createDirectoryMcpServer(
+      DIRECTORY_PROFILES.openai,
+      { getSessionAuthInfo: () => oauthAuthInfo },
+      analytics,
+    ),
+  );
+
+  try {
+    const baseLegacy = await legacyUninstrumented.client.listTools();
+    const firstLegacy = await legacyFirst.client.listTools();
+    const secondLegacy = await legacySecond.client.listTools();
+    const baseDir = await dirUninstrumented.client.listTools();
+    const instDir = await dirInstrumented.client.listTools();
+
+    assert.deepEqual(secondLegacy.tools, firstLegacy.tools);
+
+    const baseGetUser = baseLegacy.tools.find(tool => tool.name === 'get_user');
+    const instGetUser = firstLegacy.tools.find(tool => tool.name === 'get_user');
+    assert.ok(baseGetUser && instGetUser);
+    const baseProps = (baseGetUser.inputSchema.properties ?? {}) as Record<string, unknown>;
+    const instProps = (instGetUser.inputSchema.properties ?? {}) as Record<string, unknown>;
+    assert.equal('context' in baseProps, false);
+    assert.equal('context' in instProps, true);
+    assert.equal('llm_model' in instProps, true);
+    assert.equal('conversation_id' in instProps, true);
+
+    // Ensure caching was not polluted by instrumented sessions: uninstrumented legacy still clean.
+    const baseLegacyAfter = await legacyUninstrumented.client.listTools();
+    assert.deepEqual(baseLegacyAfter.tools, baseLegacy.tools);
+
+    // Directory server instrumented with PostHog must advertise identical schemas (no injected args).
+    assert.deepEqual(instDir.tools, baseDir.tools);
+
+    await analytics.flush();
+    const toolsListEvents = capturedEvents.filter(event => event.event === '$mcp_tools_list');
+    assert.equal(toolsListEvents.length, 3);
+    assert.equal(
+      toolsListEvents.filter(event => event.properties?.mcp_profile === 'legacy').length,
+      2,
+    );
+    assert.equal(
+      toolsListEvents.filter(event => event.properties?.mcp_profile === 'openai').length,
+      1,
+    );
+  } finally {
+    await legacyUninstrumented.close();
+    await legacyFirst.close();
+    await legacySecond.close();
+    await dirUninstrumented.close();
+    await dirInstrumented.close();
+    await analytics.shutdown();
+    await new Promise<void>((resolve, reject) =>
+      server.close(err => (err ? reject(err) : resolve())),
+    );
   }
 });
