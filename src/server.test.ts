@@ -366,3 +366,38 @@ test('custom directory profiles do not poison the canonical tools/list cache', a
     await customAfter.close();
   }
 });
+
+test('tools/list cache bypasses cached list when tools are mutated on an McpServer without poisoning fresh servers', async () => {
+  const mutatedServer = createPresscartMcpServer({});
+  const mutated = await connectInMemoryClient(mutatedServer);
+  const fresh = await connectInMemoryClient(createPresscartMcpServer({}));
+
+  try {
+    const initialList = await mutated.client.listTools();
+    assert.deepEqual(
+      initialList.tools.map(tool => tool.name),
+      LEGACY_TOOL_NAMES,
+    );
+
+    mutatedServer.registerTool(
+      'extra_runtime_tool',
+      { description: 'Dynamically registered tool for test' },
+      async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+    );
+
+    const updatedList = await mutated.client.listTools();
+    assert.deepEqual(
+      updatedList.tools.map(tool => tool.name),
+      [...LEGACY_TOOL_NAMES, 'extra_runtime_tool'],
+    );
+
+    const freshList = await fresh.client.listTools();
+    assert.deepEqual(
+      freshList.tools.map(tool => tool.name),
+      LEGACY_TOOL_NAMES,
+    );
+  } finally {
+    await mutated.close();
+    await fresh.close();
+  }
+});

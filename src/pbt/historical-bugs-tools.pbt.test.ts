@@ -475,7 +475,19 @@ test('PBT [c5f11a5] agreements.ts: click-through 1-call fast path, valid ISO dat
     .integer({ min: 1_577_836_800_000, max: 1_893_456_000_000 })
     .map(ms => new Date(ms).toISOString());
   const nonDateSignedAtArb = fc.oneof(
-    fc.constantFrom('', '   ', 'false', 'true', '0', '1234567890', 'not-a-date', null, undefined),
+    fc.constantFrom(
+      '',
+      '   ',
+      'false',
+      'true',
+      '0',
+      '1234567890',
+      'not-a-date',
+      'not signed 1',
+      'signed maybe 2026',
+      null,
+      undefined,
+    ),
     fc.integer(),
     fc.boolean(),
     fc.constant({}),

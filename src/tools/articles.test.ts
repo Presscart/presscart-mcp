@@ -188,3 +188,55 @@ test('list_publisher_articles sets article_page_url to null for rows with empty 
     },
   );
 });
+
+test('list_publisher_articles strips internal URLs and unsafe live_url even when row id is missing, null, or numeric', async () => {
+  const tool = getTool('list_publisher_articles');
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        records: [
+          {
+            title: 'Missing ID article',
+            google_doc_url: docUrl,
+            brief_google_doc_url: docUrl,
+            draft_google_doc_url: docUrl,
+            live_url: 'javascript:alert(1)',
+          },
+          {
+            id: null,
+            title: 'Null ID article',
+            google_doc_url: docUrl,
+            brief_google_doc_url: docUrl,
+            draft_google_doc_url: docUrl,
+            live_url: 'javascript:alert(1)',
+          },
+          {
+            id: 42,
+            title: 'Numeric ID article',
+            google_doc_url: docUrl,
+            brief_google_doc_url: docUrl,
+            draft_google_doc_url: docUrl,
+            live_url: 'javascript:alert(1)',
+          },
+        ],
+      }),
+    async calls => {
+      const result = await tool.handler({ team_slug: article.team_slug }, extra);
+      assert.equal(calls.length, 1);
+      const records = result.structuredContent.records as Array<Record<string, unknown>>;
+      assert.equal(records.length, 3);
+
+      for (const row of records) {
+        assert.equal('google_doc_url' in row, false);
+        assert.equal('brief_google_doc_url' in row, false);
+        assert.equal('draft_google_doc_url' in row, false);
+        assert.equal(row.live_url, null);
+        assert.equal(row.article_page_url, null);
+      }
+
+      assert.equal(records[0]?.title, 'Missing ID article');
+      assert.equal(records[1]?.id, null);
+      assert.equal(records[2]?.id, 42);
+    },
+  );
+});

@@ -2,7 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { CONTAINER_PORT } from './forwarding.js';
-import { stopContainer, waitForReadyContainer, type ReadinessContainer } from './readiness.js';
+import {
+  McpContainerController,
+  stopContainer,
+  waitForReadyContainer,
+  type ContainerHostState,
+  type ManagedContainer,
+  type ReadinessContainer,
+} from './readiness.js';
 
 const fastTiming = { timeoutMilliseconds: 200, retryDelayMilliseconds: 5, requestTimeoutMilliseconds: 50 };
 
@@ -157,4 +164,177 @@ test('stops a previously healthy running container whose HTTP listener wedges', 
 
   assert.deepEqual(calls.destroyed, ['did not become ready']);
   assert.equal(container.running, false);
+});
+
+function createFakeManagedContainerHost(
+  handleFetch: (input: Request | string, generation: number) => Promise<Response>,
+) {
+  let generation = 0;
+  let running = false;
+  let exitCurrent: () => void = () => {};
+  let exitedPromise = Promise.resolve();
+  const storageMap = new Map<string, unknown>();
+  const calls = {
+    starts: 0,
+    healthProbes: 0,
+    forwardedUrls: [] as string[],
+    destroyed: [] as unknown[],
+    inactivityTimeouts: [] as number[],
+  };
+
+  const container: ManagedContainer = {
+    get running() {
+      return running;
+    },
+    start() {
+      calls.starts += 1;
+      generation += 1;
+      running = true;
+      exitedPromise = new Promise<void>(resolve => {
+        exitCurrent = resolve;
+      });
+    },
+    async setInactivityTimeout(durationMs) {
+      calls.inactivityTimeouts.push(durationMs);
+    },
+    getTcpPort(port) {
+      assert.equal(port, CONTAINER_PORT);
+      return {
+        fetch(input) {
+          if (typeof input === 'string') {
+            calls.healthProbes += 1;
+          } else {
+            calls.forwardedUrls.push(input.url);
+          }
+          return handleFetch(input, generation);
+        },
+      };
+    },
+    monitor: () => exitedPromise,
+    async destroy(reason) {
+      calls.destroyed.push(reason);
+      running = false;
+      exitCurrent();
+    },
+  };
+
+  const state: ContainerHostState = {
+    container,
+    storage: {
+      async get<T>(key: string) {
+        return storageMap.get(key) as T | undefined;
+      },
+      async put(key: string, value: string) {
+        storageMap.set(key, value);
+      },
+    },
+    blockConcurrencyWhile: callback => callback(),
+  };
+
+  return { container, state, calls };
+}
+
+test('McpContainerController recovers from a wedged running container via fetch -> failure -> re-probe -> stop -> restart', async () => {
+  let wedged = false;
+  const { container, state, calls } = createFakeManagedContainerHost(async (input, generation) => {
+    // Only generation 1 wedges; generation 2 is freshly started and healthy.
+    if (generation === 1 && wedged) {
+      throw new Error('connection refused');
+    }
+    if (typeof input === 'string') {
+      return new Response('ok', { status: 200 });
+    }
+    return new Response(`ok-gen-${generation}`, { status: 200 });
+  });
+
+  const controller = new McpContainerController(
+    state,
+    { PRESSCART_API_URL: 'https://api.presscart.test' },
+    { readiness: fastTiming },
+  );
+
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    // 1. Initial request starts generation 1 and succeeds.
+    const first = await controller.fetch(new Request('https://mcp.presscart.test/mcp'));
+    assert.equal(first.status, 200);
+    assert.equal(await first.text(), 'ok-gen-1');
+    assert.equal(calls.starts, 1);
+    assert.equal(calls.healthProbes, 1);
+
+    // 2. Generation 1's HTTP listener wedges while the container stays running.
+    wedged = true;
+    const failedForward = await controller.fetch(new Request('https://mcp.presscart.test/mcp'));
+    assert.equal(failedForward.status, 503);
+    assert.equal(container.running, true);
+    assert.deepEqual(calls.destroyed, []);
+
+    // 3. Next request re-probes readiness because ready was cleared, detects the wedged listener, and stops the container.
+    const probesBeforeRecovery = calls.healthProbes;
+    const recoveryProbeFailure = await controller.fetch(new Request('https://mcp.presscart.test/mcp'));
+    assert.equal(recoveryProbeFailure.status, 503);
+    assert.ok(calls.healthProbes > probesBeforeRecovery);
+    assert.deepEqual(calls.destroyed, ['did not become ready']);
+    assert.equal(container.running, false);
+
+    // 4. Following request starts generation 2 cleanly and succeeds.
+    const recovered = await controller.fetch(new Request('https://mcp.presscart.test/mcp'));
+    assert.equal(recovered.status, 200);
+    assert.equal(await recovered.text(), 'ok-gen-2');
+    assert.equal(calls.starts, 2);
+    assert.equal(container.running, true);
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test('McpContainerController does not clear ready when a forwarded request fails due to client abort', async () => {
+  let failNextForward = false;
+  const { container, state, calls } = createFakeManagedContainerHost(async input => {
+    if (typeof input === 'string') {
+      return new Response('ok', { status: 200 });
+    }
+    if (failNextForward) {
+      failNextForward = false;
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
+    return new Response('ok', { status: 200 });
+  });
+
+  const controller = new McpContainerController(
+    state,
+    { PRESSCART_API_URL: 'https://api.presscart.test' },
+    { readiness: fastTiming },
+  );
+
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    const initial = await controller.fetch(new Request('https://mcp.presscart.test/mcp'));
+    assert.equal(initial.status, 200);
+    assert.equal(calls.starts, 1);
+    assert.equal(calls.healthProbes, 1);
+
+    const abortController = new AbortController();
+    const abortedRequest = new Request('https://mcp.presscart.test/mcp', {
+      signal: abortController.signal,
+    });
+    abortController.abort();
+    failNextForward = true;
+
+    const abortedResponse = await controller.fetch(abortedRequest);
+    assert.equal(abortedResponse.status, 503);
+    assert.equal(container.running, true);
+    assert.deepEqual(calls.destroyed, []);
+
+    // Next request must forward directly without re-probing readiness or restarting the container.
+    const followUp = await controller.fetch(new Request('https://mcp.presscart.test/mcp'));
+    assert.equal(followUp.status, 200);
+    assert.equal(calls.starts, 1);
+    assert.equal(calls.healthProbes, 1);
+    assert.deepEqual(calls.destroyed, []);
+  } finally {
+    console.error = originalError;
+  }
 });

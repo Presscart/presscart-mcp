@@ -274,6 +274,14 @@ function buildArticleFileBody(input: ArticleFileInput) {
   };
 }
 
+function safeBuildPublisherArticlePageUrl(articleId: string): string | null {
+  try {
+    return buildPublisherArticlePageUrl(articleId);
+  } catch {
+    return null;
+  }
+}
+
 function withPublisherArticleUrls(data: unknown) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
 
@@ -286,14 +294,8 @@ function withPublisherArticleUrls(data: unknown) {
       if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
 
       const article = record as Record<string, unknown>;
-      if (typeof article.id !== 'string') return record;
-
-      let articlePageUrl: string | null = null;
-      try {
-        articlePageUrl = buildPublisherArticlePageUrl(article.id);
-      } catch {
-        articlePageUrl = null;
-      }
+      const articlePageUrl =
+        typeof article.id === 'string' ? safeBuildPublisherArticlePageUrl(article.id) : null;
 
       return {
         ...omitInternalArticleUrls(article),

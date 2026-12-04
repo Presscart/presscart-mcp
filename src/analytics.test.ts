@@ -810,11 +810,13 @@ test('sanitizeAnalyticsEvent ignores own __proto__ keys so sibling sensitive fie
   assert.equal(serialized.includes('polluted'), false);
 });
 
-test('PostHog delivery errors are caught and logged without leaking API keys or PII', async () => {
+test('PostHog delivery errors are caught and logged without leaking API keys, tokens, URLs, or PII', async () => {
   const secretApiKey = 'phc_secret_token_should_never_log';
   const server = http.createServer((_req, res) => {
     res.writeHead(400, { 'content-type': 'text/plain' });
-    res.end(`Rejected token ${secretApiKey} for buyer@acme.test`);
+    res.end(
+      `Rejected payload: ${secretApiKey} pc_live_secret_token https://docs.google.com/document/d/private-doc-123 buyer@acme.test`,
+    );
   });
 
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
@@ -837,9 +839,14 @@ test('PostHog delivery errors are caught and logged without leaking API keys or 
     await analytics.flush();
     assert.ok(warnings.length >= 1);
     const combinedWarnings = warnings.join('\n');
-    assert.equal(combinedWarnings.includes(secretApiKey), false);
-    assert.equal(combinedWarnings.includes('buyer@acme.test'), false);
     assert.equal(combinedWarnings.includes('PostHog MCP analytics error.'), true);
+    assert.equal(combinedWarnings.includes('Rejected payload:'), true);
+    assert.equal(combinedWarnings.includes('[redacted]'), true);
+    assert.equal(combinedWarnings.includes(secretApiKey), false);
+    assert.equal(combinedWarnings.includes('pc_live_secret_token'), false);
+    assert.equal(combinedWarnings.includes('private-doc-123'), false);
+    assert.equal(combinedWarnings.includes('docs.google.com'), false);
+    assert.equal(combinedWarnings.includes('buyer@acme.test'), false);
   } finally {
     console.warn = originalWarn;
     await analytics.shutdown();
@@ -847,4 +854,78 @@ test('PostHog delivery errors are caught and logged without leaking API keys or 
       server.close(error => (error ? reject(error) : resolve())),
     );
   }
+});
+
+test('canonical /mcp redacts private Google Docs URLs passed in context ($mcp_intent) end-to-end', async () => {
+  const mockPostHog = await startLocalPostHogServer();
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_intent_redaction_key',
+    host: mockPostHog.host,
+  });
+
+  const server = createPresscartMcpServer(
+    { getSessionAuthInfo: () => oauthAuthInfo },
+    analytics,
+  );
+  const { client, close } = await connectInMemoryClient(server);
+
+  try {
+    await withPresscartApiStub(
+      () => jsonResponse({ records: [{ id: 'profile-1', name: 'Acme Brand' }] }),
+      async () => {
+        const result = await client.callTool({
+          name: 'list_profiles',
+          arguments: {
+            team_id: TEAM_ID,
+            context:
+              'Check Basic plan pricing and attach https://docs.google.com/document/d/private-intent-doc-123/edit for review',
+          },
+        });
+        assert.equal(result.isError, undefined);
+      },
+    );
+
+    await analytics.flush();
+
+    const toolCallEvent = mockPostHog
+      .events()
+      .find(event => event.event === '$mcp_tool_call' && event.properties.$mcp_tool_name === 'list_profiles');
+    assert.ok(toolCallEvent);
+    assert.equal(
+      toolCallEvent.properties.$mcp_intent,
+      'Check Basic plan pricing and attach [redacted] for review',
+    );
+    const serialized = JSON.stringify(toolCallEvent);
+    assert.equal(serialized.includes('private-intent-doc-123'), false);
+    assert.equal(serialized.includes('docs.google.com'), false);
+  } finally {
+    await close();
+    await analytics.shutdown();
+    await mockPostHog.close();
+  }
+});
+
+test('sanitizeAnalyticsEvent preserves Basic plan pricing while redacting real Basic auth credentials', () => {
+  const event: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_intent: 'Compare Basic plan pricing and Basic subscription tiers',
+      $mcp_error_message:
+        'Basic plan pricing failed | Authorization: Basic dXNlcjpwYXNz | token Basic dXNlcjpwYXNz== | raw Basic dXNlcjpwYXNz',
+    },
+  };
+
+  const sanitized = sanitizeAnalyticsEvent(event, 'legacy');
+  assert.equal(
+    sanitized.properties.$mcp_intent,
+    'Compare Basic plan pricing and Basic subscription tiers',
+  );
+  assert.equal(
+    sanitized.properties.$mcp_error_message,
+    'Basic plan pricing failed | Authorization: [redacted] | token [redacted] | raw [redacted]',
+  );
+  assert.equal(JSON.stringify(sanitized).includes('dXNlcjpwYXNz'), false);
 });

@@ -380,6 +380,8 @@ for (const [label, value] of [
   ['whitespace', '   '],
   ['non-date string false', 'false'],
   ['non-date string pending', 'pending'],
+  ['prose with trailing digit', 'not signed 1'],
+  ['prose with year', 'signed maybe 2026'],
   ['numeric string 0', '0'],
   ['numeric string 1', '1'],
   ['false', false],

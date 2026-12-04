@@ -14,6 +14,8 @@ import { jsonResult } from '../utils/tool-result.js';
 import { readOnlyTool } from './metadata.js';
 
 const PUBLISHER_AGREEMENT_KEY = 'publisher_agreement';
+const ISO_8601_TIMESTAMP_PATTERN =
+  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
 
 type TeamSignatureRead = { checked: boolean; signedAt: string | null };
 
@@ -88,7 +90,7 @@ async function readTeamAgreementSignedAt(
     const value = isRecord(team) ? team.agreement_signed_at : undefined;
     const trimmed = typeof value === 'string' ? value.trim() : '';
     const signedAt =
-      trimmed.length > 0 && !/^\d+$/.test(trimmed) && !Number.isNaN(Date.parse(trimmed))
+      ISO_8601_TIMESTAMP_PATTERN.test(trimmed) && !Number.isNaN(Date.parse(trimmed))
         ? trimmed
         : null;
     return { checked: true, signedAt };

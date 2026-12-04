@@ -73,7 +73,16 @@ const SENSITIVE_TEXT_REPLACEMENTS: ReadonlyArray<{
     replacement: `$1${REDACTED_PLACEHOLDER}@`,
   },
   {
-    pattern: /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/-]+=*/gi,
+    pattern: /\bbearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+    replacement: REDACTED_PLACEHOLDER,
+  },
+  {
+    pattern: /(\b(?:proxy-)?authorization"?\s*[:=]\s*["']?)basic\s+[A-Za-z0-9._~+/-]+=*/gi,
+    replacement: `$1${REDACTED_PLACEHOLDER}`,
+  },
+  {
+    pattern:
+      /\b[Bb][Aa][Ss][Ii][Cc]\s+(?=[A-Za-z0-9+/=]{8,}(?![A-Za-z0-9._~+/=-]))(?=[A-Za-z0-9+/=]*(?:[0-9+/=]|[a-z][A-Z]))[A-Za-z0-9+/]+={0,2}/g,
     replacement: REDACTED_PLACEHOLDER,
   },
   {
@@ -123,13 +132,7 @@ const SENSITIVE_TEXT_REPLACEMENTS: ReadonlyArray<{
   },
 ];
 
-const SENSITIVE_ERROR_PATTERNS = [
-  /\bph[csx]_[A-Za-z0-9_-]+\b/g,
-  /\bbearer\s+[A-Za-z0-9._~+/-]+=*/gi,
-  /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
-  /(https?:\/\/)([^/\s@]+@)/gi,
-  /\?[^\s"']+/g,
-];
+const ERROR_QUERY_STRING_PATTERN = /\?[^\s"']+/g;
 
 export type PostHogMcpProfile = 'legacy' | 'openai' | 'claude-directory';
 
@@ -329,6 +332,14 @@ export function sanitizeAnalyticsEvent(
   const isDirectoryProfile = profile !== 'legacy';
 
   try {
+    if ('$mcp_intent' in properties && properties.$mcp_intent !== undefined) {
+      if (typeof properties.$mcp_intent === 'string') {
+        properties.$mcp_intent = sanitizeSensitiveText(properties.$mcp_intent);
+      } else {
+        delete properties.$mcp_intent;
+      }
+    }
+
     if ('$mcp_parameters' in properties && properties.$mcp_parameters !== undefined) {
       properties.$mcp_parameters = sanitizeAnalyticsPayload(properties.$mcp_parameters, {
         parseJsonStrings: false,
@@ -361,6 +372,7 @@ export function sanitizeAnalyticsEvent(
       }
     }
   } catch {
+    delete properties.$mcp_intent;
     delete properties.$mcp_parameters;
     delete properties.$mcp_response;
     delete properties.$mcp_error_message;
@@ -724,11 +736,10 @@ function sanitizePostHogError(error: unknown, apiKey: string): string {
   if (apiKey.length > 0) {
     sanitized = sanitized.split(apiKey).join(REDACTED_PLACEHOLDER);
   }
-  for (const pattern of SENSITIVE_ERROR_PATTERNS) {
-    sanitized = sanitized.replace(pattern, match =>
-      match.includes('://') ? match.replace(/[^/\s@]+@/, `${REDACTED_PLACEHOLDER}@`) : REDACTED_PLACEHOLDER,
-    );
-  }
+  sanitized = sanitizeSensitiveText(sanitized).replace(
+    ERROR_QUERY_STRING_PATTERN,
+    REDACTED_PLACEHOLDER,
+  );
 
   return sanitized.length > MAX_ERROR_LOG_LENGTH
     ? `${sanitized.slice(0, MAX_ERROR_LOG_LENGTH - 3).trimEnd()}...`

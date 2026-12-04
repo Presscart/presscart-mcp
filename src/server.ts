@@ -19,7 +19,12 @@ type CachedToolsListResult = {
   [key: string]: unknown;
 };
 
-const staticToolsListCache = new Map<string, CachedToolsListResult>();
+type CachedToolsListEntry = {
+  toolNames: ReadonlyArray<string>;
+  result: CachedToolsListResult;
+};
+
+const staticToolsListCache = new Map<string, CachedToolsListEntry>();
 
 export function createPresscartMcpServer(
   options: ServerOptions = {},
@@ -76,25 +81,62 @@ export function createDirectoryMcpServer(
 function cacheStaticToolsList(server: McpServer, cacheKey: string) {
   const handlers = getRequestHandlers(server);
   const originalHandler = handlers?.get('tools/list');
-  if (!handlers || !originalHandler) return;
+  const baselineToolNames = getRegisteredToolNames(server);
+  if (!handlers || !originalHandler || !baselineToolNames) return;
 
   handlers.set('tools/list', async (request, extra) => {
     if (hasCursor(request)) {
       return originalHandler(request, extra);
     }
 
+    const currentToolNames = getRegisteredToolNames(server);
+    if (!currentToolNames || !sameStringList(currentToolNames, baselineToolNames)) {
+      return originalHandler(request, extra);
+    }
+
     let cached = staticToolsListCache.get(cacheKey);
+    if (cached && !sameStringList(cached.toolNames, currentToolNames)) {
+      return originalHandler(request, extra);
+    }
+
     if (!cached) {
       const result = await originalHandler(request, extra);
       if (!isCachedToolsListResult(result)) {
         return result;
       }
-      cached = result;
+      cached = {
+        toolNames: currentToolNames,
+        result,
+      };
       staticToolsListCache.set(cacheKey, cached);
     }
 
-    return cloneToolsListResult(cached);
+    return cloneToolsListResult(cached.result);
   });
+}
+
+function getRegisteredToolNames(server: McpServer): string[] | undefined {
+  const registeredTools = (
+    server as unknown as { _registeredTools?: Record<string, unknown> }
+  )._registeredTools;
+  if (!isRecord(registeredTools)) {
+    return undefined;
+  }
+  const names: string[] = [];
+  for (const key of Object.keys(registeredTools)) {
+    const entry = registeredTools[key];
+    if (isRecord(entry) && entry.enabled === false) continue;
+    names.push(key);
+  }
+  return names;
+}
+
+function sameStringList(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function getRequestHandlers(server: McpServer): Map<string, RequestHandler> | undefined {
