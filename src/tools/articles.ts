@@ -13,6 +13,7 @@ import {
 } from '../utils/article-urls.js';
 import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
 import { assertGoogleDocUrl } from '../utils/file-upload.js';
+import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
 import { readOnlyTool, replaceTool, updateTool } from './metadata.js';
@@ -38,6 +39,16 @@ const articleFileInputSchema = {
 };
 
 type ArticleFileInput = z.infer<z.ZodObject<typeof articleFileInputSchema>>;
+
+const complianceCheckInputSchema = {
+  team_slug: teamSlugSchema,
+  article_id: z.string().uuid().describe('Article ID from list_campaign_articles.'),
+};
+
+const complianceCheckGuidance =
+  'Claims findings are advisory and carry no points. The current client-written draft must pass before submit_article can move it to pending-publishing. ' +
+  'Starting a check can return 400 for a missing title, 403 for a Presscart-written draft or insufficient access, and 409 NO_DRAFT_DOCUMENT for a missing draft. ' +
+  'A 429 means checks were requested too often. Read next_allowed_at with get_article_compliance_check before trying again.';
 
 export function registerArticleTools(server: McpServer, options: ServerOptions) {
   server.registerTool(
@@ -133,11 +144,65 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
   );
 
   server.registerTool(
+    'get_article_compliance_check',
+    {
+      title: 'Get Article Compliance Check',
+      description:
+        'Read the newest compliance check for the current draft with articles.read access. This tool never starts a check. ' +
+        'A state of not_checked means this draft has no check. Use start_article_compliance_check to check a titled article with a client-written draft. ' +
+        'While the background check is queued or checking, poll this tool at modest intervals. Once it finishes, read outcome and the findings. ' +
+        complianceCheckGuidance,
+      inputSchema: complianceCheckInputSchema,
+      annotations: readOnlyTool,
+    },
+    async ({ team_slug, article_id }, extra) => {
+      requirePermission(extra, options, 'articles.read');
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.get<Record<string, unknown>>(
+        teamRoute(team_slug, `/articles/${article_id}/compliance-check`)
+      );
+      return complianceCheckResult(response);
+    }
+  );
+
+  server.registerTool(
+    'start_article_compliance_check',
+    {
+      title: 'Start Article Compliance Check',
+      description:
+        'Start a background check of rules, claims, writing and AI detection for a titled article with a client-written draft. Requires articles.update access. ' +
+        'Use upload_article to supply a missing draft or replace_article_file to upload a revision. A running check of the same draft is reused. ' +
+        'Poll get_article_compliance_check at modest intervals until it finishes, without calling start again. ' +
+        complianceCheckGuidance,
+      inputSchema: {
+        ...complianceCheckInputSchema,
+        reason: z
+          .enum(['recheck', 'retry', 'submit'])
+          .optional()
+          .describe('Reason for starting the check. Defaults to recheck.'),
+      },
+      annotations: updateTool,
+    },
+    async ({ team_slug, article_id, reason = 'recheck' }, extra) => {
+      requirePermission(extra, options, 'articles.update');
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.post<Record<string, unknown>>(
+        teamRoute(team_slug, `/articles/${article_id}/compliance-check`),
+        { reason }
+      );
+      return complianceCheckResult(response);
+    }
+  );
+
+  server.registerTool(
     'submit_article',
     {
       title: 'Submit Article',
       description:
-        'Submit an article workflow action only after the user has confirmed the article is ready for the next step. Use draft-ready-for-review when the uploaded or written draft should be reviewed, and pending-publishing when the user has approved the draft for publishing.',
+        'Submit only after the user confirms the article is ready for the requested step. Use draft-ready-for-review to request review. ' +
+        'For a draft the user wrote, this starts a background compliance check. The article enters scanning-for-compliance and moves to draft-ready-for-review only after it passes. ' +
+        'Poll get_article_compliance_check for progress and findings. If the article enters needs-compliance-fixes, fix the draft, upload the revision with replace_article_file, and run start_article_compliance_check again. ' +
+        'Use pending-publishing after the user approves the draft for publishing. Until a client-written draft passes, this action returns 409 with COMPLIANCE_CHECK_REQUIRED, COMPLIANCE_CHECK_RUNNING, COMPLIANCE_CHECK_FAILED, COMPLIANCE_CHECK_NEEDS_FIXES, or PRESS_RELEASE_RECHECK_REQUIRED.',
       inputSchema: {
         team_slug: teamSlugSchema,
         article_id: z.string().uuid(),
@@ -178,6 +243,10 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
       return jsonResult(response);
     }
   );
+}
+
+function complianceCheckResult(response: Record<string, unknown>) {
+  return jsonResult(sanitizeSensitiveFields(omitInternalArticleUrls(response)));
 }
 
 function buildArticleFileBody(input: ArticleFileInput) {

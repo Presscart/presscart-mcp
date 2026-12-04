@@ -27,10 +27,19 @@ export function getArticleLiveUrl(article: Record<string, unknown>) {
   return typeof liveUrl === 'string' && liveUrl.trim() ? liveUrl : null;
 }
 
-export function omitInternalArticleUrls<T extends Record<string, unknown>>(article: T) {
-  return Object.fromEntries(
+export function omitInternalArticleUrls(article: Record<string, unknown>) {
+  const result = Object.fromEntries(
     Object.entries(article).filter(([key]) => !OMITTED_ARTICLE_URL_FIELDS.has(key))
-  ) as Omit<T, 'brief_google_doc_url' | 'draft_google_doc_url' | 'google_doc_url'>;
+  );
+  // The compliance view can use the private Google Docs URL as its display name.
+  if (
+    result.document_source === 'google_doc' &&
+    typeof result.document_name === 'string' &&
+    /^https?:\/\//i.test(result.document_name.trim())
+  ) {
+    result.document_name = null;
+  }
+  return result;
 }
 
 export function getPresscartAppUrl() {
