@@ -22,6 +22,8 @@ type ContainerControl = NonNullable<DurableObjectState['container']>;
 export class McpContainer extends DurableObject<Env> {
   private starting: Promise<void> | undefined;
   private ready = false;
+  private containerGeneration = 0;
+  private inactivityTimeoutSet = false;
 
   constructor(state: DurableObjectState, environment: Env) {
     super(state, environment);
@@ -29,7 +31,10 @@ export class McpContainer extends DurableObject<Env> {
     // A restarted Durable Object loses its exit watcher and inactivity timeout, so a running container gets both again.
     if (container.running) {
       this.watchContainer();
-      void state.blockConcurrencyWhile(() => container.setInactivityTimeout(INACTIVITY_TIMEOUT_MILLISECONDS));
+      void state.blockConcurrencyWhile(async () => {
+        await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MILLISECONDS);
+        this.inactivityTimeoutSet = true;
+      });
     }
   }
 
@@ -56,8 +61,12 @@ export class McpContainer extends DurableObject<Env> {
     try {
       return await this.getContainer().getTcpPort(CONTAINER_PORT).fetch(forwarded);
     } catch (error) {
-      // The container may have exited since the readiness check, so the next request starts it again.
-      this.ready = false;
+      // Only clear readiness if the container actually stopped, so a single client abort
+      // does not force every concurrent or subsequent request through startup again.
+      if (!this.getContainer().running) {
+        this.ready = false;
+        this.inactivityTimeoutSet = false;
+      }
       console.error('presscart-mcp container request failed.', error);
       return getUnavailableResponse();
     }
@@ -70,12 +79,17 @@ export class McpContainer extends DurableObject<Env> {
   }
 
   private watchContainer(): void {
+    const generation = ++this.containerGeneration;
     // When the container exits for any reason, the next request starts it again.
+    // Guarded by containerGeneration so a stale exit monitor from a replaced container
+    // can never clear readiness for a newly started container.
     this.getContainer()
       .monitor()
       .catch(() => undefined)
       .then(() => {
+        if (this.containerGeneration !== generation) return;
         this.ready = false;
+        this.inactivityTimeoutSet = false;
       });
   }
 
@@ -86,20 +100,36 @@ export class McpContainer extends DurableObject<Env> {
     const fingerprint = await getEnvironmentFingerprint(environment);
     const startedWith = await this.ctx.storage.get<string>(FINGERPRINT_STORAGE_KEY);
 
+    if (container.running && startedWith === fingerprint) {
+      if (!this.inactivityTimeoutSet) {
+        await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MILLISECONDS);
+        this.inactivityTimeoutSet = true;
+      }
+      if (container.running) {
+        this.ready = true;
+        return;
+      }
+    }
+
     if (container.running && startedWith !== fingerprint) {
       // Settings changed since this container started, so it restarts with the new ones.
       await stopContainer(container, 'settings changed');
+      this.inactivityTimeoutSet = false;
     }
 
     if (!container.running) {
       container.start({ enableInternet: true, env: environment });
       this.watchContainer();
-      await this.ctx.storage.put(FINGERPRINT_STORAGE_KEY, fingerprint);
+      this.inactivityTimeoutSet = false;
     }
 
-    await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MILLISECONDS);
+    if (!this.inactivityTimeoutSet) {
+      await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MILLISECONDS);
+      this.inactivityTimeoutSet = true;
+    }
     await waitForReadyContainer(container);
-    this.ready = true;
+    await this.ctx.storage.put(FINGERPRINT_STORAGE_KEY, fingerprint);
+    this.ready = container.running;
   }
 }
 

@@ -326,6 +326,7 @@ test('accepts HTTPS and loopback HTTP registration redirect URIs', () => {
   for (const redirectUri of [
     'https://client.example/callback',
     'http://localhost/callback',
+    'http://127.0.0.1:8080/cb',
     'http://127.0.0.42/callback',
     'http://[::1]/callback',
   ]) {
@@ -337,7 +338,7 @@ test('accepts HTTPS and loopback HTTP registration redirect URIs', () => {
   }
 });
 
-test('rejects external HTTP, non-HTTP, credentialed, and fragment registration redirect URIs', () => {
+test('rejects external HTTP, non-HTTP, credentialed, obfuscated, control-char, and fragment registration redirect URIs', () => {
   for (const redirectUri of [
     'http://client.example/callback',
     'http://localhost.attacker.example/callback',
@@ -346,12 +347,49 @@ test('rejects external HTTP, non-HTTP, credentialed, and fragment registration r
     'javascript:alert(1)',
     'https://user:password@client.example/callback',
     'https://client.example/callback#fragment',
+    ' https://client.example/callback',
+    'https://client.example/callback ',
+    'https://client.example/callback\r\n',
+    'https://client.example/call\tback',
+    'http://2130706433/cb',
+    'http://0x7f000001/cb',
+    'http://0177.0.0.1/cb',
+    'http://127.1/cb',
+    'http://127.0.0.1\\@evil.example/cb',
   ]) {
     assert.throws(() => translateRegistrationRequest({
       redirect_uris: [redirectUri],
       token_endpoint_auth_method: 'none',
     }), (error: unknown) => error instanceof OAuthProtocolError
-      && error.code === 'invalid_request');
+      && error.code === 'invalid_request', redirectUri);
+  }
+});
+
+test('rejects unsafe metadata URI schemes, userinfo, and control characters in registration requests', () => {
+  const fields = ['client_uri', 'logo_uri', 'tos_uri', 'policy_uri', 'jwks_uri'] as const;
+  const unsafeUris = [
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'file:///etc/passwd',
+    'http://client.example/info',
+    'https://user:pass@client.example/info',
+    'https://client.example/info\r\n',
+    ' https://client.example/info',
+  ];
+  for (const field of fields) {
+    for (const uri of unsafeUris) {
+      assert.throws(() => translateRegistrationRequest({
+        redirect_uris: ['https://client.example/callback'],
+        token_endpoint_auth_method: 'none',
+        [field]: uri,
+      }), (error: unknown) => error instanceof OAuthProtocolError
+        && error.code === 'invalid_request', `${field}=${uri}`);
+    }
+    assert.doesNotThrow(() => translateRegistrationRequest({
+      redirect_uris: ['https://client.example/callback'],
+      token_endpoint_auth_method: 'none',
+      [field]: 'http://127.0.0.1:8080/dev-meta',
+    }), field);
   }
 });
 

@@ -31,6 +31,8 @@ const REQUEST_URL_LIMIT = 8 * 1024;
 const FORM_BODY_LIMIT = '16kb';
 const JSON_BODY_LIMIT = '32kb';
 const UPSTREAM_RESPONSE_LIMIT = 64 * 1024;
+const MAX_RATE_LIMIT_ENTRIES = 10_000;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const METADATA_CACHE_CONTROL = 'public, max-age=300';
 const PROTECTED_RESOURCE_METADATA_PATH = '/.well-known/oauth-protected-resource';
 const CANONICAL_METADATA_SUFFIXES = new Set(['', '/mcp']);
@@ -78,10 +80,11 @@ const tokenRequestSchema = z.discriminatedUnion('grant_type', [
   authorizationCodeTokenRequestSchema,
   refreshTokenRequestSchema,
 ]);
+const upstreamErrorUriSchema = z.string().max(2_048).refine(isAllowedHttpUri);
 const upstreamOAuthErrorSchema = z.object({
   error: z.string().min(1).max(128).regex(/^[A-Za-z0-9._~-]+$/),
   error_description: z.string().max(2_048).optional(),
-  error_uri: z.string().url().max(2_048).optional(),
+  error_uri: upstreamErrorUriSchema.optional(),
 }).passthrough();
 const supabaseDcrValidationErrorSchema = z.object({
   code: z.literal(400),
@@ -220,9 +223,9 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
     }
   }
 
-  const authorizeRateLimit = createRateLimiter(RATE_LIMITS.authorize, now);
-  const registerRateLimit = createRateLimiter(RATE_LIMITS.register, now);
-  const tokenRateLimit = createRateLimiter(RATE_LIMITS.token, now);
+  const authorizeRateLimit = createRateLimiter('authorize', RATE_LIMITS.authorize, now);
+  const registerRateLimit = createRateLimiter('register', RATE_LIMITS.register, now);
+  const tokenRateLimit = createRateLimiter('token', RATE_LIMITS.token, now);
   const jsonParser = express.json({
     limit: JSON_BODY_LIMIT,
     strict: true,
@@ -275,10 +278,10 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
             body: JSON.stringify(registration.upstream),
           },
         });
-        const response = translateRegistrationResponse({
+        const response = translateWithLog('/oauth/register', () => translateRegistrationResponse({
           request: registration.facade,
           upstream: upstream.body,
-        });
+        }));
         sendOAuthSuccess(res, upstream.status, response);
       } catch (error) {
         handleRouteError(res, error);
@@ -314,10 +317,10 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
             body: upstreamBody,
           },
         });
-        const response = translateTokenResponse({
+        const response = translateWithLog('/oauth/token', () => translateTokenResponse({
           grantType: tokenRequest.grant_type,
           upstream: upstream.body,
-        });
+        }));
         sendOAuthSuccess(res, upstream.status, response);
       } catch (error) {
         handleRouteError(res, error, basicClientAuthAttempted);
@@ -391,7 +394,13 @@ function parseAuthorizationRequest(req: Request, resources: readonly URL[]) {
 function parsePrompt(value: string | undefined) {
   if (value === undefined) return undefined;
   const tokens = value.split(' ');
-  if (tokens.length === 0 || !tokens.every(token => promptValues.has(token))) {
+  const unique = new Set(tokens);
+  if (
+    tokens.length === 0
+    || unique.size !== tokens.length
+    || (unique.has('none') && tokens.length > 1)
+    || !tokens.every(token => promptValues.has(token))
+  ) {
     throw invalidRequest('authorization request is invalid');
   }
   return value;
@@ -486,22 +495,61 @@ async function fetchUpstreamJson(args: {
       redirect: 'manual',
       signal: AbortSignal.timeout(args.timeoutMs),
     });
-  } catch {
+  } catch (error) {
+    logOAuthEvent('error', 'Upstream OAuth request failed.', {
+      endpoint: args.url.pathname,
+      statusCode: 503,
+      reason: readSafeErrorName(error),
+    });
     throw upstreamUnavailableError();
   }
 
   if (response.status >= 300 && response.status < 400) {
+    logOAuthEvent('error', 'Upstream OAuth returned unexpected redirect.', {
+      endpoint: args.url.pathname,
+      upstreamStatus: response.status,
+      statusCode: 502,
+    });
     throw upstreamServerError();
   }
   if (response.status >= 500) {
+    logOAuthEvent('error', 'Upstream OAuth returned 5xx.', {
+      endpoint: args.url.pathname,
+      upstreamStatus: response.status,
+      statusCode: 503,
+    });
     throw upstreamUnavailableError();
   }
   if (!((response.status >= 200 && response.status < 300)
     || (response.status >= 400 && response.status < 500))) {
+    logOAuthEvent('error', 'Upstream OAuth returned unexpected status.', {
+      endpoint: args.url.pathname,
+      upstreamStatus: response.status,
+      statusCode: 502,
+    });
     throw upstreamServerError();
   }
 
-  const body = await readLimitedJson(response);
+  let body: unknown;
+  try {
+    body = await readLimitedJson(response);
+  } catch (error) {
+    if (error instanceof FacadeOAuthError && error.status === 503) {
+      logOAuthEvent('error', 'Upstream OAuth response stream timed out.', {
+        endpoint: args.url.pathname,
+        upstreamStatus: response.status,
+        statusCode: 503,
+      });
+    } else if (error instanceof OAuthProtocolError && error.status >= 500) {
+      logOAuthEvent('error', 'Upstream OAuth response body was invalid.', {
+        endpoint: args.url.pathname,
+        upstreamStatus: response.status,
+        statusCode: error.status,
+      });
+    }
+    throw error;
+  }
+
   if (response.status >= 400) {
     if (
       args.translateSupabaseDcrValidationErrors === true
@@ -523,6 +571,11 @@ async function fetchUpstreamJson(args: {
           throw supabaseTokenError(supabaseError.data.error_code, args.supabaseTokenGrantType);
         }
       }
+      logOAuthEvent('error', 'Upstream OAuth error payload was unrecognized.', {
+        endpoint: args.url.pathname,
+        upstreamStatus: response.status,
+        statusCode: 502,
+      });
       throw upstreamServerError();
     }
     throw new UpstreamOAuthError(response.status, {
@@ -551,9 +604,8 @@ async function readLimitedJson(response: globalThis.Response): Promise<unknown> 
   if (response.body === null) throw upstreamServerError();
 
   const reader = response.body.getReader();
-  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const chunks: Uint8Array[] = [];
   let length = 0;
-  let text = '';
   try {
     while (true) {
       const chunk = await reader.read();
@@ -563,12 +615,14 @@ async function readLimitedJson(response: globalThis.Response): Promise<unknown> 
         await reader.cancel();
         throw upstreamServerError();
       }
-      text += decoder.decode(chunk.value, { stream: true });
+      chunks.push(chunk.value);
     }
-    text += decoder.decode();
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const text = decoder.decode(Buffer.concat(chunks, length));
     return JSON.parse(text) as unknown;
   } catch (error) {
     if (error instanceof OAuthProtocolError || error instanceof FacadeOAuthError) throw error;
+    if (isAbortOrTimeoutError(error)) throw upstreamUnavailableError();
     throw upstreamServerError();
   } finally {
     reader.releaseLock();
@@ -576,6 +630,7 @@ async function readLimitedJson(response: globalThis.Response): Promise<unknown> 
 }
 
 function createRateLimiter(
+  endpoint: keyof typeof RATE_LIMITS,
   limit: { max: number; windowMs: number },
   now: () => number,
 ) {
@@ -593,12 +648,30 @@ function createRateLimiter(
     const key = req.ip ?? req.socket.remoteAddress ?? 'unknown';
     const entry = entries.get(key);
     if (entry === undefined || entry.resetAt <= currentTime) {
+      if (entry !== undefined) {
+        entries.delete(key);
+      }
+      if (entries.size >= MAX_RATE_LIMIT_ENTRIES) {
+        for (const [candidateKey, candidateEntry] of entries) {
+          if (candidateEntry.resetAt <= currentTime) entries.delete(candidateKey);
+        }
+        while (entries.size >= MAX_RATE_LIMIT_ENTRIES) {
+          const oldestKey = entries.keys().next().value;
+          if (oldestKey === undefined) break;
+          entries.delete(oldestKey);
+        }
+      }
       entries.set(key, { count: 1, resetAt: currentTime + limit.windowMs });
       next();
       return;
     }
     if (entry.count >= limit.max) {
       const retryAfterSeconds = Math.max(1, Math.ceil((entry.resetAt - currentTime) / 1_000));
+      logOAuthEvent('warn', 'OAuth rate limit exceeded.', {
+        endpoint,
+        statusCode: 429,
+        retryAfterSeconds,
+      });
       res.setHeader('Retry-After', String(retryAfterSeconds));
       sendOAuthError(res, 'temporarily_unavailable', 'request rate limit exceeded', 429);
       return;
@@ -693,7 +766,69 @@ function handleRouteError(
     );
     return;
   }
+  logOAuthEvent('error', 'OAuth route encountered an unexpected error.', {
+    statusCode: 500,
+    reason: readSafeErrorName(error),
+  });
   sendOAuthError(res, 'server_error', 'the authorization server could not process the request', 500);
+}
+
+function isAllowedHttpUri(value: string) {
+  if (
+    value.length === 0
+    || value !== value.trim()
+    || CONTROL_CHAR_PATTERN.test(value)
+    || !/^https?:\/\//i.test(value)
+  ) {
+    return false;
+  }
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function isAbortOrTimeoutError(error: unknown) {
+  if (error instanceof Error || error instanceof DOMException) {
+    return error.name === 'TimeoutError' || error.name === 'AbortError';
+  }
+  return false;
+}
+
+function translateWithLog<T>(endpoint: '/oauth/register' | '/oauth/token', run: () => T): T {
+  try {
+    return run();
+  } catch (error) {
+    if (error instanceof OAuthProtocolError && error.status >= 500) {
+      logOAuthEvent('error', 'Upstream OAuth payload failed schema validation.', {
+        endpoint,
+        statusCode: error.status,
+      });
+    }
+    throw error;
+  }
+}
+
+function readSafeErrorName(error: unknown) {
+  if (error instanceof Error || error instanceof DOMException) {
+    return error.name;
+  }
+  return typeof error;
+}
+
+function logOAuthEvent(
+  level: 'warn' | 'error',
+  message: string,
+  context: Record<string, string | number>,
+) {
+  const payload = JSON.stringify({ message, ...context });
+  if (level === 'error') {
+    console.error(payload);
+    return;
+  }
+  console.warn(payload);
 }
 
 function isBodyParserError(error: unknown): error is { status: number } {

@@ -107,7 +107,7 @@ export function registerDirectoryToolDefinition(
         }
 
         return {
-          content: [{ type: 'text', text: JSON.stringify(parsed.data, null, 2) }],
+          content: [{ type: 'text', text: JSON.stringify(parsed.data) }],
           structuredContent: parsed.data,
         };
       } catch (error) {

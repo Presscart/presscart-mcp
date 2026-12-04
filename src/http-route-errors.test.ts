@@ -147,3 +147,48 @@ test('production handler explains a request body over the size limit', async () 
   assert.match(body.error.message, /100 KB/);
   assert.match(body.error.message, /dashboard/);
 });
+
+test('production handler maps malformed JSON body errors to HTTP 400 JSON-RPC -32700', async () => {
+  for (const factory of [
+    () => Object.assign(new SyntaxError('Unexpected end of JSON input'), {
+      type: 'entity.parse.failed',
+      status: 400,
+    }),
+    () => Object.assign(new SyntaxError('Bad token'), { status: 400 }),
+  ]) {
+    const { response } = await requestThroughHandler(factory);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), {
+      jsonrpc: '2.0',
+      error: { code: -32700, message: 'Invalid JSON request body' },
+      id: null,
+    });
+  }
+});
+
+test('production handler escapes quotes/backslashes and strips CR/LF in WWW-Authenticate parameters', async () => {
+  const { OAuthSessionAuthError } = await import('./oauth-http.js');
+  const app = express();
+  app.get('/mcp', (_req, _res, next) => {
+    next(new OAuthSessionAuthError('bad "quote" \\slash\r\ninjected'));
+  });
+  app.use(createHttpRouteErrorHandler({
+    resourceMetadataUrl: 'https://mcp.presscart.com/.well-known/"meta"\r\n',
+    logRouteError() {
+      // No-op for test.
+    },
+  }));
+
+  const server = createServer(app);
+  servers.push(server);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+
+  const response = await fetch(`http://127.0.0.1:${address.port}/mcp`);
+  assert.equal(response.status, 401);
+  assert.equal(
+    response.headers.get('www-authenticate'),
+    'Bearer error="invalid_token", error_description="bad \\"quote\\" \\\\slashinjected", resource_metadata="https://mcp.presscart.com/.well-known/\\"meta\\""',
+  );
+});

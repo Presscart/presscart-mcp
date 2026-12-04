@@ -15,7 +15,8 @@ const grantTypesSchema = z.array(
   z.enum(['authorization_code', 'refresh_token']),
 ).length(2).refine(values => new Set(values).size === 2);
 const responseTypesSchema = z.array(z.literal('code')).length(1);
-const uriSchema = z.string().min(1).url();
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+const uriSchema = z.string().min(1).refine(isAllowedMetadataUri);
 const redirectUriSchema = z.string().min(1).refine(isAllowedRedirectUri);
 const textSchema = z.string().min(1);
 const clientNameSchema = textSchema.refine(value => Buffer.byteLength(value, 'utf8') <= 1_024);
@@ -283,17 +284,70 @@ function sameStringSet(left: readonly string[], right: readonly string[]) {
   return left.length === right.length && left.every(value => right.includes(value));
 }
 
-function isAllowedRedirectUri(value: string) {
+function isAllowedMetadataUri(value: string) {
+  if (value !== value.trim() || CONTROL_CHAR_PATTERN.test(value) || !/^https?:\/\//i.test(value)) {
+    return false;
+  }
   try {
-    const redirectUri = new URL(value);
-    if (redirectUri.username.length > 0 || redirectUri.password.length > 0 || value.includes('#')) {
+    const parsed = new URL(value);
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
       return false;
     }
-    if (redirectUri.protocol === 'https:') return true;
-    return redirectUri.protocol === 'http:' && isLoopbackHostname(redirectUri.hostname);
+    if (parsed.protocol === 'https:') return true;
+    return parsed.protocol === 'http:' && isCanonicalLoopbackUri(value, parsed);
   } catch {
     return false;
   }
+}
+
+function isAllowedRedirectUri(value: string) {
+  if (
+    value !== value.trim()
+    || CONTROL_CHAR_PATTERN.test(value)
+    || value.includes('#')
+    || !/^https?:\/\//i.test(value)
+  ) {
+    return false;
+  }
+  try {
+    const redirectUri = new URL(value);
+    if (redirectUri.username.length > 0 || redirectUri.password.length > 0) {
+      return false;
+    }
+    if (redirectUri.protocol === 'https:') return true;
+    return redirectUri.protocol === 'http:' && isCanonicalLoopbackUri(value, redirectUri);
+  } catch {
+    return false;
+  }
+}
+
+function extractRawAuthorityHost(value: string): string | null {
+  const schemeSeparator = value.indexOf('://');
+  if (schemeSeparator === -1) return null;
+  const authorityStart = schemeSeparator + 3;
+  let authorityEnd = value.length;
+  for (let index = authorityStart; index < value.length; index += 1) {
+    const char = value[index];
+    if (char === '\\') return null;
+    if (char === '/' || char === '?' || char === '#') {
+      authorityEnd = index;
+      break;
+    }
+  }
+  const authority = value.slice(authorityStart, authorityEnd);
+  if (authority.length === 0 || authority.includes('@')) return null;
+  if (authority.startsWith('[')) {
+    const closeBracket = authority.indexOf(']');
+    return closeBracket === -1 ? null : authority.slice(0, closeBracket + 1);
+  }
+  const colonIndex = authority.indexOf(':');
+  return colonIndex === -1 ? authority : authority.slice(0, colonIndex);
+}
+
+function isCanonicalLoopbackUri(value: string, url: URL) {
+  if (!isLoopbackHostname(url.hostname)) return false;
+  const rawHost = extractRawAuthorityHost(value);
+  return rawHost !== null && rawHost.toLowerCase() === url.hostname.toLowerCase();
 }
 
 function isLoopbackHostname(hostname: string) {

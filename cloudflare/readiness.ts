@@ -15,17 +15,20 @@ export interface ReadinessTiming {
   requestTimeoutMilliseconds: number;
 }
 
-/** Probes for up to one minute, 200 milliseconds apart, each probe allowed one second. */
+/** Probes for up to one minute with exponential backoff capped at 200 milliseconds; each probe is allowed one second. */
+const INITIAL_RETRY_DELAY_MILLISECONDS = 20;
 const DEFAULT_READINESS_TIMING: ReadinessTiming = {
   timeoutMilliseconds: 60_000,
   retryDelayMilliseconds: 200,
   requestTimeoutMilliseconds: 1000,
 };
 
-/** Resolves once the container answers HTTP on its port before the deadline, and rejects early if the container exits. */
+/** Resolves once the container answers HTTP (<500) on its port before the deadline, and rejects early if the container exits. */
 async function waitForPort(container: ReadinessContainer, timing: ReadinessTiming): Promise<void> {
   const port = container.getTcpPort(CONTAINER_PORT);
   const deadline = Date.now() + timing.timeoutMilliseconds;
+  const maxRetryDelay = Math.max(0, timing.retryDelayMilliseconds);
+  let retryDelay = Math.min(INITIAL_RETRY_DELAY_MILLISECONDS, maxRetryDelay);
   let lastError: unknown;
 
   // The Workers clock advances only across I/O, which every probe and wait performs.
@@ -35,16 +38,25 @@ async function waitForPort(container: ReadinessContainer, timing: ReadinessTimin
       throw new Error(`presscart-mcp exited before it answered on port ${CONTAINER_PORT}.`, { cause: lastError });
     }
     try {
-      // Any HTTP answer means Express is listening, because its host check answers 403 here.
+      // Any non-5xx HTTP answer means Express is listening, because its host check answers 403 here.
       const response = await port.fetch('http://container/health', {
         signal: AbortSignal.timeout(timing.requestTimeoutMilliseconds),
       });
       await response.body?.cancel();
-      return;
+      if (response.status < 500) return;
+      lastError = new Error(`presscart-mcp readiness probe returned HTTP ${response.status}.`);
     } catch (error) {
       lastError = error;
-      await wait(timing.retryDelayMilliseconds);
     }
+
+    if (!container.running) {
+      throw new Error(`presscart-mcp exited before it answered on port ${CONTAINER_PORT}.`, { cause: lastError });
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await wait(Math.min(retryDelay, remaining));
+    retryDelay = Math.min(retryDelay * 2, maxRetryDelay);
   }
 
   throw new Error(`presscart-mcp did not answer on port ${CONTAINER_PORT}.`, { cause: lastError });

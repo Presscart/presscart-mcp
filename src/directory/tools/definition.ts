@@ -85,6 +85,9 @@ export const directoryTeamSlugSchema = z
   .min(1)
   .max(128)
   .regex(DIRECTORY_TEAM_SLUG_PATTERN, 'team_slug must not contain whitespace, control characters, or / \\ ? # % & =')
+  .refine(slug => !/[\uD800-\uDFFF]/.test(slug), {
+    message: 'team_slug must not contain UTF-16 surrogate code units',
+  })
   .refine(slug => !/^\.+$/.test(slug), {
     message: 'team_slug must not consist only of dots (path traversal)',
   })

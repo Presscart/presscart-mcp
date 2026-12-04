@@ -2,28 +2,77 @@ import { createRemoteJWKSet, errors as joseErrors, jwtVerify, type JWTPayload } 
 import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 
-type SupabaseOAuthVerifierOptions = {
+export type SupabaseJwkSet = ReturnType<typeof createRemoteJWKSet>;
+
+export type SupabaseOAuthVerifierOptions = {
   issuerUrl: URL;
   audiences: readonly [URL, ...URL[]];
   resource: URL;
+  jwks?: SupabaseJwkSet;
+  now?: () => number;
+};
+
+const ALLOWED_JWT_ALGORITHMS = ['ES256', 'RS256', 'ES384', 'RS384', 'ES512', 'RS512'];
+const VERIFIED_TOKEN_CACHE_TTL_MS = 15_000;
+const MAX_VERIFIED_TOKEN_CACHE_ENTRIES = 2_000;
+
+export function createSupabaseJwkSet(issuerUrl: URL): SupabaseJwkSet {
+  return createRemoteJWKSet(new URL('.well-known/jwks.json', ensureTrailingSlash(issuerUrl)));
+}
+
+type CachedVerifiedToken = {
+  resolved: Promise<AuthInfo>;
+  expiresAtMs: number;
 };
 
 export class SupabaseOAuthVerifier {
-  private readonly jwks: ReturnType<typeof createRemoteJWKSet>;
+  private readonly jwks: SupabaseJwkSet;
+  private readonly normalizedIssuer: string;
+  private readonly acceptedAudiences: string[];
+  private readonly customNow: (() => number) | undefined;
+  private readonly verifiedCache = new Map<string, CachedVerifiedToken>();
 
   constructor(private readonly options: SupabaseOAuthVerifierOptions) {
-    this.jwks = createRemoteJWKSet(new URL('.well-known/jwks.json', ensureTrailingSlash(options.issuerUrl)));
+    this.jwks = options.jwks ?? createSupabaseJwkSet(options.issuerUrl);
+    this.normalizedIssuer = normalizeIssuer(options.issuerUrl);
+    this.acceptedAudiences = options.audiences.map(normalizeAudience);
+    this.customNow = options.now;
   }
 
-  async verifyAccessToken(token: string): Promise<AuthInfo> {
+  verifyAccessToken(token: string): Promise<AuthInfo> {
+    const cached = this.verifiedCache.get(token);
+    if (cached !== undefined) {
+      const nowMs = this.customNow === undefined ? Date.now() : this.customNow();
+      if (nowMs < cached.expiresAtMs) {
+        return cached.resolved;
+      }
+      this.verifiedCache.delete(token);
+    }
+
+    return this.verifyAccessTokenUncached(token);
+  }
+
+  private async verifyAccessTokenUncached(token: string): Promise<AuthInfo> {
+    const nowMs = this.customNow === undefined ? Date.now() : this.customNow();
     try {
-      const acceptedAudiences = this.options.audiences.map(normalizeAudience);
       const { payload } = await jwtVerify(token, this.jwks, {
-        issuer: normalizeIssuer(this.options.issuerUrl),
-        audience: acceptedAudiences,
+        issuer: this.normalizedIssuer,
+        audience: this.acceptedAudiences,
+        algorithms: ALLOWED_JWT_ALGORITHMS,
+        ...(this.customNow === undefined ? {} : { currentDate: new Date(nowMs) }),
       });
 
-      return toAuthInfo(token, payload, this.options.resource);
+      const authInfo = toAuthInfo(token, payload, this.options.resource);
+      const postVerifyNowMs = this.customNow === undefined ? Date.now() : this.customNow();
+      const ttlMs = Math.min(
+        VERIFIED_TOKEN_CACHE_TTL_MS,
+        authInfo.expiresAt * 1_000 - postVerifyNowMs,
+      );
+      if (ttlMs > 0) {
+        this.cacheVerifiedToken(token, authInfo, postVerifyNowMs + ttlMs, postVerifyNowMs);
+      }
+
+      return authInfo;
     } catch (error) {
       if (error instanceof InvalidTokenError) throw error;
       if (error instanceof joseErrors.JOSEError) {
@@ -33,15 +82,48 @@ export class SupabaseOAuthVerifier {
       throw error;
     }
   }
+
+  private cacheVerifiedToken(
+    token: string,
+    authInfo: AuthInfo,
+    expiresAtMs: number,
+    nowMs: number,
+  ) {
+    if (
+      this.verifiedCache.size >= MAX_VERIFIED_TOKEN_CACHE_ENTRIES
+      && !this.verifiedCache.has(token)
+    ) {
+      for (const [key, entry] of this.verifiedCache) {
+        if (nowMs >= entry.expiresAtMs) {
+          this.verifiedCache.delete(key);
+        }
+      }
+      while (this.verifiedCache.size >= MAX_VERIFIED_TOKEN_CACHE_ENTRIES) {
+        const oldestKey = this.verifiedCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.verifiedCache.delete(oldestKey);
+      }
+    }
+    this.verifiedCache.delete(token);
+    this.verifiedCache.set(token, {
+      resolved: Promise.resolve(authInfo),
+      expiresAtMs,
+    });
+  }
 }
 
-function toAuthInfo(token: string, payload: JWTPayload, resource: URL): AuthInfo {
+function toAuthInfo(
+  token: string,
+  payload: JWTPayload,
+  resource: URL,
+): AuthInfo & { expiresAt: number } {
   const clientId = readStringClaim(payload, 'client_id');
   const grantId = readStringClaim(payload, 'grant_id');
   const subject = readStringClaim(payload, 'sub');
   const scopes = readScopeClaim(payload);
+  const exp = payload.exp;
 
-  if (!clientId || !grantId || !subject) {
+  if (!clientId || !grantId || !subject || typeof exp !== 'number' || !Number.isFinite(exp)) {
     throw new InvalidTokenError('Invalid token claims');
   }
 
@@ -49,7 +131,7 @@ function toAuthInfo(token: string, payload: JWTPayload, resource: URL): AuthInfo
     token,
     clientId,
     scopes,
-    expiresAt: payload.exp,
+    expiresAt: exp,
     resource,
     extra: {
       source: 'mcp',

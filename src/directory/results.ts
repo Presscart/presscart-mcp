@@ -31,6 +31,9 @@ export type CampaignArticleUrlContext = {
   profileId?: string;
 };
 
+const DIRECTORY_RECORDS_CAP = 25;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+
 // accountName comes from Presscart (fetchAccountName); token claims are the fallback.
 export function buildOAuthUserResult(
   authInfo: AuthInfoLike | undefined,
@@ -38,11 +41,14 @@ export function buildOAuthUserResult(
 ): GetUserResult {
   const claims = asRecord(authInfo?.extra);
   const id = readString(claims, 'sub');
-  const name =
-    accountName ??
-    [readString(claims, 'first_name'), readString(claims, 'last_name')]
-      .filter((part): part is string => part !== null)
-      .join(' ');
+  const trimmedAccountName = accountName?.trim() ?? '';
+  const claimName = [
+    readTrimmedNonEmptyString(claims, 'first_name'),
+    readTrimmedNonEmptyString(claims, 'last_name'),
+  ]
+    .filter((part): part is string => part !== null)
+    .join(' ');
+  const name = trimmedAccountName.length > 0 ? trimmedAccountName : claimName;
 
   return {
     ...(id === null ? {} : { id }),
@@ -60,7 +66,7 @@ export function buildApiTokenUserResult(response: unknown): GetUserResult {
 export function buildListTeamsResult(response: unknown): ListTeamsResult {
   const envelope = asRecord(response);
   return {
-    records: readRecords(envelope, 'records').map(team => ({
+    records: readRecords(envelope, 'records', DIRECTORY_RECORDS_CAP).map(team => ({
       id: readString(team, 'id'),
       name: readString(team, 'name'),
       slug: readString(team, 'slug'),
@@ -87,7 +93,7 @@ export function buildGetTeamResult(response: unknown): GetTeamResult {
 export function buildListProfilesResult(response: unknown): ListProfilesResult {
   const envelope = asRecord(response);
   return {
-    records: readRecords(envelope, 'records').map(profile => ({
+    records: readRecords(envelope, 'records', DIRECTORY_RECORDS_CAP).map(profile => ({
       id: readString(profile, 'id'),
       name: readString(profile, 'name'),
       team_id: readString(profile, 'team_id'),
@@ -101,7 +107,7 @@ export function buildListProfilesResult(response: unknown): ListProfilesResult {
 export function buildListProfileOrdersResult(response: unknown): ListProfileOrdersResult {
   const envelope = asRecord(response);
   return {
-    records: readRecords(envelope, 'records').map(order => ({
+    records: readRecords(envelope, 'records', DIRECTORY_RECORDS_CAP).map(order => ({
       ...readOrderFields(order),
       line_items: readOptionalRecords(order, 'line_items')?.map(readOrderLineItem) ?? null,
     })),
@@ -128,7 +134,7 @@ export function buildGetOrderResult(response: unknown): GetOrderResult {
 export function buildListCampaignsResult(response: unknown): ListCampaignsResult {
   const envelope = asRecord(response);
   return {
-    records: readRecords(envelope, 'records').map(campaign => {
+    records: readRecords(envelope, 'records', DIRECTORY_RECORDS_CAP).map(campaign => {
       const articles = readOptionalRecords(campaign, 'articles');
       return {
         id: readString(campaign, 'id'),
@@ -176,7 +182,7 @@ export function buildListCampaignArticlesResult(
 ): ListCampaignArticlesResult {
   const envelope = asRecord(response);
   return {
-    records: readRecords(envelope, 'records').map(article => {
+    records: readRecords(envelope, 'records', DIRECTORY_RECORDS_CAP).map(article => {
       const articleId = readString(article, 'id');
       const orderItem = readRecord(article, 'order_item');
       const outlet = readRecord(orderItem, 'outlet');
@@ -285,31 +291,41 @@ function readRecord(owner: ApiRecord | undefined, key: string) {
   return asRecord(owner?.[key]);
 }
 
-function readRecords(owner: ApiRecord | undefined, key: string): ApiRecord[] {
-  return readOptionalRecords(owner, key) ?? [];
+function readRecords(owner: ApiRecord | undefined, key: string, maxLength?: number): ApiRecord[] {
+  return readOptionalRecords(owner, key, maxLength) ?? [];
 }
 
-function readOptionalRecords(owner: ApiRecord | undefined, key: string): ApiRecord[] | null {
+function readOptionalRecords(
+  owner: ApiRecord | undefined,
+  key: string,
+  maxLength?: number,
+): ApiRecord[] | null {
   const value = owner?.[key];
   if (!Array.isArray(value)) return null;
-  return value.flatMap(entry => {
+  const records: ApiRecord[] = [];
+  for (const entry of value) {
+    if (maxLength !== undefined && records.length >= maxLength) break;
     const record = asRecord(entry);
-    return record === undefined ? [] : [record];
-  });
+    if (record !== undefined) records.push(record);
+  }
+  return records;
 }
 
 function buildArticlePageUrl(context: CampaignArticleUrlContext, articleId: string | null) {
   if (context.profileId === undefined || articleId === null) return null;
-  const segments = [context.teamSlug, context.profileId, context.campaignId, articleId];
+  const segments = [context.teamSlug, context.profileId, context.campaignId, articleId] as const;
   // encodeURIComponent leaves dots intact and new URL() collapses '.'/'..' segments.
   if (segments.some(segment => /^\.*$/.test(segment))) return null;
-  const [teamSlug, profileId, campaignId, encodedArticleId] = segments.map(encodeURIComponent);
-  return buildCampaignArticlePageUrl({
-    teamSlug: teamSlug!,
-    profileId: profileId!,
-    campaignId: campaignId!,
-    articleId: encodedArticleId!,
-  });
+  try {
+    return buildCampaignArticlePageUrl({
+      teamSlug: encodeURIComponent(context.teamSlug),
+      profileId: encodeURIComponent(context.profileId),
+      campaignId: encodeURIComponent(context.campaignId),
+      articleId: encodeURIComponent(articleId),
+    });
+  } catch {
+    return null;
+  }
 }
 
 function readString(owner: ApiRecord | undefined, key: string) {
@@ -317,14 +333,23 @@ function readString(owner: ApiRecord | undefined, key: string) {
   return typeof value === 'string' ? value : null;
 }
 
-// URL-valued output fields are returned only when they are absolute http(s) URLs, so a
-// javascript:, data: or relative value from the API never reaches an MCP client.
-function readHttpUrl(owner: ApiRecord | undefined, key: string) {
+function readTrimmedNonEmptyString(owner: ApiRecord | undefined, key: string) {
   const value = readString(owner, key)?.trim();
-  if (value === undefined || value === '') return null;
+  return value !== undefined && value.length > 0 ? value : null;
+}
+
+// URL-valued output fields are returned only when they are absolute http(s) URLs without
+// control characters or embedded credentials, so javascript:, data:, or hostile values never
+// reach an MCP client.
+function readHttpUrl(owner: ApiRecord | undefined, key: string) {
+  const raw = readString(owner, key);
+  if (raw === null || CONTROL_CHAR_PATTERN.test(raw)) return null;
+  const value = raw.trim();
+  if (value === '' || !/^https?:\/\//i.test(value)) return null;
   try {
-    const { protocol } = new URL(value);
-    return protocol === 'http:' || protocol === 'https:' ? value : null;
+    const parsed = new URL(value);
+    if (parsed.username !== '' || parsed.password !== '') return null;
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? value : null;
   } catch {
     return null;
   }

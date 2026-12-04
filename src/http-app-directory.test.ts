@@ -601,3 +601,42 @@ test('legacy and canonical routes keep their existing case-insensitive, slash-to
     assert.equal((await fetch(`${base}${path}`)).status, 200, path);
   }
 });
+
+test('canonical and directory verifiers receive one shared JWKS fetcher', async () => {
+  const receivedJwks: unknown[] = [];
+  const baseOAuth = oauthConfig({ tokens: TOKENS });
+  await start({
+    directoryProfiles: [DIRECTORY_PROFILES.openai, DIRECTORY_PROFILES['claude-directory']],
+    oauth: {
+      ...baseOAuth,
+      createVerifier: args => {
+        receivedJwks.push(args.jwks);
+        return baseOAuth.createVerifier(args);
+      },
+    },
+  });
+
+  assert.equal(receivedJwks.length, 3);
+  assert.notEqual(receivedJwks[0], undefined);
+  assert.equal(new Set(receivedJwks).size, 1);
+});
+
+test('malformed JSON on a directory route returns HTTP 400 JSON-RPC -32700', async () => {
+  stubApi();
+  const { base } = await start({ directoryProfiles: [DIRECTORY_PROFILES.openai] });
+
+  const response = await fetch(`${base}/mcp/openai`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    },
+    body: '{invalid-json',
+  });
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), {
+    jsonrpc: '2.0',
+    error: { code: -32700, message: 'Invalid JSON request body' },
+    id: null,
+  });
+});

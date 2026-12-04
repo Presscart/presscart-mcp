@@ -179,7 +179,9 @@ for (const item of handlerCases) {
           assert.equal(request.headers.get('x-presscart-oauth-grant-id'), 'grant-1');
           assert.deepEqual(result.structuredContent, item.expected);
           assert.equal(requireDefinition(item.tool).outputSchema.safeParse(result.structuredContent).success, true);
-          assert.deepEqual(JSON.parse(readTextContent(result)), item.expected);
+          const text = readTextContent(result);
+          assert.equal(text, JSON.stringify(item.expected));
+          assert.deepEqual(JSON.parse(text), item.expected);
         } finally {
           await close();
         }
@@ -589,7 +591,20 @@ const slugTools: Array<{ name: string; args: Record<string, unknown>; response: 
 
 for (const tool of slugTools) {
   test(`${tool.name} rejects malformed team_slug values before any API call`, async () => {
-    const malformed = ['acme/../admin', 'acme?x=1', 'acme team', 'acme%2F', 'a'.repeat(129), 'a\\b', 'a#b', 'a&b', 'a=b', 'a\u0000b'];
+    const malformed = [
+      'acme/../admin',
+      'acme?x=1',
+      'acme team',
+      'acme%2F',
+      'a'.repeat(129),
+      'a\\b',
+      'a#b',
+      'a&b',
+      'a=b',
+      'a\u0000b',
+      'acme\uD800co',
+      '\uDC00',
+    ];
     for (const team_slug of malformed) {
       await withStubbedFetch(
         () => jsonResponse(tool.response()),

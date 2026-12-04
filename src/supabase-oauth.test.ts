@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { after, before, test } from 'node:test';
 
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+
+import { closeServer, listenOnLoopbackPort } from './http-app.fixtures.js';
 import { startTestJwks, type TestJwks } from './oauth-jwks.fixtures.js';
-import { SupabaseOAuthVerifier } from './supabase-oauth.js';
+import { createSupabaseJwkSet, SupabaseOAuthVerifier } from './supabase-oauth.js';
 
 const canonical = new URL('https://mcp.presscart.com/mcp');
 const legacy = new URL('https://mcp.presscart.com');
@@ -48,4 +52,127 @@ test('the canonical verifier rejects a directory-audience token', async () => {
   const verifier = new SupabaseOAuthVerifier({ issuerUrl: issuer, audiences: [canonical], resource: canonical });
   const directoryToken = await jwks.sign(openai.href);
   await assert.rejects(() => verifier.verifyAccessToken(directoryToken), /Invalid or expired token/);
+});
+
+test('rejects non-expiring JWTs and unapproved signing algorithms', async () => {
+  const { publicKey, privateKey } = await generateKeyPair('ES256');
+  const jwk = { ...(await exportJWK(publicKey)), kid: 'local-key', alg: 'ES256', use: 'sig' };
+  const server = createServer((req, res) => {
+    if (req.url !== '/.well-known/jwks.json') {
+      res.writeHead(404).end();
+      return;
+    }
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ keys: [jwk] }));
+  });
+  const localIssuer = new URL(`http://127.0.0.1:${await listenOnLoopbackPort(server)}`);
+  try {
+    const verifier = new SupabaseOAuthVerifier({
+      issuerUrl: localIssuer,
+      audiences: [canonical],
+      resource: canonical,
+    });
+
+    const nonExpiringToken = await new SignJWT({
+      client_id: 'client-1',
+      grant_id: '22222222-2222-2222-2222-222222222222',
+    })
+      .setProtectedHeader({ alg: 'ES256', kid: 'local-key' })
+      .setIssuer(localIssuer.href.replace(/\/$/, ''))
+      .setSubject('11111111-1111-1111-1111-111111111111')
+      .setAudience(canonical.href)
+      .sign(privateKey);
+
+    await assert.rejects(() => verifier.verifyAccessToken(nonExpiringToken), /Invalid token claims/);
+
+    const hs256Token = await new SignJWT({
+      client_id: 'client-1',
+      grant_id: '22222222-2222-2222-2222-222222222222',
+    })
+      .setProtectedHeader({ alg: 'HS256', kid: 'local-key' })
+      .setIssuer(localIssuer.href.replace(/\/$/, ''))
+      .setSubject('11111111-1111-1111-1111-111111111111')
+      .setAudience(canonical.href)
+      .setExpirationTime('5m')
+      .sign(new TextEncoder().encode('symmetric-secret-must-be-rejected'));
+
+    await assert.rejects(() => verifier.verifyAccessToken(hs256Token), /Invalid or expired token/);
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('caches verified tokens within TTL, strictly enforces exp, and shares one JWKS across verifiers', async () => {
+  const { publicKey, privateKey } = await generateKeyPair('ES256');
+  const jwk = { ...(await exportJWK(publicKey)), kid: 'shared-key', alg: 'ES256', use: 'sig' };
+  let jwksRequests = 0;
+  const server = createServer((req, res) => {
+    if (req.url !== '/.well-known/jwks.json') {
+      res.writeHead(404).end();
+      return;
+    }
+    jwksRequests += 1;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ keys: [jwk] }));
+  });
+  const localIssuer = new URL(`http://127.0.0.1:${await listenOnLoopbackPort(server)}`);
+  const issuerString = localIssuer.href.replace(/\/$/, '');
+
+  try {
+    let nowMs = Math.floor(Date.now() / 1_000) * 1_000;
+    const sharedJwks = createSupabaseJwkSet(localIssuer);
+    const canonicalVerifier = new SupabaseOAuthVerifier({
+      issuerUrl: localIssuer,
+      audiences: [canonical],
+      resource: canonical,
+      jwks: sharedJwks,
+      now: () => nowMs,
+    });
+    const openaiVerifier = new SupabaseOAuthVerifier({
+      issuerUrl: localIssuer,
+      audiences: [openai],
+      resource: openai,
+      jwks: sharedJwks,
+      now: () => nowMs,
+    });
+
+    const signAt = (aud: string, expOffsetSeconds: number) =>
+      new SignJWT({
+        client_id: 'client-1',
+        grant_id: '22222222-2222-2222-2222-222222222222',
+      })
+        .setProtectedHeader({ alg: 'ES256', kid: 'shared-key' })
+        .setIssuer(issuerString)
+        .setSubject('11111111-1111-1111-1111-111111111111')
+        .setAudience(aud)
+        .setExpirationTime(Math.floor(nowMs / 1_000) + expOffsetSeconds)
+        .sign(privateKey);
+
+    const shortLivedCanonical = await signAt(canonical.href, 5);
+    const openaiToken = await signAt(openai.href, 60);
+
+    // First verification fetches JWKS once and populates canonicalVerifier's cache.
+    const first = await canonicalVerifier.verifyAccessToken(shortLivedCanonical);
+    const second = await canonicalVerifier.verifyAccessToken(shortLivedCanonical);
+    assert.equal(first, second);
+    assert.equal(jwksRequests, 1);
+
+    // Directory verifier shares the same JWKS (no second fetch) and still rejects canonical token.
+    const openaiAuth = await openaiVerifier.verifyAccessToken(openaiToken);
+    assert.equal(openaiAuth.resource?.href, openai.href);
+    assert.equal(jwksRequests, 1);
+    await assert.rejects(
+      () => openaiVerifier.verifyAccessToken(shortLivedCanonical),
+      /Invalid or expired token/,
+    );
+
+    // Advancing clock past exp (5s < 15s cache max) must NOT serve a stale cached entry.
+    nowMs += 5_000;
+    await assert.rejects(
+      () => canonicalVerifier.verifyAccessToken(shortLivedCanonical),
+      /Invalid or expired token/,
+    );
+  } finally {
+    await closeServer(server);
+  }
 });

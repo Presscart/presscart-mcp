@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -75,6 +75,16 @@ test('/mcp accepts the legacy origin audience and a directory route refuses it',
   assert.equal(readResourceMetadata(response), metadataUrlFor('/mcp/openai'));
 });
 
+test('the entrypoint enforces Host header validation and rejects userinfo/disallowed hosts', REQUEST_TEST, async () => {
+  const port = new URL(base).port;
+  const loopbackHost = await requestHealthWithHost(`localhost:${port}`);
+  assert.equal(loopbackHost, 200);
+
+  for (const host of ['evil.example', `evil@127.0.0.1:${port}`, `127.0.0.1:${port}/evil`]) {
+    assert.equal(await requestHealthWithHost(host), 403, host);
+  }
+});
+
 test('the entrypoint exits non-zero when its port is taken', { timeout: STARTUP_TIMEOUT_MS + STOP_TIMEOUT_MS }, async () => {
   const occupier = createServer();
   const entrypoint = spawnEntrypoint(await listenOnLoopbackPort(occupier));
@@ -88,6 +98,17 @@ test('the entrypoint exits non-zero when its port is taken', { timeout: STARTUP_
     await closeServer(occupier);
   }
 });
+
+function requestHealthWithHost(host: string) {
+  return new Promise<number>((resolve, reject) => {
+    const req = request(`${base}/health`, { headers: { host } }, res => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode ?? 0));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
 
 async function initializeWith(path: string, audiencePath: string) {
   return sendMcp(base, path, {
