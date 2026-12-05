@@ -15,6 +15,8 @@ type KeyClassification = typeof KEY_SAFE | typeof KEY_SENSITIVE | typeof KEY_CHE
 
 const keyClassificationCache = new Map<string, KeyClassification>();
 
+const PRESERVED_NON_SENSITIVE_KEYS = new Set(['customer_retention_strategy']);
+
 const exactSensitiveKeys = new Set([
   'checkout_link',
   'checkout_url',
@@ -83,6 +85,8 @@ function classifyAndCacheKey(key: string): KeyClassification {
   let classification: KeyClassification;
   if (normalized === 'checkout_link') {
     classification = KEY_CHECKOUT_LINK;
+  } else if (PRESERVED_NON_SENSITIVE_KEYS.has(normalized)) {
+    classification = KEY_SAFE;
   } else if (
     exactSensitiveKeys.has(normalized) ||
     sensitiveSubstrings.some(substring => normalized.includes(substring)) ||

@@ -1,18 +1,41 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 
+import { IDEMPOTENCY_KEY_PATTERN } from '../api.js';
 import {
   createPresscartApiClient,
   requirePermission,
   resolveProfileId,
   type ServerOptions,
 } from '../utils/tool-context.js';
+import { CONTROL_CHAR_PATTERN, getPresscartAppUrl } from '../utils/article-urls.js';
 import { isRecord } from '../utils/is-record.js';
+import { normalizePriceFields } from '../utils/price-fields.js';
 import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
+import { encodePathSegment } from '../utils/url-segments.js';
 import { additiveWriteTool, readOnlyTool } from './metadata.js';
 import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
+
+const orderLineItemSchema = z
+  .object({
+    product_id: z.string().uuid(),
+    quantity: z.number().int().positive(),
+    is_add_on: z.boolean(),
+    linked_order_line_item_id: z.string().uuid().optional(),
+    outlet_niche_id: z
+      .string()
+      .uuid()
+      .optional()
+      .describe(
+        'Optional outlet niche UUID for base placement items only. Never pass outlet_niche_id on add-on line items (is_add_on=true).'
+      ),
+  })
+  .refine(item => !(item.is_add_on && item.outlet_niche_id !== undefined), {
+    message: 'outlet_niche_id cannot be set on add-on line items (is_add_on=true).',
+    path: ['outlet_niche_id'],
+  });
 
 export function registerOrderTools(server: McpServer, options: ServerOptions) {
   server.registerTool(
@@ -20,20 +43,27 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Create Order',
       description:
-        'Create a Presscart checkout order for a profile and one or more line items. If profile_id is unknown, call list_teams first, choose the team_id, then call list_profiles with that team_id. If the user wants Presscart internal writers to write the article, call list_add_ons first and recommend a writing add-on. If the user does not want internal writers, explain the self-submitted story option: $0 add-on cost, but the user writes the story and must follow Presscart editorial guidelines plus the selected publisher/publication requirements. For a new checkout with an add-on, include the base publication line item and then the add-on line item with is_add_on=true and the same quantity; linked_order_line_item_id is only for attaching add-ons to existing order line items. Before checkout is created, refer to any summed item prices only as an estimated item subtotal, not the order total. After checkout is created, use the returned subtotal, discount, processing_fee, credits_applied, and total fields as the authoritative order amounts. A 3% processing fee is added when an order is paid by card (a $100 item returns total 103 and processing_fee 3); an order paid in full from the team credit balance has no fee. Whether team credit is applied depends on the team settings for this API key or MCP connection: an order the balance covers can be paid at creation with no checkout step, so confirm the purchase with the user before calling this tool, and credits_applied: 0 does not mean the team has no credits. Read credits_applied, processing_fee, total and payment_status from the response to tell the user what was paid and what is still due. If payment is still due, give the user the returned checkout_link so they can pay, because get_order and list_profile_orders do not return it. If payment_status is PAID, for example when Team Credits paid the order, do not share checkout_link as a way to pay. Never retry the same purchase as a new order. A 409 with code DUPLICATE_CREDIT_ORDER means the order was already placed and paid: use the order_id and reference_number in the error meta and do not order again. If a call times out, check the existing order with get_order or list_profile_orders before trying again.',
+        'Create a Presscart checkout order for a profile and one or more line items. If profile_id is unknown, call list_teams first, choose the team_id, then call list_profiles with that team_id. Call get_team_credits first if the user wants to check available Team Credits before purchasing. If the user wants Presscart internal writers to write the article, call list_add_ons first and recommend a writing add-on. If the user does not want internal writers, explain the self-submitted story option: $0 add-on cost, but the user writes the story and must follow Presscart editorial guidelines plus the selected publisher/publication requirements. For a new checkout with an add-on, include the base publication line item and then the add-on line item with is_add_on=true and the same quantity; linked_order_line_item_id is only for attaching add-ons to existing order line items, and outlet_niche_id is only valid on base placement items (never on add-ons). Pass apply_credits to control whether Team Credits apply (defaults to true when omitted; ignored when a spend grant forces credit-only payment) and idempotency_key to safely deduplicate retries. Before checkout is created, refer to any summed item prices only as an estimated item subtotal, not the order total. After checkout is created, use the returned subtotal, discount, processing_fee, credits_applied, and total fields as the authoritative order amounts. A 3% processing fee is added when an order is paid by card (a $100 item returns total 103 and processing_fee 3); an order paid in full from the team credit balance has no fee. Whether team credit is applied depends on the team settings for this API key or MCP connection: an order the balance covers can be paid at creation with no checkout step, so confirm the purchase with the user before calling this tool, and credits_applied: 0 does not mean the team has no credits. If the response has status "pending_approval", the order was held for team owner approval: inform the user that a team owner must approve it in the Presscart web app, and poll get_order_approval with the returned approval_id to check its status and resulting order_reference. Read credits_applied, processing_fee, total and payment_status from the response to tell the user what was paid and what is still due. If payment is still due, give the user the returned checkout_link so they can pay (you can also retrieve it later with get_order while payment is due; list_profile_orders does not return it). If payment_status is PAID, for example when Team Credits paid the order, do not share checkout_link as a way to pay. Never retry the same purchase as a new order without the same idempotency_key. A 409 with code DUPLICATE_CREDIT_ORDER means the order was already placed and paid: use the order_id and reference_number in the error meta and do not order again. If a call times out, check the existing order with get_order or list_profile_orders before trying again.',
       inputSchema: {
         team_slug: teamSlugSchema,
         profile_id: z.string().uuid(),
-        line_items: z
-          .array(
-            z.object({
-              product_id: z.string().uuid(),
-              quantity: z.number().int().positive(),
-              is_add_on: z.boolean(),
-              linked_order_line_item_id: z.string().uuid().optional(),
-            })
+        idempotency_key: z
+          .string()
+          .regex(
+            IDEMPOTENCY_KEY_PATTERN,
+            'Idempotency key must be 1 to 255 printable ASCII characters with no spaces.'
           )
-          .min(1),
+          .optional()
+          .describe(
+            'Optional idempotency key forwarded as the Idempotency-Key header (1-255 printable ASCII characters, no spaces) to safely deduplicate retried checkout requests.'
+          ),
+        apply_credits: z
+          .boolean()
+          .optional()
+          .describe(
+            'Whether to apply available Team Credits to this order. Defaults to true when omitted; ignored when a team spend grant forces credit-only payment.'
+          ),
+        line_items: z.array(orderLineItemSchema).min(1),
       },
       annotations: additiveWriteTool,
     },
@@ -41,10 +71,59 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
       requirePermission(extra, options, 'orders.create');
       const api = createPresscartApiClient(extra, options);
       const profileId = resolveProfileId(input.profile_id);
-      const response = await api.post(teamRoute(input.team_slug, '/orders/checkout'), {
-        profile_id: profileId,
-        line_items: input.line_items,
+      const lineItems = input.line_items.map(item => {
+        if (item.is_add_on && item.outlet_niche_id !== undefined) {
+          throw new Error('outlet_niche_id cannot be set on add-on line items (is_add_on=true).');
+        }
+        const normalizedItem: {
+          product_id: string;
+          quantity: number;
+          is_add_on: boolean;
+          linked_order_line_item_id?: string;
+          outlet_niche_id?: string;
+        } = {
+          product_id: item.product_id,
+          quantity: item.quantity,
+          is_add_on: item.is_add_on,
+        };
+        if (item.linked_order_line_item_id !== undefined) {
+          normalizedItem.linked_order_line_item_id = item.linked_order_line_item_id;
+        }
+        if (item.outlet_niche_id !== undefined) {
+          normalizedItem.outlet_niche_id = item.outlet_niche_id;
+        }
+        return normalizedItem;
       });
+
+      const payload: {
+        profile_id: string;
+        line_items: typeof lineItems;
+        apply_credits?: boolean;
+      } = {
+        profile_id: profileId,
+        line_items: lineItems,
+      };
+      if (input.apply_credits !== undefined) {
+        payload.apply_credits = input.apply_credits;
+      }
+
+      const response = await api.post(
+        teamRoute(input.team_slug, '/orders/checkout'),
+        payload,
+        undefined,
+        input.idempotency_key !== undefined
+          ? { headers: { 'Idempotency-Key': input.idempotency_key } }
+          : undefined
+      );
+
+      if (
+        isRecord(response) &&
+        typeof response.status === 'string' &&
+        response.status.trim().toUpperCase() === 'PENDING_APPROVAL'
+      ) {
+        return jsonResult(sanitizeSensitiveFields(normalizePriceFields(response)));
+      }
+
       return jsonResult(
         sanitizeSensitiveFields(response, { keepCheckoutLink: isCheckoutPaymentDue(response) })
       );
@@ -56,7 +135,7 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Get Order',
       description:
-        'Fetch one Presscart order by UUID. Use only when the user asks about a specific order, checkout/payment state, purchased line items, or when preparing to add that order to a campaign. Do not call this for marketplace publication recommendations.',
+        'Fetch one Presscart order by UUID. Use only when the user asks about a specific order, checkout/payment state, purchased line items, or when preparing to add that order to a campaign. When payment is still due, checkout_link is included so the user can complete checkout; swaps[] preserves any swap payment_url. Do not call this for marketplace publication recommendations.',
       inputSchema: {
         team_slug: teamSlugSchema,
         order_id: z.string().uuid(),
@@ -72,7 +151,10 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
         include_outlets_data: input.include_outlets_data,
         include_order_items_data: input.include_order_items_data,
       });
-      return jsonResult(sanitizeSensitiveFields(response));
+      const normalized = normalizePriceFields(response);
+      const paymentDue = isCheckoutPaymentDue(normalized);
+      const sanitized = sanitizeSensitiveFields(normalized);
+      return jsonResult(paymentDue ? attachOrderCheckoutLink(sanitized) : sanitized);
     }
   );
 
@@ -136,21 +218,127 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
       return jsonResult(sanitizeSensitiveFields(response));
     }
   );
+
+  server.registerTool(
+    'get_team_credits',
+    {
+      title: 'Get Team Credits',
+      description:
+        'Check a team\'s available Presscart credit balance, held credits, promotional credits and expiration, and net balance before placing orders with create_order or checking whether Team Credits will auto-apply. Call list_teams first if team_slug is unknown.',
+      inputSchema: {
+        team_slug: teamSlugSchema,
+      },
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'credits.read');
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.get(teamRoute(input.team_slug, '/credits/total'));
+      return jsonResult(sanitizeSensitiveFields(response));
+    }
+  );
+
+  server.registerTool(
+    'get_order_approval',
+    {
+      title: 'Get Order Approval',
+      description:
+        'Check the status (PENDING, APPROVED, DECLINED, EXPIRED) and resulting order_reference of an agent order held for owner approval after create_order returned 202 pending_approval. Requires approval_id returned by create_order.',
+      inputSchema: {
+        team_slug: teamSlugSchema,
+        approval_id: z.string().uuid(),
+      },
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'orders.read');
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.get(
+        teamRoute(input.team_slug, `/orders/approvals/${input.approval_id}`)
+      );
+      return jsonResult(sanitizeSensitiveFields(response));
+    }
+  );
+
+  server.registerTool(
+    'list_profile_order_items',
+    {
+      title: 'List Profile Order Items',
+      description:
+        'List unassigned paid order items for a profile (campaign_id is null) so you can inspect available placements and add-ons before assigning them to campaigns with add_order_items_to_campaign or assign_order_items_to_campaign. Call list_teams and list_profiles first if team_slug or profile_id is unknown.',
+      inputSchema: {
+        team_slug: teamSlugSchema,
+        profile_id: z.string().uuid(),
+        type: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('Optional product type filter.'),
+        is_add_on: z
+          .boolean()
+          .optional()
+          .describe('Filter to add-on items (true) or base placement items (false).'),
+        search: z.string().trim().min(1).optional().describe('Search order items by keyword.'),
+        aggregate_add_ons: z
+          .boolean()
+          .optional()
+          .describe('When true, aggregate add-on items with their parent placements.'),
+      },
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'orders.lists');
+      const api = createPresscartApiClient(extra, options);
+      const profileId = resolveProfileId(input.profile_id);
+      const response = await api.get(
+        teamRoute(input.team_slug, `/profiles/${profileId}/order-items`),
+        {
+          type: input.type,
+          is_add_on: input.is_add_on,
+          search: input.search,
+          aggregate_add_ons: input.aggregate_add_ons,
+        }
+      );
+      return jsonResult(sanitizeSensitiveFields(normalizePriceFields(response)));
+    }
+  );
 }
 
 const SETTLED_PAYMENT_STATUSES = new Set([
   'PAID',
   'SUCCEEDED',
+  'PROCESSING',
   'REFUNDED',
   'CANCELLED',
   'CANCELED',
   'VOID',
 ]);
 
+const SETTLED_ORDER_STATUSES = new Set([
+  'PAID',
+  'COMPLETED',
+  'CANCELLED',
+  'CANCELED',
+  'REFUNDED',
+  'VOID',
+  'EXPIRED',
+  'FAILED',
+  'PENDING_APPROVAL',
+  'DECLINED',
+]);
+
 const ORDER_TOTAL_PATTERN = /^(?:\$\s*-?|-?\$\s*|-?)\d+(?:\.\d+)?$/;
+const UNSAFE_REFERENCE_CHARS_PATTERN = /[/\\]/;
 
 export function isCheckoutPaymentDue(order: unknown): boolean {
   if (!isRecord(order)) return false;
+  if (
+    typeof order.status === 'string' &&
+    SETTLED_ORDER_STATUSES.has(order.status.trim().toUpperCase())
+  ) {
+    return false;
+  }
   if (
     typeof order.payment_status === 'string' &&
     SETTLED_PAYMENT_STATUSES.has(order.payment_status.trim().toUpperCase())
@@ -162,6 +350,40 @@ export function isCheckoutPaymentDue(order: unknown): boolean {
     return false;
   }
   return true;
+}
+
+function attachOrderCheckoutLink(order: unknown): unknown {
+  if (!isRecord(order)) return order;
+  const baseOrder: Record<string, unknown> = {};
+  for (const key in order) {
+    if (!Object.hasOwn(order, key)) continue;
+    if (key === '__proto__' || key === 'checkout_link') continue;
+    baseOrder[key] = order[key];
+  }
+  if (typeof baseOrder.reference_number !== 'string') {
+    return baseOrder;
+  }
+  const trimmedRef = baseOrder.reference_number.trim();
+  if (
+    !trimmedRef ||
+    CONTROL_CHAR_PATTERN.test(trimmedRef) ||
+    UNSAFE_REFERENCE_CHARS_PATTERN.test(trimmedRef)
+  ) {
+    return baseOrder;
+  }
+
+  let encodedRef: string;
+  try {
+    encodedRef = encodePathSegment(trimmedRef, 'reference_number');
+  } catch {
+    return baseOrder;
+  }
+
+  const appUrl = getPresscartAppUrl().replace(/\/+$/, '');
+  return {
+    ...baseOrder,
+    checkout_link: `${appUrl}/orders/checkout/${encodedRef}`,
+  };
 }
 
 function parseOrderTotal(value: unknown): number | null {

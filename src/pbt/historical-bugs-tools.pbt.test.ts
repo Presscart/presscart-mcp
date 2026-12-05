@@ -130,8 +130,18 @@ function randomizeCase(input: string, mask: number): string {
 // ============================================================================
 
 test('PBT [8dab388, fba3672, 5255520, e2e2ad6, 1b4ba23] orders.ts: isCheckoutPaymentDue handles mixed-case/whitespace statuses, numeric & currency strings, non-records; order tools strip sensitive keys', async () => {
-  const settledStatuses = ['PAID', 'SUCCEEDED', 'REFUNDED', 'CANCELLED', 'CANCELED', 'VOID'] as const;
-  const openStatuses = ['PENDING', 'REQUIRES_PAYMENT_METHOD', 'UNPAID', 'OPEN', 'PROCESSING', ''] as const;
+  const settledStatuses = ['PAID', 'SUCCEEDED', 'PROCESSING', 'REFUNDED', 'CANCELLED', 'CANCELED', 'VOID'] as const;
+  const terminalOrderStatuses = [
+    'PAID',
+    'COMPLETED',
+    'CANCELLED',
+    'CANCELED',
+    'REFUNDED',
+    'VOID',
+    'EXPIRED',
+    'FAILED',
+  ] as const;
+  const openStatuses = ['NOT_STARTED', 'PENDING', 'REQUIRES_PAYMENT_METHOD', 'UNPAID', 'OPEN', 'FAILED', 'EXPIRED', ''] as const;
 
   // Non-records ALWAYS return false
   fc.assert(
@@ -151,7 +161,7 @@ test('PBT [8dab388, fba3672, 5255520, e2e2ad6, 1b4ba23] orders.ts: isCheckoutPay
     { numRuns: 100 },
   );
 
-  // Settled statuses in ANY casing & surrounding whitespace ALWAYS return false regardless of total
+  // Settled payment statuses in ANY casing & surrounding whitespace ALWAYS return false regardless of total
   fc.assert(
     fc.property(
       fc.constantFrom(...settledStatuses),
@@ -161,8 +171,29 @@ test('PBT [8dab388, fba3672, 5255520, e2e2ad6, 1b4ba23] orders.ts: isCheckoutPay
       fc.oneof(fc.double({ min: 0.01, max: 50_000, noNaN: true }), fc.constant('$150.00'), fc.constant(undefined)),
       (status, mask, padL, padR, total) => {
         const order = {
+          status: 'PENDING',
           payment_status: `${padL}${randomizeCase(status, mask)}${padR}`,
           total,
+        };
+        assert.equal(isCheckoutPaymentDue(order), false);
+      },
+    ),
+    { numRuns: 100 },
+  );
+
+  // Terminal order statuses in ANY casing & whitespace ALWAYS return false even for retryable payment statuses
+  fc.assert(
+    fc.property(
+      fc.constantFrom(...terminalOrderStatuses),
+      fc.constantFrom(...openStatuses),
+      fc.integer({ min: 0, max: 0xffff }),
+      fc.string({ unit: fc.constantFrom(' ', '\t', '\n'), maxLength: 3 }),
+      fc.string({ unit: fc.constantFrom(' ', '\t', '\n'), maxLength: 3 }),
+      (orderStatus, paymentStatus, mask, padL, padR) => {
+        const order = {
+          status: `${padL}${randomizeCase(orderStatus, mask)}${padR}`,
+          payment_status: paymentStatus,
+          total: 250,
         };
         assert.equal(isCheckoutPaymentDue(order), false);
       },
@@ -194,7 +225,7 @@ test('PBT [8dab388, fba3672, 5255520, e2e2ad6, 1b4ba23] orders.ts: isCheckoutPay
     { numRuns: 100 },
   );
 
-  // Order tool handlers never leak sensitive keys; checkout_link kept ONLY at create_order depth 0 when payment due
+  // Order tool handlers never leak sensitive keys; checkout_link kept/attached ONLY at depth 0 when payment due
   const sensitiveInjectedKeys = [
     'payment_intent_id',
     'paymentIntentId',
@@ -252,17 +283,43 @@ test('PBT [8dab388, fba3672, 5255520, e2e2ad6, 1b4ba23] orders.ts: isCheckoutPay
         const lineItems = createOutcome.parsed.line_items as Array<Record<string, unknown>>;
         assert.equal(Object.hasOwn(lineItems[0] ?? {}, 'checkout_link'), false);
 
+        const { checkout_link: _omittedCheckoutLink, ...getOrderPayload } = apiPayload;
+        void _omittedCheckoutLink;
         const getOutcome = await callMcpTool(
           'get_order',
           { team_slug: TEAM_SLUG, order_id: ORDER_ID },
-          () => jsonResponse(apiPayload),
+          () => jsonResponse(getOrderPayload),
         );
         assert.equal(getOutcome.isError, false);
         assert.ok(getOutcome.parsed);
         const getKeys = collectAllKeys(getOutcome.parsed);
-        assert.equal(getKeys.has('checkout_link'), false);
-        for (const k of sensitiveInjectedKeys) {
+        for (const k of [...sensitiveInjectedKeys, 'stripe_price_id']) {
           assert.equal(getKeys.has(k), false, `get_order leaked ${k}`);
+        }
+        const getLineItems = getOutcome.parsed.line_items as Array<Record<string, unknown>>;
+        assert.equal(Object.hasOwn(getLineItems[0] ?? {}, 'checkout_link'), false);
+        if (due) {
+          assert.equal(
+            getOutcome.parsed.checkout_link,
+            `https://app.presscart.test/orders/checkout/${String(apiPayload.reference_number)}`,
+          );
+        } else {
+          assert.equal('checkout_link' in getOutcome.parsed, false);
+          assert.equal(getKeys.has('checkout_link'), false);
+
+          const settledWithLink = await callMcpTool(
+            'get_order',
+            { team_slug: TEAM_SLUG, order_id: ORDER_ID },
+            () => jsonResponse(apiPayload),
+          );
+          assert.equal(settledWithLink.isError, false);
+          assert.ok(settledWithLink.parsed);
+          assert.equal('checkout_link' in settledWithLink.parsed, false);
+          const settledKeys = collectAllKeys(settledWithLink.parsed);
+          assert.equal(settledKeys.has('checkout_link'), false);
+          for (const k of [...sensitiveInjectedKeys, 'stripe_price_id']) {
+            assert.equal(settledKeys.has(k), false, `get_order leaked ${k}`);
+          }
         }
       },
     ),
@@ -464,6 +521,46 @@ test('PBT [767e333, 93ba24f, f91d094, f2af904] campaigns.ts: collectPendingBaseO
     ),
     { numRuns: 25 },
   );
+
+  // Partial subsets of pending base placements must always be rejected locally before POSTing
+  await fc.assert(
+    fc.asyncProperty(
+      fc.uniqueArray(fc.uuid(), { minLength: 2, maxLength: 5 }),
+      fc.boolean(),
+      async (pendingUuids, useGroups) => {
+        const subset = pendingUuids.slice(0, pendingUuids.length - 1);
+        const omittedId = pendingUuids[pendingUuids.length - 1];
+        const args: Record<string, unknown> = {
+          team_slug: TEAM_SLUG,
+          profile_id: PROFILE_ID,
+          order_id: ORDER_ID,
+          ...(useGroups
+            ? { groups: [{ campaign_name: 'Partial Group', order_item_ids: subset }] }
+            : { campaign_name: 'Partial Single', order_item_ids: subset }),
+        };
+
+        const outcome = await callMcpTool('add_order_items_to_campaign', args, call => {
+          if (call.method === 'GET' && call.url.pathname.endsWith(`/orders/${ORDER_ID}`)) {
+            return jsonResponse({
+              line_items: [
+                {
+                  is_add_on: false,
+                  order_items: pendingUuids.map(id => ({ id, campaign_id: null })),
+                },
+              ],
+            });
+          }
+          return jsonResponse({ campaign_ids: [CAMPAIGN_ID] });
+        });
+
+        assert.equal(outcome.isError, true);
+        assert.equal(outcome.calls.filter(c => c.method === 'POST').length, 0);
+        assert.match(outcome.text, new RegExp(omittedId, 'i'));
+        assert.match(outcome.text, /assign_order_items_to_campaign/);
+      },
+    ),
+    { numRuns: 20 },
+  );
 });
 
 // ============================================================================
@@ -650,6 +747,66 @@ test('PBT [c5f11a5] agreements.ts: click-through 1-call fast path, valid ISO dat
     assert.equal(outcome.parsed?.signed_at, accepted ? value : null);
     assert.equal(outcome.parsed?.signature_check, 'complete');
   }
+
+  // Malformed agreement payloads missing boolean is_accepted must NEVER be reported as confirmed unsigned
+  const malformedAgreementArb = fc.constantFrom<unknown>(
+    null,
+    'ok',
+    [],
+    {},
+    { template: { name: 'Publisher Agreement' } },
+    { is_accepted: 'false' },
+    { is_accepted: 'true' },
+    { is_accepted: 0 },
+    { is_accepted: 1 },
+    { is_accepted: null },
+  );
+
+  await fc.assert(
+    fc.asyncProperty(malformedAgreementArb, async malformedPayload => {
+      const direct = await callMcpTool(
+        'get_publisher_agreement_status',
+        { team_id: TEAM_ID },
+        call =>
+          call.url.pathname.startsWith('/agreements/')
+            ? jsonResponse(malformedPayload)
+            : jsonResponse({ id: TEAM_ID, agreement_signed_at: null }),
+      );
+      assert.equal(direct.isError, false);
+      assert.equal(direct.parsed?.is_accepted, null);
+      assert.equal(direct.parsed?.status, 'unknown');
+      assert.equal(direct.parsed?.signature_check, 'incomplete');
+
+      const onboarding = await callMcpTool(
+        'get_publisher_onboarding_status',
+        { team_slug: TEAM_SLUG },
+        call => {
+          if (call.url.pathname === `/teams/slug/${TEAM_SLUG}`) {
+            return jsonResponse({
+              id: TEAM_ID,
+              slug: TEAM_SLUG,
+              name: 'Acme Media',
+              is_publisher: true,
+              applied_at: null,
+              agreement_signed_at: null,
+              publisher_pending_outlet_cap: 5,
+            });
+          }
+          if (call.url.pathname.startsWith('/agreements/')) {
+            return jsonResponse(malformedPayload);
+          }
+          return jsonResponse({ total_records: 0, status_counts: { DRAFT: 0 } });
+        },
+      );
+      assert.equal(onboarding.isError, false);
+      assert.deepEqual(onboarding.parsed?.incomplete_checks, ['publisher_agreement']);
+      const agreement = onboarding.parsed?.agreement as Record<string, unknown>;
+      assert.equal(agreement?.is_accepted, null);
+      assert.equal(agreement?.status, 'unknown');
+      assert.equal(agreement?.signature_check, 'incomplete');
+    }),
+    { numRuns: 20 },
+  );
 });
 
 // ============================================================================
@@ -700,7 +857,7 @@ test('PBT [70704f1] outlets.ts: get_outlet_authorization maps ONLY exact 404 "Ou
 // 5. Products Tools (src/tools/products.ts)
 // ============================================================================
 
-test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_delivery_days (null when omitted), update_product never injects null when omitted, list_product_listings defaults limit=100', async () => {
+test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_delivery_days (null when omitted), update_product preserves paired/null/omitted delivery bounds and rejects one-sided or inverted numeric bounds, list_product_listings defaults limit=100', async () => {
   const deliveryDayArb = fc.oneof(
     fc.constant(undefined),
     fc.constant(null),
@@ -708,7 +865,12 @@ test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_de
   );
 
   await fc.assert(
-    fc.asyncProperty(deliveryDayArb, deliveryDayArb, async (minDays, maxDays) => {
+    fc.asyncProperty(deliveryDayArb, deliveryDayArb, async (rawMinDays, rawMaxDays) => {
+      const [minDays, maxDays] =
+        typeof rawMinDays === 'number' && typeof rawMaxDays === 'number' && rawMinDays > rawMaxDays
+          ? [rawMaxDays, rawMinDays]
+          : [rawMinDays, rawMaxDays];
+
       const baseInput: Record<string, unknown> = {
         team_slug: TEAM_SLUG,
         name: 'Sponsored Feature',
@@ -731,13 +893,25 @@ test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_de
       assert.equal(createBody.min_delivery_days, minDays ?? null);
       assert.equal(createBody.max_delivery_days, maxDays ?? null);
 
+      const isOneSidedNumeric =
+        (typeof minDays === 'number' && maxDays === undefined) ||
+        (typeof maxDays === 'number' && minDays === undefined);
+
       const updateRes = await callMcpTool(
         'update_product',
         { ...baseInput, product_id: PRODUCT_ID },
         () => jsonResponse({ id: PRODUCT_ID }),
       );
+      if (isOneSidedNumeric) {
+        assert.equal(updateRes.isError, true);
+        assert.equal(updateRes.calls.length, 0);
+        assert.match(updateRes.text, /Provide both min_delivery_days and max_delivery_days together/i);
+        return;
+      }
+
       assert.equal(updateRes.isError, false);
       assert.equal(updateRes.calls.length, 1);
+      assert.equal(updateRes.calls[0]?.method, 'PATCH');
       const updateBody = JSON.parse(String(updateRes.calls[0]?.body)) as Record<string, unknown>;
       if (minDays === undefined) {
         assert.equal(Object.hasOwn(updateBody, 'min_delivery_days'), false);
@@ -749,6 +923,58 @@ test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_de
       } else {
         assert.equal(updateBody.max_delivery_days, maxDays);
       }
+    }),
+    { numRuns: 35 },
+  );
+
+  // One-sided numeric delivery updates (with or without other fields) must ALWAYS be rejected locally with 0 API calls
+  await fc.assert(
+    fc.asyncProperty(
+      fc.integer({ min: 0, max: 365 }),
+      fc.constantFrom('min_delivery_days', 'max_delivery_days'),
+      fc.boolean(),
+      async (days, field, includeName) => {
+        const oneSidedRes = await callMcpTool(
+          'update_product',
+          {
+            team_slug: TEAM_SLUG,
+            product_id: PRODUCT_ID,
+            ...(includeName ? { name: 'Renamed Feature' } : {}),
+            [field]: days,
+          },
+          () => jsonResponse({ id: PRODUCT_ID }),
+        );
+        assert.equal(oneSidedRes.isError, true);
+        assert.equal(oneSidedRes.calls.length, 0);
+        assert.match(
+          oneSidedRes.text,
+          /Provide both min_delivery_days and max_delivery_days together/i,
+        );
+      },
+    ),
+    { numRuns: 30 },
+  );
+
+  // Inverted min_delivery_days > max_delivery_days must be rejected before calling the API
+  const invertedDeliveryPairArb = fc
+    .integer({ min: 0, max: 364 })
+    .chain(maxDays => fc.integer({ min: maxDays + 1, max: 365 }).map(minDays => [minDays, maxDays] as const));
+
+  await fc.assert(
+    fc.asyncProperty(invertedDeliveryPairArb, async ([minDays, maxDays]) => {
+      const invertedRes = await callMcpTool(
+        'update_product',
+        {
+          team_slug: TEAM_SLUG,
+          product_id: PRODUCT_ID,
+          min_delivery_days: minDays,
+          max_delivery_days: maxDays,
+        },
+        () => jsonResponse({ id: PRODUCT_ID }),
+      );
+      assert.equal(invertedRes.isError, true);
+      assert.equal(invertedRes.calls.length, 0);
+      assert.match(invertedRes.text, /min_delivery_days cannot exceed max_delivery_days/);
     }),
     { numRuns: 25 },
   );

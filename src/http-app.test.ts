@@ -101,14 +101,14 @@ function oauthConfig(verifiedTokens: string[] = ['access-good']): NonNullable<Ht
   };
 }
 
-test('legacy /mcp initializes, lists 63 tools, calls a tool, streams, and deletes with an API token', async () => {
+test('legacy /mcp initializes, lists 79 tools, calls a tool, streams, and deletes with an API token', async () => {
   const api = stubApi();
   const { base, httpApp } = await start(baseConfig());
   const tokenHeader = { 'x-presscart-api-token': API_TOKEN };
 
   const sessionId = await initializeSession(base, '/mcp', tokenHeader);
   assert.equal(httpApp.sessions.size, 1);
-  assert.equal((await listToolNames(base, '/mcp', sessionId)).length, 63);
+  assert.equal((await listToolNames(base, '/mcp', sessionId)).length, 79);
 
   const call = await sendMcp(base, '/mcp', {
     body: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_teams', arguments: {} } },
@@ -270,7 +270,7 @@ test('legacy /mcp with OAuth challenges with the canonical metadata URL and acce
   const sessionId = await initializeSession(base, '/mcp', { authorization: 'Bearer access-good' });
   assert.equal(
     (await listToolNames(base, '/mcp', sessionId, { authorization: 'Bearer access-good' })).length,
-    63,
+    79,
   );
 
   const metadata = await fetch(`${base}/.well-known/oauth-protected-resource/mcp`);

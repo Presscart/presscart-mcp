@@ -395,7 +395,7 @@ test('redacts expanded token, SaaS key, DB URI, and query-secret patterns from 4
 
   for (const message of secretMessages) {
     const error = await rejectedApiError(t, 400, { name: 'BadRequestError', message });
-    assert.equal(error.message, 'Presscart API request failed: 400 ', `leaked: ${message}`);
+    assert.equal(error.message, 'Presscart API request failed: 400 Bad Request', `leaked: ${message}`);
   }
 
   for (const safeMessage of [
@@ -403,7 +403,7 @@ test('redacts expanded token, SaaS key, DB URI, and query-secret patterns from 4
     'Invalid webhook URL https://example.com/hook?status=active',
   ]) {
     const error = await rejectedApiError(t, 400, { name: 'BadRequestError', message: safeMessage });
-    assert.equal(error.message, `Presscart API request failed: 400 : ${safeMessage}`);
+    assert.equal(error.message, `Presscart API request failed: 400 Bad Request: ${safeMessage}`);
   }
 });
 
@@ -448,3 +448,314 @@ for (const status of [307, 308]) {
     assert.equal(capturedRedirect, 'manual');
   });
 }
+
+test('forwards validated Idempotency-Key header on post without disturbing auth headers', async () => {
+  const originalFetch = globalThis.fetch;
+  const captured: Array<Record<string, string>> = [];
+
+  globalThis.fetch = ((_input, init) => {
+    captured.push((init?.headers ?? {}) as Record<string, string>);
+    return Promise.resolve(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+  }) as typeof fetch;
+
+  try {
+    const client = new PresscartApiClient(
+      'https://api.presscart.test',
+      { bearerToken: 'internal-token', oauthGrantId: 'grant-1' },
+      1_000
+    );
+
+    const maxLenKey = 'k'.repeat(255);
+    await client.post('/teams/acme/orders/checkout', { profile_id: 'p1' }, undefined, {
+      headers: { 'Idempotency-Key': maxLenKey },
+    });
+    await client.post('/teams/acme/orders/checkout', { profile_id: 'p1' }, undefined, {
+      headers: { 'idempotency-key': '!~azAZ09-_.:/' },
+    });
+    await client.post('/teams/acme/orders/checkout', { profile_id: 'p1' }, undefined, {
+      headers: { 'Idempotency-Key': undefined },
+    });
+
+    assert.equal(captured.length, 3);
+    assert.equal(captured[0]['Idempotency-Key'], maxLenKey);
+    assert.equal(captured[0].Authorization, 'Bearer internal-token');
+    assert.equal(captured[0]['x-presscart-oauth-grant-id'], 'grant-1');
+    assert.equal(captured[0]['Content-Type'], 'application/json');
+    assert.equal(captured[0].Accept, 'application/json');
+
+    assert.equal(captured[1]['Idempotency-Key'], '!~azAZ09-_.:/');
+    assert.equal('idempotency-key' in captured[1], false);
+
+    assert.equal('Idempotency-Key' in captured[2], false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('rejects invalid Idempotency-Key values and duplicate casing before calling fetch', async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalled = false;
+
+  globalThis.fetch = (() => {
+    fetchCalled = true;
+    return Promise.resolve(new Response('{}', { status: 200 }));
+  }) as typeof fetch;
+
+  try {
+    const client = new PresscartApiClient('https://api.presscart.test', 'token', 1_000);
+    const invalidKeys = [
+      '',
+      ' ',
+      'has space',
+      'key\r\nX-Injected: bad',
+      'key\nnewline',
+      'key\ttab',
+      'key\x00null',
+      'key\x7fdel',
+      'café',
+      'a'.repeat(256),
+    ];
+
+    for (const badKey of invalidKeys) {
+      await assert.rejects(
+        () =>
+          client.post('/teams/acme/orders/checkout', {}, undefined, {
+            headers: { 'Idempotency-Key': badKey },
+          }),
+        /Invalid Idempotency-Key header/
+      );
+    }
+
+    await assert.rejects(
+      () =>
+        client.post('/teams/acme/orders/checkout', {}, undefined, {
+          headers: { 'Idempotency-Key': 'key-1', 'idempotency-key': 'key-2' },
+        }),
+      /Duplicate Idempotency-Key header/
+    );
+
+    assert.equal(fetchCalled, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('refuses attempts to override auth, content-type, accept, or arbitrary custom headers', async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalled = false;
+
+  globalThis.fetch = (() => {
+    fetchCalled = true;
+    return Promise.resolve(new Response('{}', { status: 200 }));
+  }) as typeof fetch;
+
+  try {
+    const client = new PresscartApiClient(
+      'https://api.presscart.test',
+      { bearerToken: 'real-token', oauthGrantId: 'real-grant' },
+      1_000
+    );
+
+    const blockedHeaders: Array<Record<string, string>> = [
+      { Authorization: 'Bearer evil' },
+      { authorization: 'Bearer evil' },
+      { 'X-Presscart-API-Token': 'pc_live_evil' },
+      { 'x-presscart-oauth-grant-id': 'grant-evil' },
+      { 'Content-Type': 'text/plain' },
+      { Accept: 'text/html' },
+      { 'X-Custom-Header': 'smuggled' },
+      { 'Idempotency-Key': 'valid-key', Authorization: 'Bearer evil' },
+    ];
+
+    for (const headers of blockedHeaders) {
+      await assert.rejects(
+        () => client.post('/teams/acme/orders/checkout', {}, undefined, { headers }),
+        /disallowed Presscart API request header/
+      );
+    }
+
+    assert.equal(fetchCalled, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('surfaces 402 INSUFFICIENT_CREDIT_BALANCE with safe finite numeric meta only', async t => {
+  const error = await rejectedApiError(t, 402, {
+    code: 'INSUFFICIENT_CREDIT_BALANCE',
+    message: 'Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig postgres://user:pass@db/app',
+    meta: {
+      required: 500,
+      available: 200.5,
+      shortfall: 299.5,
+      secret_url: 'https://internal.test/credits?token=supersecret',
+      email: 'billing@example.com',
+    },
+    issues: [{ path: ['secret_field'], message: 'bad' }],
+  });
+
+  assert.equal(error.status, 402);
+  assert.match(error.message, /code INSUFFICIENT_CREDIT_BALANCE/);
+  assert.match(error.message, /required 500, available 200\.5, shortfall 299\.5/);
+  assert.doesNotMatch(error.message, /Bearer|eyJ|postgres|supersecret|billing@example\.com|secret_field/);
+});
+
+test('strips unsafe or non-finite 402 meta values and ignores non-allowlisted 402 codes', async t => {
+  const unsafeMetaError = await rejectedApiError(t, 402, {
+    code: 'INSUFFICIENT_CREDIT_BALANCE',
+    meta: {
+      required: 'https://evil.example/pay?token=secret123',
+      available: 'sk_live_secretvalue',
+      shortfall: null,
+    },
+  });
+
+  assert.match(unsafeMetaError.message, /code INSUFFICIENT_CREDIT_BALANCE$/);
+  assert.doesNotMatch(unsafeMetaError.message, /evil\.example|secret123|sk_live_/);
+
+  const other402Error = await rejectedApiError(t, 402, {
+    code: 'CARD_DECLINED_INTERNAL',
+    message: 'Stripe decline detail sk_live_secretvalue',
+    meta: { required: 100, available: 0, shortfall: 100 },
+  });
+
+  assert.equal(other402Error.message, 'Presscart API request failed: 402 Payment Required');
+  assert.doesNotMatch(other402Error.message, /CARD_DECLINED_INTERNAL|Stripe|required/);
+});
+
+test('surfaces 409 idempotency_key_in_flight with retry hint and strips raw meta and secrets', async t => {
+  const error = await rejectedApiError(t, 409, {
+    code: 'idempotency_key_in_flight',
+    message: 'SQL error Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.aa.bb',
+    meta: {
+      order_id: '0f9f6c55-4f8c-4c55-9a0a-3a7c1b2d4e5f',
+      reference_number: 'NXT0D6VV',
+      token: 'sk_test_leak',
+    },
+    issues: [{ path: ['secret_col'] }],
+  });
+
+  assert.equal(error.status, 409);
+  assert.match(error.message, /code idempotency_key_in_flight/);
+  assert.match(error.message, /retry with the same key/i);
+  assert.doesNotMatch(error.message, /0f9f6c55|NXT0D6VV|sk_test_leak|Bearer|SQL|secret_col/);
+});
+
+test('surfaces only allowlisted 422 responses and never passes through arbitrary backend 422 messages', async t => {
+  const reusedError = await rejectedApiError(t, 422, {
+    code: 'idempotency_key_reused',
+    message: 'Payload hash mismatch with secret sk_live_abc123',
+    meta: { payload_diff: 'secret_value' },
+  });
+
+  assert.equal(reusedError.status, 422);
+  assert.match(reusedError.message, /^Presscart API request failed: 422 Unprocessable Entity: /);
+  assert.match(reusedError.message, /code idempotency_key_reused/);
+  assert.match(reusedError.message, /different request payload/i);
+  assert.doesNotMatch(reusedError.message, /sk_live_abc123|secret_value|hash mismatch/);
+
+  const exactCouponError = await rejectedApiError(t, 422, {
+    code: 'COUPON_REQUIRED',
+    message: '  Discounts are applied with a coupon.  ',
+    meta: { secret: 'hidden' },
+  });
+
+  assert.equal(
+    exactCouponError.message,
+    'Presscart API request failed: 422 Unprocessable Entity: Discounts are applied with a coupon.'
+  );
+  assert.doesNotMatch(exactCouponError.message, /COUPON_REQUIRED|hidden/);
+
+  for (const arbitraryMessage of [
+    'Coupon SAVE20 cannot be applied to these line items.',
+    'Discounts are applied with a coupon. Extra internal detail.',
+    `Discount rejected. ${'y'.repeat(400)}`,
+    'Invalid coupon with Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+  ]) {
+    const arbitrary422Error = await rejectedApiError(t, 422, {
+      code: 'ARBITRARY_422',
+      message: arbitraryMessage,
+      meta: { secret: 'hidden' },
+    });
+    assert.equal(
+      arbitrary422Error.message,
+      'Presscart API request failed: 422 Unprocessable Entity',
+      `arbitrary 422 message leaked: ${arbitraryMessage}`
+    );
+  }
+});
+
+test('allowlists only exact 503 APPROVAL_EMAIL_FAILED and APPROVAL_EMAIL_PENDING with static messages', async t => {
+  for (const code of ['APPROVAL_EMAIL_FAILED', 'APPROVAL_EMAIL_PENDING'] as const) {
+    const error = await rejectedApiError(t, 503, {
+      code,
+      message: 'SMTP auth failed password=hunter2 host=10.0.0.5',
+      meta: { smtp_secret: 'whsec_secret', approver_email: 'owner@example.com' },
+      issues: [{ path: ['smtp_pass'] }],
+    });
+
+    assert.equal(error.status, 503);
+    assert.match(error.message, new RegExp(`^Presscart API request failed: 503 Service Unavailable: code ${code}`));
+    assert.match(error.message, /approval notification email/i);
+    assert.doesNotMatch(
+      error.message,
+      /SMTP|hunter2|10\.0\.0\.5|whsec_secret|owner@example\.com|smtp_pass/
+    );
+  }
+
+  for (const disallowedCode of ['approval_email_failed', 'UPSTREAM_DOWN', 'constructor', undefined]) {
+    const error = await rejectedApiError(t, 503, {
+      code: disallowedCode,
+      message: 'Database pool exhausted postgres://user:pass@db.internal/app',
+    });
+
+    assert.equal(error.status, 503);
+    assert.equal(error.message, 'Presscart API request failed: 503 Service Unavailable');
+    assert.doesNotMatch(error.message, /Database|postgres|UPSTREAM_DOWN|approval_email_failed/);
+  }
+});
+
+test('ignores hostile upstream statusText and emits static RFC reason phrases', async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const cases: Array<{ status: number; expectedPhrase: string }> = [
+    { status: 400, expectedPhrase: 'Bad Request' },
+    { status: 401, expectedPhrase: 'Unauthorized' },
+    { status: 402, expectedPhrase: 'Payment Required' },
+    { status: 403, expectedPhrase: 'Forbidden' },
+    { status: 404, expectedPhrase: 'Not Found' },
+    { status: 409, expectedPhrase: 'Conflict' },
+    { status: 422, expectedPhrase: 'Unprocessable Entity' },
+    { status: 429, expectedPhrase: 'Too Many Requests' },
+    { status: 500, expectedPhrase: 'Internal Server Error' },
+    { status: 502, expectedPhrase: 'Bad Gateway' },
+    { status: 503, expectedPhrase: 'Service Unavailable' },
+    { status: 504, expectedPhrase: 'Gateway Timeout' },
+    { status: 418, expectedPhrase: 'Error' },
+  ];
+
+  const client = new PresscartApiClient('https://api.presscart.test', 'token', 1_000);
+  for (const { status, expectedPhrase } of cases) {
+    globalThis.fetch = (() =>
+      Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status,
+          statusText: `${status} secret=sk_live_abc`,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )) as typeof fetch;
+
+    const error = await client.post('/teams/acme/orders/checkout', {}).catch((caught: unknown) => caught);
+    assert.ok(error instanceof PresscartApiError);
+    assert.equal(error.message, `Presscart API request failed: ${status} ${expectedPhrase}`);
+    assert.doesNotMatch(error.message, /sk_live_abc|secret=/);
+  }
+});

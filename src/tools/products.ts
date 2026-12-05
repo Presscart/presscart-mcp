@@ -12,12 +12,118 @@ import {
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
 import { additiveWriteTool, readOnlyTool, updateTool } from './metadata.js';
-import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
+import {
+  channelTypeSchema,
+  paginationSchema,
+  placementTypeSchema,
+  sortSchema,
+  teamSlugSchema,
+} from './schemas.js';
 
 const exampleLinkSchema = z.object({
   id: z.string().optional().describe('Existing example-link ID. Use this when updating a link.'),
   url: z.string().trim().min(1),
 });
+
+const nullableCountSchema = z.number().int().nonnegative().nullable();
+const nullablePositiveIntegerSchema = z.number().int().positive().nullable();
+const nullableBooleanSchema = z.boolean().nullable();
+const plainTextSchema = z.string().trim().min(1).max(2000);
+const plainTextListSchema = z.array(plainTextSchema).max(50);
+
+function isOrderedRange(minimum: number | null, maximum: number | null) {
+  return minimum === null || maximum === null || minimum <= maximum;
+}
+
+const submissionLifespanSchema = z
+  .object({
+    months: nullablePositiveIntegerSchema,
+    permanent: nullableBooleanSchema,
+    guaranteed: nullableBooleanSchema,
+  })
+  .strict()
+  .refine(value => !(value.permanent === true && value.months !== null), {
+    message: 'Permanent lifespan cannot have a finite month count',
+    path: ['months'],
+  });
+
+const submissionAvailabilitySchema = z
+  .object({
+    on_hold: nullableBooleanSchema,
+    slight_delay: nullableBooleanSchema,
+  })
+  .strict();
+
+const submissionTitleSchema = z
+  .object({
+    min_characters: nullableCountSchema,
+    max_characters: nullableCountSchema,
+    no_special_symbols: nullableBooleanSchema,
+    case: z.enum(['sentence', 'title', 'upper', 'lower']).nullable(),
+  })
+  .strict()
+  .refine(value => isOrderedRange(value.min_characters, value.max_characters), {
+    message: 'Minimum title characters cannot exceed maximum',
+    path: ['max_characters'],
+  });
+
+const submissionSubtitleSchema = z
+  .object({
+    required: nullableBooleanSchema,
+    min_characters: nullableCountSchema,
+    max_characters: nullableCountSchema,
+  })
+  .strict()
+  .refine(value => isOrderedRange(value.min_characters, value.max_characters), {
+    message: 'Minimum subtitle characters cannot exceed maximum',
+    path: ['max_characters'],
+  });
+
+const submissionImagesSchema = z
+  .object({
+    min: nullableCountSchema,
+    max: nullableCountSchema,
+    width: nullablePositiveIntegerSchema,
+    height: nullablePositiveIntegerSchema,
+    credit_required: nullableBooleanSchema,
+    ai_generated_allowed: nullableBooleanSchema,
+    allowed_sources: plainTextListSchema,
+    stock_link_required: nullableBooleanSchema,
+  })
+  .strict()
+  .refine(value => isOrderedRange(value.min, value.max), {
+    message: 'Minimum image count cannot exceed maximum',
+    path: ['max'],
+  });
+
+const submissionContentSchema = z
+  .object({
+    min_words: nullableCountSchema,
+    max_words: nullableCountSchema,
+    max_links: nullableCountSchema,
+    original_only: nullableBooleanSchema,
+    ai_content_allowed: nullableBooleanSchema,
+    first_person_allowed: nullableBooleanSchema,
+    subheadings_required: nullableBooleanSchema,
+    title: submissionTitleSchema,
+    subtitle: submissionSubtitleSchema,
+    images: submissionImagesSchema,
+  })
+  .strict()
+  .refine(value => isOrderedRange(value.min_words, value.max_words), {
+    message: 'Minimum word count cannot exceed maximum',
+    path: ['max_words'],
+  });
+
+const submissionRequirementsSchema = z
+  .object({
+    version: z.literal(1),
+    lifespan: submissionLifespanSchema,
+    availability: submissionAvailabilitySchema,
+    content: submissionContentSchema,
+    other_requirements: plainTextListSchema,
+  })
+  .strict();
 
 const marketplaceDiscoveryLimitSchema = z
   .number()
@@ -97,22 +203,8 @@ const productListingsFiltersSchema = z
       ])
       .optional()
       .describe('Product listing publication status (defaults to ACTIVE)'),
-    channel_type: z
-      .enum([
-        'WEBSITE',
-        'NEWSLETTER',
-        'INSTAGRAM',
-        'LINKEDIN',
-        'YOUTUBE',
-        'TIKTOK',
-        'TWITTER_X',
-        'PODCAST',
-        'OTHER',
-      ])
-      .optional(),
-    placement_type: z
-      .enum(['FULL_FEATURE', 'PRESS_RELEASE', 'MENTION', 'QUOTE', 'LISTICLE'])
-      .optional(),
+    channel_type: channelTypeSchema.optional(),
+    placement_type: placementTypeSchema.optional(),
     is_do_follow: z.boolean().optional(),
     is_indexed: z.boolean().optional(),
     disclaimer: z.string().optional(),
@@ -215,7 +307,63 @@ const createProductInputSchema = {
 const updateProductInputSchema = {
   team_slug: teamSlugSchema,
   product_id: z.string().uuid(),
-  ...productPayloadSchema,
+  name: z.string().trim().min(1).optional(),
+  description: z.string().nullable().optional(),
+  image: z.string().nullable().optional(),
+  logo: z.string().nullable().optional(),
+  example_screenshot: z.string().nullable().optional(),
+  type_id: z
+    .string()
+    .uuid()
+    .optional()
+    .describe('Product type ID. Use list_product_types to look up valid IDs.'),
+  active: z
+    .boolean()
+    .optional()
+    .describe('Set false for a draft/inactive product. Set true only when the user wants it active.'),
+  requirements: z.string().nullable().optional(),
+  submission_requirements: submissionRequirementsSchema
+    .nullable()
+    .optional()
+    .describe(
+      'Structured v1 submission requirements. Omit to keep unchanged, or pass null to clear.'
+    ),
+  min_delivery_days: z
+    .number()
+    .int()
+    .nonnegative()
+    .nullable()
+    .optional()
+    .describe(
+      'Fastest turnaround in days (0 or more). When setting a numeric value, provide max_delivery_days together (or pass max_delivery_days=null for an open upper bound) so the saved delivery range cannot become inverted. Omit both to keep unchanged, or pass null to clear.'
+    ),
+  max_delivery_days: z
+    .number()
+    .int()
+    .nonnegative()
+    .nullable()
+    .optional()
+    .describe(
+      'Slowest turnaround in days (0 or more). When setting a numeric value, provide min_delivery_days together (or pass min_delivery_days=null for an open lower bound) so the saved delivery range cannot become inverted. Omit both to keep unchanged, or pass null to clear.'
+    ),
+  is_featured: z.boolean().optional(),
+  llm_aeo: z.enum(['YES', 'NO', 'MAYBE', 'DISCRETE']).nullable().optional(),
+  internal_cost: z
+    .number()
+    .finite()
+    .nonnegative()
+    .optional()
+    .describe(
+      'Your Cost in USD dollars (non-negative number; cannot be null). The marketplace Price is calculated automatically from this amount by the API; do not provide basic/pro prices, prices[], or Stripe unit_amount values. Omit to keep existing pricing unchanged.'
+    ),
+  outlet_channel_ids: z
+    .array(z.string().uuid())
+    .optional()
+    .describe('Outlet channel IDs. Use list_outlet_channels before updating linked channels.'),
+  example_links: z
+    .array(exampleLinkSchema)
+    .optional()
+    .describe('Replacement list of example links ({ id?, url }). Omit to keep existing links unchanged.'),
 };
 
 const setProductActiveInputSchema = {
@@ -380,7 +528,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
     {
       title: 'Get Product',
       description:
-        'Fetch one publisher-owned product by UUID. Use this before update_product when changing an existing product, because update_product expects the full editable product payload including current prices and example links. Price fields are returned as prices[].price in the listed currency, with prices[].display_price formatted for display. These are Presscart currency amounts, not Stripe unit_amount cent values; do not divide by 100 or round as cents.',
+        'Fetch one publisher-owned product by UUID. Use this before update_product when you need to inspect existing fields, example_links, or submission_requirements before making targeted partial updates. Price fields are returned as prices[].price in the listed currency, with prices[].display_price formatted for display. These are Presscart currency amounts, not Stripe unit_amount cent values; do not divide by 100 or round as cents.',
       inputSchema: getProductInputSchema,
       annotations: readOnlyTool,
     },
@@ -421,15 +569,42 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
     {
       title: 'Update Product',
       description:
-        'Update a publisher-owned product. Call get_product first and send the full editable payload with the intended changes. Preserve existing example_links that should remain. Provide internal_cost as the publisher Your Cost in USD dollars only; the API automatically calculates marketplace Price and Pro Price. Do not send prices[], unit_amount, or Stripe-style cent amounts.',
+        'Partially update a publisher-owned product (PATCH). Send only the fields you want to change; omitted fields remain unchanged. Pass null to clear nullable fields such as description, requirements, submission_requirements, or delivery days. When setting a numeric turnaround bound, provide both min_delivery_days and max_delivery_days together (or pass null for an open bound) so the saved delivery range cannot become inverted. Provide internal_cost as the publisher Your Cost in USD dollars only (non-negative number; cannot be null); the API automatically calculates marketplace Price and Pro Price. Do not send prices[], unit_amount, or Stripe-style cent amounts. Call get_product first when replacing example_links or submission_requirements so existing items you want to keep are preserved.',
       inputSchema: updateProductInputSchema,
       annotations: updateTool,
     },
     async (input, extra) => {
       requirePermission(extra, options, 'products.update');
+      const { team_slug, product_id, ...fields } = input;
+      const body = Object.fromEntries(
+        Object.entries(fields).filter(([, value]) => value !== undefined)
+      );
+
+      if (Object.keys(body).length === 0) {
+        throw new Error(
+          'At least one editable product field is required. Provide only the fields you want to change.'
+        );
+      }
+
+      if (
+        (typeof input.min_delivery_days === 'number' && input.max_delivery_days === undefined) ||
+        (typeof input.max_delivery_days === 'number' && input.min_delivery_days === undefined)
+      ) {
+        throw new Error(
+          'Provide both min_delivery_days and max_delivery_days together when setting a numeric turnaround bound (or pass null for an open bound) so the saved delivery range cannot become inverted.'
+        );
+      }
+
+      if (
+        typeof input.min_delivery_days === 'number' &&
+        typeof input.max_delivery_days === 'number' &&
+        input.min_delivery_days > input.max_delivery_days
+      ) {
+        throw new Error('min_delivery_days cannot exceed max_delivery_days.');
+      }
+
       const api = createPresscartApiClient(extra, options);
-      const { team_slug, product_id, ...body } = input;
-      const response = await api.put(
+      const response = await api.patch(
         teamRoute(team_slug, `/products/listings/${product_id}`),
         body
       );

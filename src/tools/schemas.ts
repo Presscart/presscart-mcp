@@ -11,3 +11,23 @@ export const sortSchema = {
   sort_by: z.string().trim().min(1).optional(),
   order_by: z.enum(['asc', 'desc']).optional(),
 };
+
+export const channelTypeSchema = z.enum([
+  'WEBSITE',
+  'NEWSLETTER',
+  'INSTAGRAM',
+  'LINKEDIN',
+  'YOUTUBE',
+  'TIKTOK',
+  'TWITTER_X',
+  'PODCAST',
+  'OTHER',
+]);
+
+export const placementTypeSchema = z.enum([
+  'FULL_FEATURE',
+  'PRESS_RELEASE',
+  'MENTION',
+  'QUOTE',
+  'LISTICLE',
+]);

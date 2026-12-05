@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { PresscartApiError } from '../api.js';
 import { buildUploadFormData } from '../utils/file-upload.js';
 import { isRecord } from '../utils/is-record.js';
+import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import {
   createPresscartApiClient,
   requirePermission,
@@ -17,6 +18,35 @@ import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
 const outletTagSchema = z.object({
   tag_id: z.string().uuid(),
 });
+
+const editorialRequirementsSchema = z
+  .object({
+    version: z.literal(1),
+    prohibited_topics: z.array(z.string().trim().min(1).max(2000)).max(50),
+  })
+  .strict();
+
+const outletNicheSchema = z.enum([
+  'CRYPTO',
+  'CBD',
+  'GAMBLING',
+  'ADULT_CONTENT',
+  'SUPPLEMENTS',
+  'MEDICAL',
+  'INVESTING',
+  'POLITICAL',
+  'WEIGHT_LOSS',
+  'GRAY_AREA_SERVICES',
+]);
+
+const outletNicheAcceptanceSchema = z.enum(['YES', 'MAYBE', 'NO']);
+
+const outletNicheNotesSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(2000)
+  .refine(value => !value.includes('\u0000'), 'Notes cannot contain null bytes.');
 
 const outletPayloadSchema = {
   name: z.string().trim().min(1),
@@ -137,12 +167,18 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Update Outlet',
       description:
-        'Update an outlet owned by the selected team. Send the full outlet payload, not just changed fields. Use get_outlet first if the user only wants to change one value. Use status=DRAFT to keep it as a draft, or status=ACTIVE only when the user explicitly wants to submit it for review and get_publisher_agreement_status shows the publisher agreement is signed. It is not live until Presscart approves it. Report the returned status to the user: a submit returns PENDING_REVIEW, whether or not the agreement is signed. PENDING_AGREEMENT is set later, only if Presscart approves the outlet while the agreement is still unsigned. Do not say it is live. When Presscart approves, every linked product is switched on, so use set_product_active afterwards for any product that should stay off.',
+        'Update an outlet owned by the selected team (PUT). Send the full outlet payload, not just changed fields — PUT replaces tags if omitted, so always call get_outlet first and include existing tags. For editorial_requirements, omit the field to keep existing editorial rules unchanged, or pass null to clear them. Use status=DRAFT to keep it as a draft, or status=ACTIVE only when the user explicitly wants to submit it for review and get_publisher_agreement_status shows the publisher agreement is signed. It is not live until Presscart approves it. Report the returned status to the user: a submit returns PENDING_REVIEW, whether or not the agreement is signed. PENDING_AGREEMENT is set later, only if Presscart approves the outlet while the agreement is still unsigned. Do not say it is live. When Presscart approves, every linked product is switched on, so use set_product_active afterwards for any product that should stay off.',
       inputSchema: {
         team_slug: teamSlugSchema,
         outlet_id: z.string().uuid(),
         ...outletPayloadSchema,
         status: z.enum(['DRAFT', 'ACTIVE']).optional(),
+        editorial_requirements: editorialRequirementsSchema
+          .nullable()
+          .optional()
+          .describe(
+            'Structured v1 editorial rules (prohibited_topics). Omit to keep unchanged, or pass null to clear.'
+          ),
       },
       annotations: updateTool,
     },
@@ -152,6 +188,42 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
       const { team_slug, outlet_id, ...body } = input;
       const response = await api.put(teamRoute(team_slug, `/outlets/${outlet_id}`), body);
       return jsonResult(response);
+    }
+  );
+
+  server.registerTool(
+    'update_outlet_niche',
+    {
+      title: 'Update Outlet Niche Topic Restriction',
+      description:
+        'Update an informational editorial topic restriction (acceptance and notes) for a niche on an outlet owned by the selected publisher team (PATCH). Sets informational topic restrictions only — publishers can only submit acceptance and notes and cannot offer paid niche add-ons or change pricing via MCP (nor enable paid niche add-ons). Side effect: setting acceptance to NO or null automatically withdraws (offered: false) any existing Presscart-configured paid add-on for that niche and queues repricing for unpaid orders. Always provide both acceptance (YES, MAYBE, NO, or null to clear) and notes (trimmed 1-2000 chars without null bytes, or null to clear).',
+      inputSchema: {
+        team_slug: teamSlugSchema,
+        outlet_id: z.string().uuid(),
+        niche: outletNicheSchema.describe('Niche topic identifier.'),
+        acceptance: outletNicheAcceptanceSchema
+          .nullable()
+          .describe('Informational topic acceptance: YES, MAYBE, NO, or null to clear.'),
+        notes: outletNicheNotesSchema
+          .nullable()
+          .describe(
+            'Informational editorial notes (trimmed 1-2000 chars without null bytes) or null to clear.'
+          ),
+      },
+      annotations: updateTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'outlets.update');
+
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.patch(
+        teamRoute(
+          input.team_slug,
+          `/outlets/${input.outlet_id}/niches/${encodeURIComponent(input.niche)}`
+        ),
+        { acceptance: input.acceptance, notes: input.notes }
+      );
+      return jsonResult(sanitizeSensitiveFields(response));
     }
   );
 

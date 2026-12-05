@@ -7,10 +7,16 @@ delete process.env.PRESSCART_APP_URL;
 const {
   buildCampaignArticlePageUrl,
   buildPublisherArticlePageUrl,
+  containsGoogleDocUrl,
   CONTROL_CHAR_PATTERN,
   getArticleLiveUrl,
   omitInternalArticleUrls,
   parseSafeHttpUrl,
+  redactGoogleDocUrls,
+  safeBuildCampaignArticlePageUrl,
+  safeBuildPublisherArticlePageUrl,
+  stripArticleFileFields,
+  walkPlainValue,
 } = await import('./article-urls.js');
 const { jsonResult } = await import('./tool-result.js');
 
@@ -115,9 +121,41 @@ test('parseSafeHttpUrl and getArticleLiveUrl return only clean http(s) URLs with
     assert.equal(parseSafeHttpUrl(unsafe), null, `parseSafeHttpUrl should reject ${String(unsafe)}`);
     assert.equal(getArticleLiveUrl({ live_url: unsafe }), null, `should reject ${String(unsafe)}`);
   }
+
+  for (const googleDocLiveUrl of [
+    'https://docs.google.com/document/d/abc/edit',
+    'http://docs.google.com/document/d/abc/edit',
+    'https://DOCS.GOOGLE.COM/document/d/abc/edit',
+    'https://sub.docs.google.com/document/d/abc/edit',
+    'https://docs.google.com./document/d/abc/edit',
+    'https://docs.google.com\\document\\d\\secret',
+    'https://example.com/open?url=https://docs.google.com/document/d/abc/edit',
+    'https://example.com/open?url=docs.google.com/document/d/abc/edit',
+    'https://example.com/open?url=https%3A%2F%2Fdocs.google.com%2Fdocument%2Fd%2Fabc%2Fedit',
+    'https://example.com/open?url=https%3A%2F%2F%64ocs.google.com%2Fdocument%2Fd%2Fabc%2Fedit',
+    'https://example.com/open?url=https%253A%252F%252Fdocs.google.com%252Fdocument%252Fd%252Fabc%252Fedit',
+    'https://example.com/open?pct=100%&url=https%3A%2F%2Fdocs.google.com%2Fdocument%2Fd%2Fabc',
+    'https://example.com/redirect/docs.google.com/document/d/abc/edit',
+  ]) {
+    assert.equal(
+      getArticleLiveUrl({ live_url: googleDocLiveUrl }),
+      null,
+      `getArticleLiveUrl should reject Google Docs URL ${googleDocLiveUrl}`
+    );
+  }
+
+  // Legitimate URLs mentioning unrelated subdomains or words still pass
+  assert.equal(
+    getArticleLiveUrl({ live_url: 'https://example.com/article-about-google-docs?pct=100%' }),
+    'https://example.com/article-about-google-docs?pct=100%'
+  );
+  assert.equal(
+    getArticleLiveUrl({ live_url: 'https://notdocs.google.com/story' }),
+    'https://notdocs.google.com/story'
+  );
 });
 
-test('omitInternalArticleUrls nulls google_doc URL-like document_name variants and skips __proto__', () => {
+test('omitInternalArticleUrls strips internal doc keys and google_doc document_name recursively with cycle and __proto__ safety', () => {
   for (const name of [
     'https://docs.google.com/document/d/private/edit',
     'http://docs.google.com/document/d/private/edit',
@@ -131,11 +169,41 @@ test('omitInternalArticleUrls nulls google_doc URL-like document_name variants a
       brief_google_doc_url: 'https://docs.google.com/brief',
       draft_google_doc_url: 'https://docs.google.com/draft',
       google_doc_url: 'https://docs.google.com/doc',
+      staged_brief_google_doc_url: 'https://docs.google.com/staged-brief',
+      staged_draft_google_doc_url: 'https://docs.google.com/staged-draft',
+      nested: {
+        draft_google_doc_url: 'https://docs.google.com/nested-draft',
+        staged_brief_google_doc_url: 'https://docs.google.com/nested-staged-brief',
+        staged_draft_google_doc_url: 'https://docs.google.com/nested-staged-draft',
+        document_source: 'google_doc',
+        document_name: name,
+      },
+      items: [
+        {
+          brief_google_doc_url: 'https://docs.google.com/item-brief',
+          staged_draft_google_doc_url: 'https://docs.google.com/item-staged-draft',
+          document_source: 'google_doc',
+          document_name: name,
+        },
+      ],
     });
     assert.equal(cleaned.document_name, null, `should null ${name}`);
     assert.equal('brief_google_doc_url' in cleaned, false);
     assert.equal('draft_google_doc_url' in cleaned, false);
     assert.equal('google_doc_url' in cleaned, false);
+    assert.equal('staged_brief_google_doc_url' in cleaned, false);
+    assert.equal('staged_draft_google_doc_url' in cleaned, false);
+
+    const nested = cleaned.nested as Record<string, unknown>;
+    assert.equal('draft_google_doc_url' in nested, false);
+    assert.equal('staged_brief_google_doc_url' in nested, false);
+    assert.equal('staged_draft_google_doc_url' in nested, false);
+    assert.equal(nested.document_name, null, `should null nested ${name}`);
+
+    const [item] = cleaned.items as Array<Record<string, unknown>>;
+    assert.equal('brief_google_doc_url' in item, false);
+    assert.equal('staged_draft_google_doc_url' in item, false);
+    assert.equal(item.document_name, null, `should null array item ${name}`);
   }
 
   const kept = omitInternalArticleUrls({
@@ -144,13 +212,331 @@ test('omitInternalArticleUrls nulls google_doc URL-like document_name variants a
   });
   assert.equal(kept.document_name, 'My Article Draft');
 
-  const withProto = Object.defineProperty({ id: 'article-1' }, '__proto__', {
-    value: { polluted: true },
-    enumerable: true,
-  });
+  const withProto = Object.defineProperty(
+    {
+      id: 'article-1',
+      nested: Object.defineProperty({ safe: true }, '__proto__', {
+        value: { pollutedNested: true },
+        enumerable: true,
+      }),
+    },
+    '__proto__',
+    {
+      value: { polluted: true },
+      enumerable: true,
+    }
+  );
   const protoResult = omitInternalArticleUrls(withProto);
   assert.equal('polluted' in protoResult, false);
   assert.equal(Object.getPrototypeOf(protoResult), Object.prototype);
+  const nestedProto = protoResult.nested as Record<string, unknown>;
+  assert.equal('pollutedNested' in nestedProto, false);
+  assert.equal(Object.getPrototypeOf(nestedProto), Object.prototype);
+
+  const cyclic: Record<string, unknown> = {
+    id: 'article-cyclic',
+    staged_draft_google_doc_url: 'https://docs.google.com/document/d/cyclic/edit',
+  };
+  cyclic.self = cyclic;
+  const cyclicArr: unknown[] = [{ draft_google_doc_url: 'https://docs.google.com/document/d/arr/edit', ok: true }];
+  cyclicArr.push(cyclicArr);
+  cyclic.items = cyclicArr;
+
+  const cyclicResult = omitInternalArticleUrls(cyclic);
+  assert.equal(cyclicResult.id, 'article-cyclic');
+  assert.equal('staged_draft_google_doc_url' in cyclicResult, false);
+  assert.equal(cyclicResult.self, undefined);
+  const cyclicItems = cyclicResult.items as Array<unknown>;
+  assert.deepEqual(cyclicItems[0], { ok: true });
+  assert.equal(cyclicItems[1], undefined);
+});
+
+test('omitInternalArticleUrls sanitizes top-level and nested live_url values including live_article_check.live_url', () => {
+  const failedLiveCheck = {
+    status: 'failed',
+    live_url: 'https://docs.google.com/document/d/secret-doc-id/edit',
+    audience_messages: { publisher: 'Submitted link is not on the outlet domain.' },
+    issues: [{ code: 'OUTLET_MISMATCH', message: 'Wrong domain.' }],
+  };
+
+  const sanitized = omitInternalArticleUrls({
+    id: 'article-1',
+    live_url: 'https://docs.google.com/document/d/top-level-secret/edit',
+    live_article_check: failedLiveCheck,
+    nested: {
+      live_url: 'javascript:alert(1)',
+      deeper: [
+        { live_url: 'https://user:pass@example.com/secret' },
+        { live_url: 'https://example.com/article' },
+        { live_url: '  https://example.com/trimmed  ' },
+        { live_url: null },
+      ],
+    },
+  });
+
+  assert.equal(sanitized.live_url, null);
+  assert.deepEqual(sanitized.live_article_check, {
+    status: 'failed',
+    live_url: null,
+    audience_messages: { publisher: 'Submitted link is not on the outlet domain.' },
+    issues: [{ code: 'OUTLET_MISMATCH', message: 'Wrong domain.' }],
+  });
+
+  const nested = sanitized.nested as Record<string, unknown>;
+  assert.equal(nested.live_url, null);
+  const deeper = nested.deeper as Array<Record<string, unknown>>;
+  assert.equal(deeper[0]?.live_url, null);
+  assert.equal(deeper[1]?.live_url, 'https://example.com/article');
+  assert.equal(deeper[2]?.live_url, 'https://example.com/trimmed');
+  assert.equal(deeper[3]?.live_url, null);
+
+  // Legitimate live_article_check.live_url is preserved.
+  const legit = omitInternalArticleUrls({
+    live_article_check: {
+      status: 'passed',
+      live_url: 'https://example.com/article',
+      audience_messages: { publisher: 'Verified.' },
+      issues: [],
+    },
+  });
+  assert.deepEqual(legit.live_article_check, {
+    status: 'passed',
+    live_url: 'https://example.com/article',
+    audience_messages: { publisher: 'Verified.' },
+    issues: [],
+  });
+});
+
+test('omitInternalArticleUrls scrubs Google Docs URLs from original_text and live_article_check outletMismatchIssue payloads', () => {
+  const outletMismatchCheck = {
+    id: 'check-1',
+    status: 'failed',
+    live_url: 'https://docs.google.com/document/d/secret-doc/edit',
+    audience_messages: { publisher: 'Submitted link does not match.' },
+    issues: [
+      {
+        issue_type: 'published_url_outlet_mismatch',
+        severity: 'critical',
+        title: 'Published URL does not match outlet website',
+        description: 'Submitted https://docs.google.com/document/d/secret-doc/edit instead of outlet domain.',
+        location: null,
+        suggestion: 'Submit a live URL that starts with https://example.com.',
+        original_text: 'https://docs.google.com/document/d/secret-doc/edit',
+        char_position: null,
+        metadata: {
+          outlet_website_url: 'https://example.com',
+          live_url: 'https://docs.google.com/document/d/secret-doc/edit',
+        },
+      },
+    ],
+  };
+
+  const sanitized = omitInternalArticleUrls({
+    id: 'article-1',
+    live_article_check: outletMismatchCheck,
+  });
+
+  const serialized = JSON.stringify(sanitized);
+  assert.equal(serialized.includes('docs.google.com'), false, 'must strip all docs.google.com URLs');
+  assert.equal(serialized.includes('secret-doc'), false, 'must strip secret-doc id everywhere');
+
+  const liveCheck = sanitized.live_article_check as Record<string, unknown>;
+  assert.equal(liveCheck.live_url, null);
+  const [issue] = liveCheck.issues as Array<Record<string, unknown>>;
+  assert.ok(issue);
+  assert.equal(issue.issue_type, 'published_url_outlet_mismatch');
+  assert.equal(issue.severity, 'critical');
+  assert.equal(issue.title, 'Published URL does not match outlet website');
+  assert.equal(issue.description, 'Submitted [redacted] instead of outlet domain.');
+  assert.equal(issue.suggestion, 'Submit a live URL that starts with https://example.com.');
+  assert.equal(issue.original_text, null);
+  const metadata = issue.metadata as Record<string, unknown>;
+  assert.equal(metadata.live_url, null);
+  assert.equal(metadata.outlet_website_url, 'https://example.com');
+
+  // Standalone original_text defense-in-depth across Google Docs URL variants
+  for (const leakedText of [
+    'https://docs.google.com/document/d/secret-doc/edit',
+    'http://sub.docs.google.com:443/document/d/secret-doc/edit',
+    '//docs.google.com/document/d/secret-doc/edit',
+    'docs.google.com/document/d/secret-doc/edit',
+    'Draft link: https://DOCS.GOOGLE.COM/document/d/secret-doc/edit?usp=sharing',
+  ]) {
+    const cleaned = omitInternalArticleUrls({ original_text: leakedText });
+    assert.equal(cleaned.original_text, null, `should nullify original_text: ${leakedText}`);
+  }
+
+  // Non-Google-Docs original_text is preserved
+  const preserved = omitInternalArticleUrls({ original_text: 'Ascend Agency' });
+  assert.equal(preserved.original_text, 'Ascend Agency');
+});
+
+test('containsGoogleDocUrl and redactGoogleDocUrls handle backslash variants and stay linear-time on 60 KB ReDoS payloads', () => {
+  for (const variant of [
+    'https://docs.google.com\\document\\d\\secret',
+    'docs.google.com\\document\\d\\secret',
+    '//sub.docs.google.com\\document\\d\\secret',
+    'https://example.com/open?url=https://docs.google.com/document/d/abc/edit',
+  ]) {
+    assert.equal(containsGoogleDocUrl(variant), true, `should detect ${variant}`);
+    const redacted = redactGoogleDocUrls(`See ${variant} now`);
+    assert.equal(redacted.includes('docs.google.com'), false, `should redact ${variant}`);
+    assert.equal(redacted.includes('secret'), false, `should redact path of ${variant}`);
+  }
+
+  assert.equal(
+    redactGoogleDocUrls('See https://docs.google.com\\document\\d\\secret here'),
+    'See [redacted] here'
+  );
+
+  // 60 KB pathological non-matching input ("a." repeated 30,000 times) and matching-suffix variant
+  const redosNonMatching = 'a.'.repeat(30_000);
+  const redosWithDocsSuffix = `${'a.'.repeat(30_000)} https://docs.google.com/document/d/secret/edit`;
+  const redosWithFalseHostSuffix = `${'a.'.repeat(30_000)}notdocs.google.com/document/d/public`;
+
+  const start = performance.now();
+  assert.equal(containsGoogleDocUrl(redosNonMatching), false);
+  assert.equal(redactGoogleDocUrls(redosNonMatching), redosNonMatching);
+  assert.equal(containsGoogleDocUrl(redosWithDocsSuffix), true);
+  assert.equal(redactGoogleDocUrls(redosWithDocsSuffix), `${'a.'.repeat(30_000)} [redacted]`);
+  assert.equal(containsGoogleDocUrl(redosWithFalseHostSuffix), false);
+  assert.equal(redactGoogleDocUrls(redosWithFalseHostSuffix), redosWithFalseHostSuffix);
+  const elapsedMs = performance.now() - start;
+
+  assert.ok(elapsedMs < 100, `Expected linear-time execution (<100ms), got ${elapsedMs.toFixed(2)}ms`);
+});
+
+test('containsGoogleDocUrl and redactGoogleDocUrls handle percent-encoded Google Docs URLs safely in linear time', () => {
+  const encodedCases = [
+    {
+      label: 'single-encoded wrapped URL',
+      input: 'See https://example.com/open?url=https%3A%2F%2Fdocs.google.com%2Fdocument%2Fd%2Fsecret now',
+      expected: 'See [redacted] now',
+    },
+    {
+      label: 'double-encoded wrapped URL',
+      input:
+        'See https://example.com/open?url=https%253A%252F%252Fdocs.google.com%252Fdocument%252Fd%252Fsecret now',
+      expected: 'See [redacted] now',
+    },
+    {
+      label: 'percent-encoded dots in hostname',
+      input: 'Draft: https://docs%2Egoogle%2Ecom/document/d/secret/edit',
+      expected: 'Draft: [redacted]',
+    },
+    {
+      label: 'literal docs.google.com with percent-encoded path',
+      input: 'Link https://docs.google.com%2Fdocument%2Fd%2Fsecret and https://example.com/open?url=docs.google.com%2Fdocument%2Fd%2Fsecret',
+      expected: 'Link [redacted] and [redacted]',
+    },
+    {
+      label: 'stray percent alongside encoded Google Docs URL',
+      input: '100% done see https://example.com/?u=https%3A%2F%2Fdocs.google.com%2Fd%2F1',
+      expected: '100% done see [redacted]',
+    },
+  ];
+
+  for (const { label, input, expected } of encodedCases) {
+    assert.equal(containsGoogleDocUrl(input), true, `containsGoogleDocUrl should detect ${label}`);
+    const redacted = redactGoogleDocUrls(input);
+    assert.equal(redacted, expected, `redactGoogleDocUrls should redact ${label}`);
+    assert.equal(redacted.toLowerCase().includes('docs.google.com'), false, `${label}: leaked host`);
+    assert.equal(redacted.toLowerCase().includes('docs%2egoogle%2ecom'), false, `${label}: leaked encoded host`);
+    assert.equal(redacted.includes('secret'), false, `${label}: leaked secret`);
+  }
+
+  const legitimate = 'Save 50% at https://example.com/sale%20now';
+  assert.equal(containsGoogleDocUrl(legitimate), false);
+  assert.equal(redactGoogleDocUrls(legitimate), legitimate);
+
+  // 60 KB ReDoS payloads with percent-encoding and adjacent non-percent runs
+  const redosPercent = 'a.%20'.repeat(12_000);
+  const redosLeadingPercent = `% ${'a.'.repeat(30_000)}`;
+  const redosTrailingPercent = `${'a.'.repeat(30_000)} %`;
+
+  const start = performance.now();
+  assert.equal(containsGoogleDocUrl(redosPercent), false);
+  assert.equal(redactGoogleDocUrls(redosPercent), redosPercent);
+  assert.equal(containsGoogleDocUrl(redosLeadingPercent), false);
+  assert.equal(redactGoogleDocUrls(redosLeadingPercent), redosLeadingPercent);
+  assert.equal(containsGoogleDocUrl(redosTrailingPercent), false);
+  assert.equal(redactGoogleDocUrls(redosTrailingPercent), redosTrailingPercent);
+  const elapsedMs = performance.now() - start;
+
+  assert.ok(elapsedMs < 100, `Expected linear-time percent decoding (<100ms), got ${elapsedMs.toFixed(2)}ms`);
+});
+
+test('stripArticleFileFields strips disallowed article file keys and compact variants recursively', () => {
+  const cleaned = stripArticleFileFields({
+    id: 'article-1',
+    name: 'Keep me',
+    brief_file: { id: 'b1' },
+    draft_file: { id: 'd1' },
+    staged_brief_file: { id: 'sb1' },
+    staged_draft_file: { id: 'sd1' },
+    files: [{ id: 'f1' }],
+    file_attachments: [{ id: 'fa1' }],
+    nested: {
+      ok: true,
+      briefFile: { id: 'b2' },
+      draftFile: { id: 'd2' },
+      stagedBriefFile: { id: 'sb2' },
+      stagedDraftFile: { id: 'sd2' },
+      fileAttachments: [{ id: 'fa2' }],
+    },
+  });
+
+  assert.deepEqual(cleaned, {
+    id: 'article-1',
+    name: 'Keep me',
+    nested: { ok: true },
+  });
+});
+
+test('safeBuildPublisherArticlePageUrl, safeBuildCampaignArticlePageUrl, and walkPlainValue behave safely', () => {
+  assert.equal(
+    safeBuildPublisherArticlePageUrl('article-1'),
+    'https://app.presscart.test/publisher/articles/article-1'
+  );
+  assert.equal(safeBuildPublisherArticlePageUrl('..'), null);
+  assert.equal(safeBuildPublisherArticlePageUrl(''), null);
+  assert.equal(safeBuildPublisherArticlePageUrl(null), null);
+
+  assert.equal(
+    safeBuildCampaignArticlePageUrl({
+      teamSlug: 'acme',
+      profileId: 'p1',
+      campaignId: 'c1',
+      articleId: 'a1',
+    }),
+    'https://app.presscart.test/acme/profiles/p1/campaigns/c1/articles/a1'
+  );
+  assert.equal(
+    safeBuildCampaignArticlePageUrl({
+      teamSlug: 'acme',
+      profileId: undefined,
+      campaignId: 'c1',
+      articleId: 'a1',
+    }),
+    null
+  );
+  assert.equal(
+    safeBuildCampaignArticlePageUrl({
+      teamSlug: '..',
+      profileId: 'p1',
+      campaignId: 'c1',
+      articleId: 'a1',
+    }),
+    null
+  );
+
+  const cyclic: Record<string, unknown> = { keep: 'hi', drop: 'secret' };
+  cyclic.self = cyclic;
+  const walked = walkPlainValue(cyclic, {
+    shouldSkipKey: key => key === 'drop',
+    transformString: value => value.toUpperCase(),
+  }) as Record<string, unknown>;
+  assert.deepEqual(walked, { keep: 'HI', self: undefined });
 });
 
 test('jsonResult produces compact JSON text while preserving structuredContent', () => {

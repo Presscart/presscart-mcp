@@ -391,6 +391,80 @@ test('error boundary includes a sanitized 400 reason from the API body', async (
   );
 });
 
+test('error boundary strips write-only idempotency_key_in_flight retry text from 409 responses', async () => {
+  for (const body of [
+    {
+      code: 'idempotency_key_in_flight',
+      message: 'internal detail',
+      meta: { order_id: ids.orderId, reference_number: 'NXT0D6VV' },
+    },
+    { error: { code: 'idempotency_key_in_flight', message: 'internal detail' } },
+  ]) {
+    await withStubbedFetch(
+      () =>
+        new Response(JSON.stringify(body), {
+          status: 409,
+          statusText: 'Conflict secret=sk_live_abc',
+          headers: { 'content-type': 'application/json' },
+        }),
+      async () => {
+        const { client, close } = await connectInMemoryClient(directoryServer());
+        try {
+          const result = await client.callTool({
+            name: 'get_team',
+            arguments: { team_slug: ids.teamSlug },
+          });
+          assert.equal(result.isError, true);
+          const text = readTextContent(result);
+          assert.equal(text, 'Presscart API rejected the request (409)');
+          assert.doesNotMatch(text, /idempotency_key_in_flight|Idempotency-Key|retry|sk_live_abc/i);
+        } finally {
+          await close();
+        }
+      },
+    );
+  }
+
+  // Ordinary 409 conflicts preserve safe code, order_id, and reference_number metadata without leaking unsafe fields or statusText.
+  await withStubbedFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          code: 'CONFLICT_STATE',
+          message: 'hidden detail',
+          meta: {
+            order_id: ids.orderId,
+            reference_number: 'NXT0D6VV',
+            secret_token: 'sk_test_leak',
+          },
+        }),
+        {
+          status: 409,
+          statusText: 'Conflict secret=sk_live_abc',
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+    async () => {
+      const { client, close } = await connectInMemoryClient(directoryServer());
+      try {
+        const result = await client.callTool({
+          name: 'get_team',
+          arguments: { team_slug: ids.teamSlug },
+        });
+        assert.equal(result.isError, true);
+        const text = readTextContent(result);
+        assert.equal(
+          text,
+          `Presscart API request failed: 409 Conflict: code CONFLICT_STATE; order_id ${ids.orderId}, reference_number NXT0D6VV`,
+        );
+        assert.doesNotMatch(text, /sk_live_abc|sk_test_leak|hidden detail/);
+      } finally {
+        await close();
+      }
+    },
+  );
+});
+
 test('error boundary maps API timeouts and unexpected errors to fixed messages', async () => {
   await withStubbedFetch(
     () => {

@@ -8,11 +8,14 @@ import {
   type ServerOptions,
 } from '../utils/tool-context.js';
 import {
-  buildCampaignArticlePageUrl,
   getArticleLiveUrl,
   omitInternalArticleUrls,
+  redactGoogleDocUrlsInValue,
+  safeBuildCampaignArticlePageUrl,
+  stripArticleFileFields,
 } from '../utils/article-urls.js';
 import { formatServerError } from '../utils/errors.js';
+import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
 import {
@@ -23,6 +26,12 @@ import {
 } from './metadata.js';
 import { orderItemRefSchema } from '../directory/output-schemas.js';
 import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
+
+const uploadContentGroupInputSchema = z.object({
+  campaign_id: z.string().uuid().optional(),
+  campaign_name: z.string().trim().min(1).optional(),
+  order_item_ids: z.array(z.string().uuid()).min(1),
+});
 
 export function registerCampaignTools(server: McpServer, options: ServerOptions) {
   server.registerTool(
@@ -117,21 +126,36 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
     {
       title: 'Update Campaign',
       description:
-        'Rename an existing campaign. This tool only updates the campaign name; it does not edit the campaign description, questionnaire answers, objectives, audience, tone, writing samples, files, article content, or order items.',
+        'Update an existing campaign and its questionnaire fields: name, description, objectives, keywords, target_audience, tone, writing_samples, and file_id. Provide at least one field to update; omitted fields remain unchanged, and nullable fields (description, keywords, target_audience, tone, writing_samples, file_id) can be cleared with null (objectives is not nullable). Does not edit article content or order items.',
       inputSchema: {
         team_slug: teamSlugSchema,
         campaign_id: z.string().uuid(),
-        name: z.string().trim().min(1),
+        name: z.string().trim().min(1).optional(),
+        description: z.string().nullable().optional(),
+        objectives: z.string().optional(),
+        keywords: z.string().nullable().optional(),
+        target_audience: z.string().nullable().optional(),
+        tone: z.string().nullable().optional(),
+        writing_samples: z.string().nullable().optional(),
+        file_id: z.string().nullable().optional(),
       },
       annotations: updateTool,
     },
     async (input, extra) => {
       requirePermission(extra, options, 'campaigns.update');
+      const payload = buildCampaignUpdatePayload(input);
+      if (Object.keys(payload).length === 0) {
+        throw new Error(
+          'Provide at least one campaign field to update (name, description, objectives, keywords, target_audience, tone, writing_samples, or file_id).'
+        );
+      }
+
       const api = createPresscartApiClient(extra, options);
-      const response = await api.put(teamRoute(input.team_slug, `/campaigns/${input.campaign_id}`), {
-        name: input.name,
-      });
-      return jsonResult(response);
+      const response = await api.put(
+        teamRoute(input.team_slug, `/campaigns/${input.campaign_id}`),
+        payload
+      );
+      return jsonResult(sanitizeSensitiveFields(response));
     }
   );
 
@@ -180,7 +204,7 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
     {
       title: 'Add Order Items To Campaign',
       description:
-        'Add the paid order\'s pending placements (items not yet in a campaign) to a single campaign; add-ons attach automatically. All pending placements of the order go into that one campaign. Do not call this tool for unpaid, pending, draft, or checkout-created orders; if an order is not paid, tell the user it must be paid before its items can be added to a campaign. If the user wants an existing campaign, call list_campaigns first and pass campaign_id. If the user wants a new campaign, pass campaign_name. If the user has not said whether to use a new or existing campaign, ask before calling this tool. Provide exactly one of campaign_id or campaign_name.',
+        'Assign all unassigned base placements (pending items not yet in a campaign) of a paid order to one campaign or split them across multiple new or existing campaigns in a single atomic call; add-ons attach automatically. Every pending base placement on the order must be covered exactly once across the call. Do not call this tool for unpaid, pending, draft, or checkout-created orders; if an order is not paid, tell the user it must be paid before its items can be added to a campaign. For a single campaign, pass exactly one of campaign_id or campaign_name (omit order_item_ids to assign all pending placements, or pass order_item_ids covering every pending base placement on the order). For multiple campaigns, pass groups covering every unassigned base placement across the groups (cannot be combined with top-level campaign_id, campaign_name, or order_item_ids). To assign only a partial subset of unassigned order items to an existing campaign, use assign_order_items_to_campaign instead.',
       inputSchema: {
         team_slug: teamSlugSchema,
         profile_id: z
@@ -192,17 +216,50 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
         order_id: z.string().uuid(),
         campaign_id: z.string().uuid().optional(),
         campaign_name: z.string().trim().min(1).optional(),
+        order_item_ids: z
+          .array(z.string().uuid())
+          .min(1)
+          .optional()
+          .describe(
+            'Optional list of unassigned base order item IDs for single-campaign assignment. Must cover every pending base placement on the order (omit to default to all pending placements). To assign only a partial subset to an existing campaign, use assign_order_items_to_campaign instead. Cannot be combined with groups.'
+          ),
+        groups: z
+          .array(uploadContentGroupInputSchema)
+          .min(1)
+          .optional()
+          .describe(
+            'Multi-campaign assignment groups. Each group must specify either campaign_id or campaign_name (not both) plus unique order_item_ids, and the union across all groups must cover every unassigned base placement on the order exactly once. To assign only a partial subset to an existing campaign, use assign_order_items_to_campaign instead. Cannot be combined with top-level campaign_id, campaign_name, or order_item_ids.'
+          ),
       },
       outputSchema: addOrderItemsToCampaignOutputSchema,
       annotations: updateTool,
     },
     async (input, extra) => {
       requirePermission(extra, options, 'campaigns.update');
-      const hasCampaignId = Boolean(input.campaign_id);
-      const hasCampaignName = Boolean(input.campaign_name);
 
-      if (hasCampaignId === hasCampaignName) {
-        throw new Error('Provide exactly one of campaign_id or campaign_name.');
+      let validatedGroups: UploadContentPayloadGroup[] | undefined;
+      if (input.groups !== undefined) {
+        if (
+          input.campaign_id !== undefined ||
+          input.campaign_name !== undefined ||
+          input.order_item_ids !== undefined
+        ) {
+          throw new Error(
+            'Cannot combine groups with top-level campaign_id, campaign_name, or order_item_ids.'
+          );
+        }
+        validatedGroups = normalizeUploadGroups(input.groups);
+      } else {
+        const hasCampaignId = Boolean(input.campaign_id);
+        const hasCampaignName = Boolean(input.campaign_name);
+
+        if (hasCampaignId === hasCampaignName) {
+          throw new Error('Provide exactly one of campaign_id or campaign_name.');
+        }
+
+        if (input.order_item_ids !== undefined && !hasUniqueCaseInsensitiveIds(input.order_item_ids)) {
+          throw new Error('Order item IDs must be unique.');
+        }
       }
 
       const api = createPresscartApiClient(extra, options);
@@ -210,49 +267,145 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
       const order = await api.get<OrderLineItemsResponse>(
         teamRoute(input.team_slug, `/orders/${input.order_id}`)
       );
-      const orderItemIds = collectPendingBaseOrderItemIds(order);
+      const pendingOrderItemIds = collectPendingBaseOrderItemIds(order);
 
-      if (orderItemIds.length === 0) {
+      if (pendingOrderItemIds.length === 0) {
         throw new Error(
           'This order has no paid placements waiting to be added to a campaign. It may be unpaid, or its placements are already in a campaign. Use get_order to check the order status and its items, or list_campaigns to find the campaign they are already in.'
         );
       }
 
+      const requestGroups = buildUploadContentRequestGroups({
+        validatedGroups,
+        campaignId: input.campaign_id,
+        campaignName: input.campaign_name,
+        orderItemIds: input.order_item_ids,
+        pendingOrderItemIds,
+      });
+
       const response = await api.post<unknown>(
         teamRoute(input.team_slug, '/campaigns/upload-content'),
         {
           order_id: input.order_id,
-          groups: [
-            {
-              ...(input.campaign_id
-                ? { campaign_id: input.campaign_id }
-                : { campaign_name: input.campaign_name }),
-              order_item_ids: orderItemIds,
-            },
-          ],
+          groups: requestGroups,
         }
       );
 
       const parsed = uploadContentResponseSchema.safeParse(response);
-      if (!parsed.success) {
+      if (!parsed.success || parsed.data.campaign_ids.length !== requestGroups.length) {
         throw new Error(
           'Presscart did not return a campaign id for the upload. Use list_campaigns to check whether the items were added before retrying.'
         );
       }
 
-      const [campaignId] = parsed.data.campaign_ids;
+      const campaignIds = parsed.data.campaign_ids;
       const orderProfileId =
         typeof order?.profile_id === 'string' && order.profile_id.trim().length > 0
           ? order.profile_id.trim()
           : undefined;
-      const articleQueue = await readCampaignArticleQueue(api, input.team_slug, campaignId);
+      const resolvedProfileId = orderProfileId ?? input.profile_id;
+
+      if (campaignIds.length === 1) {
+        const [campaignId] = campaignIds;
+        const articleQueue = await readCampaignArticleQueue(api, input.team_slug, campaignId);
+        return jsonResult({
+          ...buildAddOrderItemsToCampaignResult({ campaign_id: campaignId }, articleQueue, {
+            teamSlug: input.team_slug,
+            profileId: resolvedProfileId,
+            campaignId,
+          }),
+          campaign_ids: campaignIds,
+        });
+      }
+
+      const campaignQueues = await mapWithConcurrency(campaignIds, 5, async campaignId => ({
+        campaignId,
+        articleQueue: await readCampaignArticleQueue(api, input.team_slug, campaignId),
+      }));
+
       return jsonResult(
-        buildAddOrderItemsToCampaignResult({ campaign_id: campaignId }, articleQueue, {
+        buildMultiCampaignAddOrderItemsResult(campaignIds, campaignQueues, {
           teamSlug: input.team_slug,
-          profileId: orderProfileId ?? input.profile_id,
-          campaignId,
+          profileId: resolvedProfileId,
         })
       );
+    }
+  );
+
+  server.registerTool(
+    'assign_order_items_to_campaign',
+    {
+      title: 'Assign Order Items To Campaign',
+      description:
+        'Assign a subset of unassigned paid order items directly to an existing campaign without needing an order_id. Use list_profile_order_items to find unassigned order_item_ids and list_campaigns to choose campaign_id. For assigning all pending placements of a single order or splitting an order across multiple campaigns in one call, use add_order_items_to_campaign.',
+      inputSchema: {
+        team_slug: teamSlugSchema,
+        campaign_id: z.string().uuid().describe('Existing campaign ID from list_campaigns.'),
+        order_item_ids: z
+          .array(z.string().uuid())
+          .min(1)
+          .refine(hasUniqueCaseInsensitiveIds, {
+            message: 'Order item IDs must be unique.',
+          })
+          .describe(
+            'Unique unassigned paid order item IDs to assign directly to campaign_id. Use list_profile_order_items to find unassigned IDs.'
+          ),
+      },
+      annotations: additiveWriteTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'campaigns.update');
+      if (!hasUniqueCaseInsensitiveIds(input.order_item_ids)) {
+        throw new Error('Order item IDs must be unique.');
+      }
+
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.post(
+        teamRoute(input.team_slug, `/campaigns/${input.campaign_id}/order-items`),
+        { order_item_ids: input.order_item_ids }
+      );
+      return jsonResult(
+        redactGoogleDocUrlsInValue(
+          sanitizeSensitiveFields(stripArticleFileFields(omitInternalArticleUrls(response)))
+        )
+      );
+    }
+  );
+
+  server.registerTool(
+    'move_order_items_to_campaign',
+    {
+      title: 'Move Order Items To Campaign',
+      description:
+        'Move 1 to 50 order items (and their articles) from their current campaign into the target campaign_id. Use list_campaigns to select the target campaign_id and list_profile_order_items or list_campaign_articles to find the order_item_ids.',
+      inputSchema: {
+        team_slug: teamSlugSchema,
+        campaign_id: z.string().uuid().describe('Target campaign ID from list_campaigns.'),
+        order_item_ids: z
+          .array(z.string().uuid())
+          .min(1)
+          .max(50)
+          .refine(hasUniqueCaseInsensitiveIds, {
+            message: 'Order item IDs must be unique.',
+          })
+          .describe(
+            '1 to 50 unique order item IDs (along with their articles) to move into campaign_id.'
+          ),
+      },
+      annotations: updateTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'campaigns.update');
+      if (!hasUniqueCaseInsensitiveIds(input.order_item_ids)) {
+        throw new Error('Order item IDs must be unique.');
+      }
+
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.patch(
+        teamRoute(input.team_slug, `/campaigns/${input.campaign_id}/order-items`),
+        { order_item_ids: input.order_item_ids }
+      );
+      return jsonResult(sanitizeSensitiveFields(response));
     }
   );
 
@@ -279,10 +432,182 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
   );
 }
 
-// One campaign id per request group, in request order; this tool sends exactly one group.
+type UploadContentPayloadGroup =
+  | { campaign_id: string; order_item_ids: string[] }
+  | { campaign_name: string; order_item_ids: string[] };
+
+// One campaign id per request group, in request order.
 const uploadContentResponseSchema = z
-  .object({ campaign_ids: z.tuple([z.string().uuid()]) })
+  .object({ campaign_ids: z.array(z.string().uuid()).min(1) })
   .passthrough();
+
+type CampaignUpdateInput = {
+  name?: string;
+  description?: string | null;
+  objectives?: string;
+  keywords?: string | null;
+  target_audience?: string | null;
+  tone?: string | null;
+  writing_samples?: string | null;
+  file_id?: string | null;
+};
+
+function buildCampaignUpdatePayload(input: CampaignUpdateInput): Record<string, string | null> {
+  const payload: Record<string, string | null> = {};
+  if (input.name !== undefined) payload.name = input.name;
+  if (input.description !== undefined) payload.description = input.description;
+  if (input.objectives !== undefined) payload.objectives = input.objectives;
+  if (input.keywords !== undefined) payload.keywords = input.keywords;
+  if (input.target_audience !== undefined) payload.target_audience = input.target_audience;
+  if (input.tone !== undefined) payload.tone = input.tone;
+  if (input.writing_samples !== undefined) payload.writing_samples = input.writing_samples;
+  if (input.file_id !== undefined) payload.file_id = input.file_id;
+  return payload;
+}
+
+function hasUniqueCaseInsensitiveIds(ids: readonly string[]): boolean {
+  return new Set(ids.map(id => id.toLowerCase())).size === ids.length;
+}
+
+function normalizeUploadGroups(
+  groups: z.infer<typeof uploadContentGroupInputSchema>[]
+): UploadContentPayloadGroup[] {
+  const seenCampaignNames = new Set<string>();
+  const seenCampaignIds = new Set<string>();
+  const seenOrderItemIds = new Set<string>();
+  const normalized: UploadContentPayloadGroup[] = [];
+
+  for (const group of groups) {
+    const hasId = group.campaign_id !== undefined;
+    const hasName = group.campaign_name !== undefined;
+    if (hasId === hasName) {
+      throw new Error('Each group must provide exactly one of campaign_id or campaign_name.');
+    }
+
+    const groupOrderItemIds = new Set<string>();
+    for (const orderItemId of group.order_item_ids) {
+      const normalizedItemId = orderItemId.toLowerCase();
+      if (groupOrderItemIds.has(normalizedItemId)) {
+        throw new Error('Order item IDs must be unique within a group.');
+      }
+      groupOrderItemIds.add(normalizedItemId);
+      if (seenOrderItemIds.has(normalizedItemId)) {
+        throw new Error('Order item IDs must be unique across groups.');
+      }
+      seenOrderItemIds.add(normalizedItemId);
+    }
+
+    if (group.campaign_id !== undefined) {
+      const normalizedId = group.campaign_id.toLowerCase();
+      if (seenCampaignIds.has(normalizedId)) {
+        throw new Error('Campaign IDs must be unique across groups.');
+      }
+      seenCampaignIds.add(normalizedId);
+      normalized.push({
+        campaign_id: group.campaign_id,
+        order_item_ids: group.order_item_ids,
+      });
+    } else if (group.campaign_name !== undefined) {
+      const normalizedName = group.campaign_name.trim().toLowerCase();
+      if (seenCampaignNames.has(normalizedName)) {
+        throw new Error('Campaign names must be unique across groups.');
+      }
+      seenCampaignNames.add(normalizedName);
+      normalized.push({
+        campaign_name: group.campaign_name,
+        order_item_ids: group.order_item_ids,
+      });
+    }
+  }
+
+  return normalized;
+}
+
+function resolvePendingOrderItemIds(
+  requestedIds: readonly string[],
+  pendingOrderItemIds: readonly string[]
+): string[] {
+  const pendingByLower = new Map(pendingOrderItemIds.map(id => [id.toLowerCase(), id]));
+  const invalidIds: string[] = [];
+  const canonicalIds: string[] = [];
+
+  for (const requestedId of requestedIds) {
+    const match = pendingByLower.get(requestedId.toLowerCase());
+    if (match === undefined) {
+      invalidIds.push(requestedId);
+    } else {
+      canonicalIds.push(match);
+    }
+  }
+
+  if (invalidIds.length > 0) {
+    throw new Error(
+      `Requested order_item_ids are not unassigned placements on this order: ${invalidIds.join(', ')}. Use get_order to check the order's unassigned items.`
+    );
+  }
+
+  return canonicalIds;
+}
+
+function assertAllPendingOrderItemsCovered(
+  coveredIds: readonly string[],
+  pendingOrderItemIds: readonly string[]
+): void {
+  const coveredLower = new Set(coveredIds.map(id => id.toLowerCase()));
+  const missingIds = pendingOrderItemIds.filter(id => !coveredLower.has(id.toLowerCase()));
+
+  if (missingIds.length > 0) {
+    const countLabel =
+      missingIds.length === 1
+        ? '1 unassigned base placement is'
+        : `${missingIds.length} unassigned base placements are`;
+    throw new Error(
+      `add_order_items_to_campaign must cover every unassigned base placement on this order, but ${countLabel} missing: ${missingIds.join(', ')}. Include every pending placement across groups in add_order_items_to_campaign, or use assign_order_items_to_campaign to assign only a subset to an existing campaign.`
+    );
+  }
+}
+
+function buildUploadContentRequestGroups(params: {
+  validatedGroups?: UploadContentPayloadGroup[];
+  campaignId?: string;
+  campaignName?: string;
+  orderItemIds?: string[];
+  pendingOrderItemIds: string[];
+}): UploadContentPayloadGroup[] {
+  if (params.validatedGroups !== undefined) {
+    const requestGroups = params.validatedGroups.map(group => {
+      const canonicalItemIds = resolvePendingOrderItemIds(
+        group.order_item_ids,
+        params.pendingOrderItemIds
+      );
+      return 'campaign_id' in group
+        ? { campaign_id: group.campaign_id, order_item_ids: canonicalItemIds }
+        : { campaign_name: group.campaign_name, order_item_ids: canonicalItemIds };
+    });
+    assertAllPendingOrderItemsCovered(
+      requestGroups.flatMap(group => group.order_item_ids),
+      params.pendingOrderItemIds
+    );
+    return requestGroups;
+  }
+
+  const targetOrderItemIds =
+    params.orderItemIds !== undefined
+      ? resolvePendingOrderItemIds(params.orderItemIds, params.pendingOrderItemIds)
+      : params.pendingOrderItemIds;
+
+  if (params.orderItemIds !== undefined) {
+    assertAllPendingOrderItemsCovered(targetOrderItemIds, params.pendingOrderItemIds);
+  }
+
+  if (params.campaignId !== undefined) {
+    return [{ campaign_id: params.campaignId, order_item_ids: targetOrderItemIds }];
+  }
+  if (params.campaignName !== undefined) {
+    return [{ campaign_name: params.campaignName, order_item_ids: targetOrderItemIds }];
+  }
+  throw new Error('Provide exactly one of campaign_id or campaign_name.');
+}
 
 type AddedCampaign = {
   campaign_id: string;
@@ -381,6 +706,7 @@ type ArticleQueueResult =
 
 type ArticleQueueItem = {
   article_id?: string;
+  campaign_id?: string;
   article_page_url: string | null;
   live_url: string | null;
   name: string | null | undefined;
@@ -475,15 +801,84 @@ export function buildAddOrderItemsToCampaignResult(
   };
 }
 
+function buildMultiCampaignAddOrderItemsResult(
+  campaignIds: string[],
+  campaignQueues: Array<{ campaignId: string; articleQueue: ArticleQueueResult }>,
+  urlContext: { teamSlug: string; profileId?: string }
+) {
+  const primaryCampaignId = campaignIds[0];
+  const allItems: ArticleQueueItem[] = [];
+  let totalRecords = 0;
+  let availableCount = 0;
+  const queueErrors: string[] = [];
+
+  for (const entry of campaignQueues) {
+    if (!entry.articleQueue.available) {
+      queueErrors.push(entry.articleQueue.reason);
+      continue;
+    }
+
+    availableCount += 1;
+    totalRecords += entry.articleQueue.total_records;
+    allItems.push(
+      ...mapArticleQueueItems(entry.articleQueue.records, {
+        teamSlug: urlContext.teamSlug,
+        profileId: urlContext.profileId,
+        campaignId: entry.campaignId,
+      })
+    );
+  }
+
+  if (availableCount === 0) {
+    return {
+      campaign_id: primaryCampaignId,
+      campaign_ids: campaignIds,
+      message: `Order items were added to ${campaignIds.length} campaigns.`,
+      next_step:
+        'Open the campaign article lists before telling the user which article to work on next.',
+      article_queue: [],
+      status_counts: {},
+      recommended_article_id: null,
+      article_queue_available: false,
+      article_queue_error: queueErrors[0] ?? 'Unable to load campaign article queues.',
+    };
+  }
+
+  const summary = summarizeArticleQueueItems(allItems);
+
+  return {
+    campaign_id: primaryCampaignId,
+    campaign_ids: campaignIds,
+    message: `Order items were added to ${campaignIds.length} campaigns. The campaigns now have ${totalRecords} article${totalRecords === 1 ? '' : 's'}.`,
+    ...summary,
+    ...(queueErrors.length > 0
+      ? {
+          article_queue_available: false,
+          article_queue_error: queueErrors[0],
+        }
+      : {}),
+  };
+}
+
 function buildArticleQueueSummary(
   articleQueue: Extract<ArticleQueueResult, { available: true }>,
   urlContext?: CampaignArticleUrlContext
 ) {
-  const articles: ArticleQueueItem[] = articleQueue.records.map(article => {
+  return summarizeArticleQueueItems(mapArticleQueueItems(articleQueue.records, urlContext));
+}
+
+function mapArticleQueueItems(
+  records: CampaignArticleRecord[],
+  urlContext?: CampaignArticleUrlContext
+): ArticleQueueItem[] {
+  return records.map(article => {
     const latestStatus = article.status?.[0];
     return {
       article_id: article.id,
-      article_page_url: buildCampaignArticlePageUrlIfPossible(article, urlContext),
+      ...(urlContext?.campaignId ? { campaign_id: urlContext.campaignId } : {}),
+      article_page_url: urlContext
+        ? safeBuildCampaignArticlePageUrl({ ...urlContext, articleId: article.id })
+        : null,
       live_url: getArticleLiveUrl(article as Record<string, unknown>),
       name: article.name,
       product_name: article.order_item?.name ?? null,
@@ -496,7 +891,9 @@ function buildArticleQueueSummary(
       expected_completion_date: article.expected_completion_date ?? null,
     };
   });
+}
 
+function summarizeArticleQueueItems(articles: ArticleQueueItem[]) {
   const recommendedArticle = pickRecommendedArticle(articles);
   const status_counts = countArticleStatuses(articles);
 
@@ -506,6 +903,27 @@ function buildArticleQueueSummary(
     status_counts,
     recommended_article_id: recommendedArticle?.article_id ?? null,
   };
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  mapper: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (nextIndex < items.length) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      results[currentIndex] = await mapper(items[currentIndex], currentIndex);
+    }
+  }
+
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
 }
 
 function buildNextStep(articleCount: number, recommendedArticle: ArticleQueueItem | undefined) {
@@ -599,27 +1017,11 @@ function withCampaignArticleUrls(
 ) {
   return {
     ...omitInternalArticleUrls(article as Record<string, unknown>),
-    article_page_url: buildCampaignArticlePageUrlIfPossible(article, urlContext),
+    article_page_url: urlContext
+      ? safeBuildCampaignArticlePageUrl({ ...urlContext, articleId: article.id })
+      : null,
     live_url: getArticleLiveUrl(article as Record<string, unknown>),
   };
-}
-
-function buildCampaignArticlePageUrlIfPossible(
-  article: CampaignArticleRecord,
-  urlContext?: CampaignArticleUrlContext
-) {
-  if (!article.id || !urlContext?.profileId) return null;
-
-  try {
-    return buildCampaignArticlePageUrl({
-      teamSlug: urlContext.teamSlug,
-      profileId: urlContext.profileId,
-      campaignId: urlContext.campaignId,
-      articleId: article.id,
-    });
-  } catch {
-    return null;
-  }
 }
 
 function isString(value: string | null | undefined): value is string {

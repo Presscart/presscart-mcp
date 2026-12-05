@@ -7,6 +7,7 @@ import {
   requireTeamId,
   type ServerOptions,
 } from '../utils/tool-context.js';
+import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { toTeamDetailsResponse } from '../utils/team-details.js';
 import { teamBySlugRoute, teamRoute } from '../utils/team-routes.js';
@@ -91,6 +92,26 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
   );
 
   server.registerTool(
+    'get_profile',
+    {
+      title: 'Get Profile',
+      description:
+        'Fetch full details for one profile in a team workspace, including overview, products and services, social links, differentiators, industries, audience tags, previous press links, and founded year. Call list_teams and list_profiles first if team_slug or profile_id is unknown.',
+      inputSchema: {
+        team_slug: teamSlugSchema,
+        profile_id: z.string().uuid(),
+      },
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'profiles.read');
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.get(teamRoute(input.team_slug, `/profiles/${input.profile_id}`));
+      return jsonResult(sanitizeSensitiveFields(response));
+    }
+  );
+
+  server.registerTool(
     'update_profile',
     {
       title: 'Update Profile',
@@ -107,6 +128,18 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
         unique_value_propositions: profileListFieldSchema.optional(),
         industry: profileListFieldSchema.optional(),
         target_audience: profileListFieldSchema.optional(),
+        founded_year: z
+          .number()
+          .int()
+          .min(1800)
+          .nullable()
+          .refine(year => year === null || year <= new Date().getFullYear(), {
+            message: 'founded_year cannot be in the future.',
+          })
+          .optional()
+          .describe(
+            'Four-digit founding year between 1800 and the current year, or null to clear it.'
+          ),
       },
       annotations: updateTool,
     },

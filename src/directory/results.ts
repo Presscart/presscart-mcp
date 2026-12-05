@@ -1,4 +1,4 @@
-import { buildCampaignArticlePageUrl, parseSafeHttpUrl } from '../utils/article-urls.js';
+import { parseSafeHttpUrl, safeBuildCampaignArticlePageUrl } from '../utils/article-urls.js';
 import type { AuthInfoLike } from '../utils/tool-context.js';
 import type {
   GetCampaignArticleStatusResult,
@@ -190,7 +190,7 @@ export function buildListCampaignArticlesResult(
         id: articleId,
         name: readString(article, 'name'),
         live_url: readHttpUrl(article, 'live_url'),
-        article_page_url: buildArticlePageUrl(context, articleId),
+        article_page_url: safeBuildCampaignArticlePageUrl({ ...context, articleId }),
         status:
           firstStatus === undefined
             ? null
@@ -308,20 +308,6 @@ function readOptionalRecords(
     if (record !== undefined) records.push(record);
   }
   return records;
-}
-
-function buildArticlePageUrl(context: CampaignArticleUrlContext, articleId: string | null) {
-  if (context.profileId === undefined || articleId === null) return null;
-  try {
-    return buildCampaignArticlePageUrl({
-      teamSlug: context.teamSlug,
-      profileId: context.profileId,
-      campaignId: context.campaignId,
-      articleId,
-    });
-  } catch {
-    return null;
-  }
 }
 
 function readString(owner: ApiRecord | undefined, key: string) {
