@@ -40,7 +40,7 @@ const LEGACY_TOOL_NAMES = [
   'get_outlet',
   'create_outlet',
   'update_outlet',
-  'update_outlet_niche_offer',
+  'update_outlet_niche',
   'get_outlet_statistics',
   'start_outlet_domain_verification',
   'verify_outlet_domain',

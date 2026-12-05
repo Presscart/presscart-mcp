@@ -192,32 +192,22 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
   );
 
   server.registerTool(
-    'update_outlet_niche_offer',
+    'update_outlet_niche',
     {
-      title: 'Update Outlet Niche Offer',
+      title: 'Update Outlet Niche Topic Restriction',
       description:
-        'Update a publication niche topic answer or toggle an admin-configured niche add-on offer for an outlet owned by the selected publisher team (PATCH). Exactly one mode is allowed per call: Mode A toggles the add-on offer with offered alone (omit acceptance and notes); Mode B sets the topic answer with both acceptance (YES, MAYBE, NO, or null to clear) and notes (1-2000 chars without null bytes, or null to clear) while omitting offered. Mixed or incomplete combinations are rejected. Pricing and multipliers remain managed by Presscart.',
+        'Update an informational editorial topic restriction (acceptance and notes) for a niche on an outlet owned by the selected publisher team (PATCH). Sets informational topic restrictions only — publishers cannot offer paid niche add-ons or change pricing via MCP. Always provide both acceptance (YES, MAYBE, NO, or null to clear) and notes (trimmed 1-2000 chars without null bytes, or null to clear).',
       inputSchema: {
         team_slug: teamSlugSchema,
         outlet_id: z.string().uuid(),
         niche: outletNicheSchema.describe('Niche topic identifier.'),
-        offered: z
-          .boolean()
-          .optional()
-          .describe(
-            'Mode A (toggle offer): set true or false to toggle an admin-configured niche add-on offer. Omit acceptance and notes when passing offered.'
-          ),
         acceptance: outletNicheAcceptanceSchema
           .nullable()
-          .optional()
-          .describe(
-            'Mode B (topic answer): YES, MAYBE, NO, or null to clear. Must be provided together with notes, without offered.'
-          ),
+          .describe('Informational topic acceptance: YES, MAYBE, NO, or null to clear.'),
         notes: outletNicheNotesSchema
           .nullable()
-          .optional()
           .describe(
-            'Mode B (topic answer): editorial notes (1-2000 chars, no null bytes) or null to clear. Must be provided together with acceptance, without offered.'
+            'Informational editorial notes (trimmed 1-2000 chars without null bytes) or null to clear.'
           ),
       },
       annotations: updateTool,
@@ -225,30 +215,13 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
     async (input, extra) => {
       requirePermission(extra, options, 'outlets.update');
 
-      const hasOffered = input.offered !== undefined;
-      const hasAcceptance = input.acceptance !== undefined;
-      const hasNotes = input.notes !== undefined;
-
-      const isToggleOfferMode = hasOffered && !hasAcceptance && !hasNotes;
-      const isTopicAnswerMode = !hasOffered && hasAcceptance && hasNotes;
-
-      if (!isToggleOfferMode && !isTopicAnswerMode) {
-        throw new Error(
-          'Provide either offered alone (to toggle the niche add-on offer), or both acceptance and notes together (pass null to clear either) without offered.'
-        );
-      }
-
-      const body = isToggleOfferMode
-        ? { offered: input.offered }
-        : { acceptance: input.acceptance, notes: input.notes };
-
       const api = createPresscartApiClient(extra, options);
       const response = await api.patch(
         teamRoute(
           input.team_slug,
           `/outlets/${input.outlet_id}/niches/${encodeURIComponent(input.niche)}`
         ),
-        body
+        { acceptance: input.acceptance, notes: input.notes }
       );
       return jsonResult(sanitizeSensitiveFields(response));
     }

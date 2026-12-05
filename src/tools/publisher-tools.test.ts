@@ -941,84 +941,156 @@ test('update_outlet description warns that PUT replaces tags and documents edito
   assert.match(description, /null to clear/i);
 });
 
-test('update_outlet_niche_offer Mode A toggles offered and sanitizes sensitive response fields', async () => {
-  const { result, calls } = await callTool(
-    'update_outlet_niche_offer',
+test('update_outlet_niche sends only acceptance and notes (including null) and sanitizes sensitive response fields', async () => {
+  const validCases: Array<{
+    niche: string;
+    acceptance: 'YES' | 'MAYBE' | 'NO' | null;
+    notes: string | null;
+    expectedNotes: string | null;
+  }> = [
     {
-      team_slug: TEAM_SLUG,
-      outlet_id: OUTLET_ID,
       niche: 'CRYPTO',
-      offered: true,
+      acceptance: 'YES',
+      notes: '  Must disclose sponsored crypto content  ',
+      expectedNotes: 'Must disclose sponsored crypto content',
     },
-    () =>
-      jsonResponse({
-        id: '8a1f3d20-4c5e-4b7a-9e12-34567890abcd',
-        niche: 'CRYPTO',
-        offered: true,
-        acceptance: 'YES',
-        notes: 'Must disclose sponsored crypto content',
-        stripe_price_id: 'price_secret_123',
-      })
-  );
+    {
+      niche: 'GRAY_AREA_SERVICES',
+      acceptance: 'MAYBE',
+      notes: 'Requires editorial pre-approval',
+      expectedNotes: 'Requires editorial pre-approval',
+    },
+    {
+      niche: 'GAMBLING',
+      acceptance: 'NO',
+      notes: null,
+      expectedNotes: null,
+    },
+    {
+      niche: 'CBD',
+      acceptance: null,
+      notes: null,
+      expectedNotes: null,
+    },
+  ];
 
-  assert.notEqual(result.isError, true);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0]?.method, 'PATCH');
-  assert.equal(
-    calls[0]?.url.pathname,
-    `/teams/${TEAM_SLUG}/outlets/${OUTLET_ID}/niches/CRYPTO`
-  );
-  assert.deepEqual(getJsonBody(calls[0]), { offered: true });
-  assert.equal(result.structuredContent?.offered, true);
-  assert.doesNotMatch(readTextContent(result), /price_secret_123/);
+  for (const testCase of validCases) {
+    const { result, calls } = await callTool(
+      'update_outlet_niche',
+      {
+        team_slug: TEAM_SLUG,
+        outlet_id: OUTLET_ID,
+        niche: testCase.niche,
+        acceptance: testCase.acceptance,
+        notes: testCase.notes,
+      },
+      () =>
+        jsonResponse({
+          id: '8a1f3d20-4c5e-4b7a-9e12-34567890abcd',
+          niche: testCase.niche,
+          acceptance: testCase.acceptance,
+          notes: testCase.expectedNotes,
+          stripe_price_id: 'price_secret_123',
+        })
+    );
+
+    assert.notEqual(result.isError, true, testCase.niche);
+    assert.equal(calls.length, 1, testCase.niche);
+    assert.equal(calls[0]?.method, 'PATCH', testCase.niche);
+    assert.equal(
+      calls[0]?.url.pathname,
+      `/teams/${TEAM_SLUG}/outlets/${OUTLET_ID}/niches/${testCase.niche}`,
+      testCase.niche
+    );
+
+    const body = getJsonBody(calls[0]);
+    assert.deepEqual(
+      body,
+      {
+        acceptance: testCase.acceptance,
+        notes: testCase.expectedNotes,
+      },
+      testCase.niche
+    );
+    assert.equal('offered' in body, false, testCase.niche);
+    assert.equal(result.structuredContent?.acceptance, testCase.acceptance, testCase.niche);
+    assert.equal(result.structuredContent?.notes, testCase.expectedNotes, testCase.niche);
+    assert.doesNotMatch(readTextContent(result), /price_secret_123/, testCase.niche);
+  }
 });
 
-test('update_outlet_niche_offer Mode B sends acceptance and notes together (including null)', async () => {
-  const withNotes = await callTool('update_outlet_niche_offer', {
-    team_slug: TEAM_SLUG,
-    outlet_id: OUTLET_ID,
-    niche: 'GRAY_AREA_SERVICES',
-    acceptance: 'MAYBE',
-    notes: 'Requires editorial pre-approval',
-  });
-  assert.notEqual(withNotes.result.isError, true);
-  assert.equal(withNotes.calls[0]?.method, 'PATCH');
-  assert.equal(
-    withNotes.calls[0]?.url.pathname,
-    `/teams/${TEAM_SLUG}/outlets/${OUTLET_ID}/niches/GRAY_AREA_SERVICES`
-  );
-  assert.deepEqual(getJsonBody(withNotes.calls[0]), {
-    acceptance: 'MAYBE',
-    notes: 'Requires editorial pre-approval',
-  });
+test('update_outlet_niche omits offered from its schema, documents informational-only rules, and never forwards offered', async () => {
+  const { client, close } = await connectInMemoryClient(createPresscartMcpServer({}));
+  try {
+    const { tools } = await client.listTools();
+    const tool = tools.find(entry => entry.name === 'update_outlet_niche');
+    assert.ok(tool);
+    assert.equal(tool.title, 'Update Outlet Niche Topic Restriction');
 
-  const cleared = await callTool('update_outlet_niche_offer', {
+    const description = tool.description ?? '';
+    assert.match(description, /informational editorial topic restriction/i);
+    assert.match(description, /cannot offer paid niche add-ons or change pricing via MCP/i);
+
+    const schema = tool.inputSchema as {
+      properties?: Record<string, unknown>;
+      required?: string[];
+    };
+    const props = schema.properties ?? {};
+    assert.equal('offered' in tool.inputSchema, false);
+    assert.equal('offered' in props, false);
+    assert.deepEqual(
+      Object.keys(props).sort(),
+      ['acceptance', 'niche', 'notes', 'outlet_id', 'team_slug']
+    );
+    assert.deepEqual(
+      [...(schema.required ?? [])].sort(),
+      ['acceptance', 'niche', 'notes', 'outlet_id', 'team_slug']
+    );
+  } finally {
+    await close();
+  }
+
+  const withExtraOffered = await callTool('update_outlet_niche', {
     team_slug: TEAM_SLUG,
     outlet_id: OUTLET_ID,
-    niche: 'CBD',
-    acceptance: null,
-    notes: null,
+    niche: 'CRYPTO',
+    acceptance: 'YES',
+    notes: 'Editorial disclosure required',
+    offered: true,
   });
-  assert.notEqual(cleared.result.isError, true);
-  assert.deepEqual(getJsonBody(cleared.calls[0]), {
-    acceptance: null,
-    notes: null,
+  assert.notEqual(withExtraOffered.result.isError, true);
+  assert.equal(withExtraOffered.calls.length, 1);
+  const body = getJsonBody(withExtraOffered.calls[0]);
+  assert.deepEqual(body, {
+    acceptance: 'YES',
+    notes: 'Editorial disclosure required',
   });
+  assert.equal('offered' in body, false);
+
+  const offeredOnly = await callTool('update_outlet_niche', {
+    team_slug: TEAM_SLUG,
+    outlet_id: OUTLET_ID,
+    niche: 'CRYPTO',
+    offered: true,
+  });
+  assert.equal(offeredOnly.result.isError, true);
+  assert.equal(offeredOnly.calls.length, 0);
 });
 
-test('update_outlet_niche_offer rejects mixed, incomplete, and null-byte payloads before calling API', async () => {
+test('update_outlet_niche rejects incomplete, empty/whitespace, and null-byte payloads before calling API', async () => {
   const invalidPayloads: Array<Record<string, unknown>> = [
     {},
     { acceptance: 'YES' },
     { notes: 'Editor review needed' },
-    { offered: true, acceptance: 'YES', notes: 'Conflict' },
     { offered: false, acceptance: 'NO' },
     { offered: false, notes: null },
+    { acceptance: 'YES', notes: '' },
+    { acceptance: 'YES', notes: '   \t\n  ' },
     { acceptance: 'YES', notes: 'Bad\u0000note' },
   ];
 
   for (const extra of invalidPayloads) {
-    const { result, calls } = await callTool('update_outlet_niche_offer', {
+    const { result, calls } = await callTool('update_outlet_niche', {
       team_slug: TEAM_SLUG,
       outlet_id: OUTLET_ID,
       niche: 'CRYPTO',
