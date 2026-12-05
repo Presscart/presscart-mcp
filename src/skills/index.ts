@@ -356,9 +356,9 @@ Help publisher teams monitor incoming orders, fulfillment status, live-link heal
 
 Call \`get_publisher_scoreboard\` with \`period\` (\`today\`, \`sevenDays\`, or default \`monthToDate\`) and apply these mandatory unit conversions:
 
-1. **Currency fields (\`*_cents\` and \`payables.*_minor\`):** \`payables.earned_in_period_minor\`, \`payables.owed_balance_minor\`, \`payables.paid_in_period_minor\`, and any \`*_cents\` fields are integer USD cents. **Always divide by 100** to display USD dollars (for example, \`450000\` -> \`$4,500.00\`).
+1. **Currency fields (\`payables.*_minor\`):** \`payables.earned_in_period_minor\`, \`payables.owed_balance_minor\`, and \`payables.paid_in_period_minor\` are integer minor currency units (USD cents). **Always divide by 100** to display USD dollars (for example, \`450000\` -> \`$4,500.00\`).
 2. **Rate fields (\`*_bps\`):** Basis points (\`100 bps = 1%\`), such as \`on_time_rate_bps\` and \`healthy_rate_bps\`. **Always divide by 100** to display percentages (for example, \`9167\` -> \`91.67%\`). When a \`*_bps\` field is \`null\`, report it as N/A (empty cohort) rather than \`0%\`.
-3. **Zero active outlets context:** Explicitly check and note when \`active_outlets\` is \`0\` (or \`get_outlet_statistics\` shows \`ACTIVE: 0\`) so zero fulfillment or earnings numbers are not misinterpreted as poor marketplace performance.
+3. **Zero active outlets context:** Explicitly check \`get_outlet_statistics\` and note when the \`ACTIVE\` outlet count is \`0\` so zero fulfillment or earnings numbers are not misinterpreted as poor marketplace performance.
 4. Surface any \`alarms\` (such as \`LIVE_LINK_DOWN\` or overdue counts) and link affected articles using \`article_page_url\`.
 
 ## Article comments

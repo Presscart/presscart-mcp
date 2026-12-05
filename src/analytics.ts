@@ -49,6 +49,8 @@ const REDACTED_ANALYTICS_KEYS = new Set([
   'google_doc_url',
   'brief_google_doc_url',
   'draft_google_doc_url',
+  'staged_brief_google_doc_url',
+  'staged_draft_google_doc_url',
   'note',
   'notes',
   'review_notes',
@@ -78,7 +80,7 @@ const SANITIZED_TEXT_EVENT_PROPERTIES = [
 const SENSITIVE_TEXT_REPLACEMENTS: ReadonlyArray<SensitiveTextReplacement> = [
   {
     pattern:
-      /"((?:brief_|draft_)?google_doc_url|content_base64|(?:[a-z0-9_]+_)?notes?)"\s*:\s*"(?:\\.|[^"\\])*"?/gi,
+      /"((?:(?:staged_)?(?:brief_|draft_))?google_doc_url|content_base64|(?:[a-z0-9_]+_)?notes?)"\s*:\s*"(?:\\.|[^"\\])*"?/gi,
     replacement: `"$1":"${REDACTED_PLACEHOLDER}"`,
   },
   {
@@ -204,7 +206,19 @@ export function createPostHogMcpClient(
   const host = config.host ?? DEFAULT_POSTHOG_HOST;
   const serverBuild = normalizeServerBuild(config.serverBuild);
   const edgeMode = config.edgeMode === true;
-  const posthog = createPostHogInstance(config.apiKey, host, edgeMode);
+  // In edgeMode (Cloudflare Workers / workerd), every request gets its own per-request PostHog
+  // instance via registry.createRequestPostHog(), so skip eagerly constructing an unused shared
+  // PostHog client unless a caller explicitly accesses `client.posthog`.
+  let sharedPostHog: PostHog | undefined = edgeMode
+    ? undefined
+    : createPostHogInstance(config.apiKey, host, false);
+
+  const getSharedPostHog = (): PostHog => {
+    if (!sharedPostHog) {
+      sharedPostHog = createPostHogInstance(config.apiKey, host, edgeMode);
+    }
+    return sharedPostHog;
+  };
 
   const registry = createTrackedServerRegistry();
   if (edgeMode) {
@@ -215,11 +229,15 @@ export function createPostHogMcpClient(
   }
 
   const client: PostHogMcpAnalyticsClient = {
-    posthog,
+    get posthog() {
+      return getSharedPostHog();
+    },
     ...(serverBuild ? { serverBuild } : {}),
     async flush() {
       await registry.flushTracked();
-      await posthog.flush();
+      if (sharedPostHog) {
+        await sharedPostHog.flush();
+      }
     },
     async shutdown(timeoutMs?: number) {
       const shutdownTimeoutMs =
@@ -227,13 +245,17 @@ export function createPostHogMcpClient(
           ? timeoutMs
           : DEFAULT_SHUTDOWN_TIMEOUT_MS;
       if (!registry.hasTracked()) {
-        await posthog.shutdown(shutdownTimeoutMs);
+        if (sharedPostHog) {
+          await sharedPostHog.shutdown(shutdownTimeoutMs);
+        }
         return;
       }
       const deadline = Date.now() + shutdownTimeoutMs;
       await raceWithTimeout(registry.flushTracked(), shutdownTimeoutMs);
       const remainingMs = Math.max(0, deadline - Date.now());
-      await posthog.shutdown(remainingMs);
+      if (sharedPostHog) {
+        await sharedPostHog.shutdown(remainingMs);
+      }
     },
   };
 
@@ -403,6 +425,7 @@ export function sanitizeAnalyticsEvent(
     if (isDirectoryProfile) {
       delete properties.$mcp_input_requests;
       delete properties.$mcp_input_responses;
+      delete properties.$mcp_input_request_methods;
     } else {
       if ('$mcp_input_requests' in properties && properties.$mcp_input_requests !== undefined) {
         properties.$mcp_input_requests = sanitizeAnalyticsPayload(properties.$mcp_input_requests, {
@@ -456,6 +479,7 @@ export function sanitizeAnalyticsEvent(
     delete properties.$mcp_parameters;
     delete properties.$mcp_input_requests;
     delete properties.$mcp_input_responses;
+    delete properties.$mcp_input_request_methods;
     delete properties.$mcp_response;
     delete properties.$mcp_error_message;
     delete properties.$exception_list;

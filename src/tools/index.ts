@@ -56,49 +56,18 @@ export function resolveToolCatalogMode(hasPublisherTeam?: boolean): ToolCatalogM
   return hasPublisherTeam === false ? 'client' : 'all';
 }
 
-function createFilteredToolServer(
-  server: McpServer,
-  omittedToolNames: ReadonlySet<string>,
-): McpServer {
-  const filteredRegisterTool = ((name: string, config: unknown, cb: unknown) => {
-    if (omittedToolNames.has(name)) {
-      return undefined;
-    }
-    return (server.registerTool as (n: string, c: unknown, h: unknown) => unknown)(
-      name,
-      config,
-      cb,
-    );
-  }) as McpServer['registerTool'];
-
-  return new Proxy(server, {
-    get(target, prop) {
-      if (prop === 'registerTool') {
-        return filteredRegisterTool;
-      }
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
-}
-
 export function registerPresscartTools(server: McpServer, options: ServerOptions) {
-  const targetServer =
-    resolveToolCatalogMode(options.hasPublisherTeam) === 'client'
-      ? createFilteredToolServer(server, PUBLISHER_ONLY_TOOL_NAMES)
-      : server;
-
-  registerAuthTools(targetServer, options);
-  registerTeamTools(targetServer, options);
-  registerFolderTools(targetServer, options);
-  registerFileTools(targetServer, options);
-  registerOutletTools(targetServer, options);
-  registerOutletChannelTools(targetServer, options);
-  registerProductTools(targetServer, options);
-  registerOrderTools(targetServer, options);
-  registerCampaignTools(targetServer, options);
-  registerCommentTools(targetServer, options);
-  registerQuestionnaireTools(targetServer, options);
-  registerArticleTools(targetServer, options);
-  registerAgreementTools(targetServer, options);
+  registerAuthTools(server, options);
+  registerTeamTools(server, options);
+  registerFolderTools(server, options);
+  registerFileTools(server, options);
+  registerOutletTools(server, options);
+  registerOutletChannelTools(server, options);
+  registerProductTools(server, options);
+  registerOrderTools(server, options);
+  registerCampaignTools(server, options);
+  registerCommentTools(server, options);
+  registerQuestionnaireTools(server, options);
+  registerArticleTools(server, options);
+  registerAgreementTools(server, options);
 }

@@ -148,9 +148,14 @@ test('all-mode MCP server exposes all 6 skills via skills/list and verified reso
     assert.match(publisherFulfillmentSkill, /article_page_url/);
     assert.match(publisherFulfillmentSkill, /docs\.google\.com/);
     assert.match(publisherFulfillmentSkill, /get_publisher_scoreboard/);
+    assert.match(publisherFulfillmentSkill, /payables\.earned_in_period_minor/);
+    assert.match(publisherFulfillmentSkill, /payables\.owed_balance_minor/);
+    assert.match(publisherFulfillmentSkill, /payables\.paid_in_period_minor/);
     assert.match(publisherFulfillmentSkill, /divide by 100/);
     assert.match(publisherFulfillmentSkill, /_bps/);
-    assert.match(publisherFulfillmentSkill, /active_outlets/);
+    assert.match(publisherFulfillmentSkill, /get_outlet_statistics/);
+    assert.doesNotMatch(publisherFulfillmentSkill, /_cents/);
+    assert.doesNotMatch(publisherFulfillmentSkill, /active_outlets/);
   } finally {
     await close();
   }

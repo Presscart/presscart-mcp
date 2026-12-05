@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import http from 'node:http';
 import { test } from 'node:test';
-import { gunzipSync } from 'node:zlib';
 import {
   createMcpHandler,
   ProtocolError,
@@ -9,6 +7,7 @@ import {
   type AuthInfo,
 } from '@modelcontextprotocol/server';
 import type { McpAnalytics } from '@posthog/mcp';
+import { z } from 'zod';
 
 process.env.PRESSCART_API_URL = 'https://api.presscart.test';
 process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
@@ -28,6 +27,7 @@ const { connectInMemoryClient, withStubbedFetch, jsonResponse } = await import(
   './directory/mcp-client.fixtures.js'
 );
 const { LEGACY_TOOL_COUNT, LEGACY_TOOL_NAMES } = await import('./legacy-tools.fixtures.js');
+const { startPostHogCaptureServer } = await import('./posthog.fixtures.js');
 const {
   CANONICAL_SERVER_INSTRUCTIONS,
   CLIENT_SKILL_NAMES,
@@ -35,6 +35,14 @@ const {
   PUBLISHER_SKILL_NAMES,
 } = await import('./skills/index.js');
 const { PUBLISHER_ONLY_TOOL_NAMES, resolveToolCatalogMode } = await import('./tools/index.js');
+const {
+  CANONICAL_TOOL_OUTPUT_SCHEMAS,
+  campaignArticleStatusOutputSchema,
+  complianceCheckOutputSchema,
+  publisherScoreboardOutputSchema,
+  recordsArrayOutputSchema,
+  teamFundingOutputSchema,
+} = await import('./tools/output-schemas.js');
 
 const EXPECTED_ANNOTATIONS = {
   readOnlyHint: true,
@@ -197,35 +205,10 @@ test('tools/list cache returns identical schemas across multiple sessions withou
 });
 
 test('tools/list cache works cleanly with PostHog instrumentation across legacy and directory servers', async () => {
-  const capturedEvents: Array<{ event?: string; properties?: Record<string, unknown> }> = [];
-  const server = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks);
-      const bodyText =
-        req.headers['content-encoding'] === 'gzip'
-          ? gunzipSync(raw).toString('utf8')
-          : raw.toString('utf8');
-      if (bodyText.length > 0) {
-        const parsed = JSON.parse(bodyText) as {
-          batch?: Array<{ event?: string; properties?: Record<string, unknown> }>;
-        };
-        if (Array.isArray(parsed.batch)) {
-          capturedEvents.push(...parsed.batch);
-        }
-      }
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ status: 1, results: {} }));
-    });
-  });
-
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
-  const address = server.address();
-  assert.ok(address && typeof address === 'object');
+  const captureServer = await startPostHogCaptureServer();
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_server_cache_key',
-    host: `http://127.0.0.1:${address.port}`,
+    host: captureServer.url,
     serverBuild: 'test-build-1',
   });
 
@@ -268,7 +251,7 @@ test('tools/list cache works cleanly with PostHog instrumentation across legacy 
     assert.deepEqual(instDir.tools, baseDir.tools);
 
     await analytics.flush();
-    const toolsListEvents = capturedEvents.filter(event => event.event === '$mcp_tools_list');
+    const toolsListEvents = captureServer.events.filter(event => event.event === '$mcp_tools_list');
     assert.equal(toolsListEvents.length, 3);
     assert.equal(
       toolsListEvents.filter(event => event.properties?.mcp_profile === 'legacy').length,
@@ -285,9 +268,7 @@ test('tools/list cache works cleanly with PostHog instrumentation across legacy 
     await dirUninstrumented.close();
     await dirInstrumented.close();
     await analytics.shutdown();
-    await new Promise<void>((resolve, reject) =>
-      server.close(err => (err ? reject(err) : resolve())),
-    );
+    await captureServer.close();
   }
 });
 
@@ -498,46 +479,20 @@ async function postLegacyJsonRpc(
   return { status: response.status, body };
 }
 
-async function startPostHogCaptureServer() {
-  const capturedEvents: Array<{ event?: string; properties?: Record<string, unknown> }> = [];
-  const httpServer = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks);
-      const bodyText =
-        req.headers['content-encoding'] === 'gzip'
-          ? gunzipSync(raw).toString('utf8')
-          : raw.toString('utf8');
-      if (bodyText.length > 0) {
-        const parsed = JSON.parse(bodyText) as {
-          batch?: Array<{ event?: string; properties?: Record<string, unknown> }>;
-        };
-        if (Array.isArray(parsed.batch)) {
-          capturedEvents.push(...parsed.batch);
-        }
-      }
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ status: 1, results: {} }));
-    });
-  });
-  await new Promise<void>(resolve => httpServer.listen(0, '127.0.0.1', () => resolve()));
-  const address = httpServer.address();
-  assert.ok(address && typeof address === 'object');
+async function startEdgePostHogFixture() {
+  const captureServer = await startPostHogCaptureServer();
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_server_mcp2_key',
-    host: `http://127.0.0.1:${address.port}`,
+    host: captureServer.url,
     serverBuild: 'test-build-mcp2',
     edgeMode: true,
   });
   return {
-    capturedEvents,
+    capturedEvents: captureServer.events,
     analytics,
     close: async () => {
       await analytics.shutdown();
-      await new Promise<void>((resolve, reject) =>
-        httpServer.close(err => (err ? reject(err) : resolve())),
-      );
+      await captureServer.close();
     },
   };
 }
@@ -597,7 +552,7 @@ test('role-filtered tools/list omits the exact 23 publisher-only tools for hasPu
   const registeredClientTools = Object.keys(
     (clientServer as unknown as { _registeredTools: Record<string, unknown> })._registeredTools,
   );
-  assert.deepEqual(registeredClientTools, expectedClientToolNames);
+  assert.deepEqual(registeredClientTools, LEGACY_TOOL_NAMES);
 
   const clientConn = await connectInMemoryClient(clientServer);
   const publisherConn = await connectInMemoryClient(publisherServer);
@@ -611,6 +566,13 @@ test('role-filtered tools/list omits the exact 23 publisher-only tools for hasPu
     assert.equal(clientList.tools.length, 63);
     assert.deepEqual(
       clientList.tools.map(t => t.name),
+      expectedClientToolNames,
+    );
+    // Cursor fallback path must also omit publisher-only tools in client mode.
+    const clientCursorList = await clientConn.client.listTools({ cursor: 'page-2' });
+    assert.equal(clientCursorList.tools.length, 63);
+    assert.deepEqual(
+      clientCursorList.tools.map(t => t.name),
       expectedClientToolNames,
     );
     assert.equal(publisherList.tools.length, 86);
@@ -635,32 +597,40 @@ test('role-filtered tools/list omits the exact 23 publisher-only tools for hasPu
       assert.equal(clientToolSet.has(sharedTool), true, `${sharedTool} must stay in client mode`);
     }
 
-    // Calling any omitted publisher-only tool MUST fail with Tool not found and zero API calls.
-    await withStubbedFetch(
-      () => jsonResponse({}),
-      async requests => {
-        for (const hiddenTool of [
-          'list_outlets',
-          'create_outlet',
-          'list_outlet_channels',
-          'create_product',
-          'list_order_items',
-          'list_publisher_articles',
-          'get_publisher_agreement_status',
-        ]) {
-          await assert.rejects(
-            () => clientConn.client.callTool({ name: hiddenTool, arguments: {} }),
-            error => {
-              assert.ok(error instanceof ProtocolError);
-              assert.equal(error.code, ProtocolErrorCode.InvalidParams);
-              assert.match(error.message, new RegExp(`Tool ${hiddenTool} not found`));
-              return true;
-            },
-          );
-        }
-        assert.equal(requests.length, 0);
-      },
+    // has_publisher_team only filters tools/list; direct tools/call to a publisher-only tool
+    // must NOT fail with MCP -32602 Tool not found and instead invoke the Presscart backend API
+    // so live backend permissions remain authoritative.
+    const authedClientConn = await connectInMemoryClient(
+      createPresscartMcpServer({
+        hasPublisherTeam: false,
+        getSessionAuthInfo: () => oauthAuthInfo,
+      }),
     );
+    try {
+      await withStubbedFetch(
+        request => {
+          if (request.url.pathname === '/teams/acme-media/outlets') {
+            return jsonResponse({ records: [{ id: 'outlet-1', name: 'Acme News' }], total_records: 1 });
+          }
+          return jsonResponse({});
+        },
+        async requests => {
+          const result = await authedClientConn.client.callTool({
+            name: 'list_outlets',
+            arguments: { team_slug: 'acme-media' },
+          });
+          assert.equal(result.isError, undefined);
+          assert.equal(requests.length, 1);
+          assert.equal(requests[0]?.url.pathname, '/teams/acme-media/outlets');
+          assert.deepEqual(result.structuredContent, {
+            records: [{ id: 'outlet-1', name: 'Acme News' }],
+            total_records: 1,
+          });
+        },
+      );
+    } finally {
+      await authedClientConn.close();
+    }
 
     // Second pass confirms legacy:client and legacy:all caches stay isolated.
     const secondClientConn = await connectInMemoryClient(
@@ -964,7 +934,7 @@ test('real McpServer tools/call output validation succeeds across both 2026-07-2
 });
 
 test('cacheHints (ttlMs and cacheScope) are emitted on 2026-07-28 server/discover and tools/list across cache misses, cache hits, and PostHog instrumentation', async () => {
-  const ph = await startPostHogCaptureServer();
+  const ph = await startEdgePostHogFixture();
   const canonicalUninstrumented = createMcpHandler(
     () => createPresscartMcpServer({ hasPublisherTeam: true }),
     { legacy: 'stateless' },
@@ -1174,7 +1144,7 @@ test('runtimeEnv app URL overrides process.env across orders, agreements, campai
 });
 
 test('exchangeTracker receives the strong McpAnalytics handle and awaits handler settlement for success and error paths', async () => {
-  const ph = await startPostHogCaptureServer();
+  const ph = await startEdgePostHogFixture();
   let capturedHandle: McpAnalytics | undefined;
   const trackedPromises: Array<Promise<unknown>> = [];
   let unhandledCount = 0;
@@ -1250,7 +1220,6 @@ test('exchangeTracker receives the strong McpAnalytics handle and awaits handler
       assert.equal(settledBeforeRelease, true, 'tracked promise must resolve after handler finishes');
 
       await capturedHandle.flush();
-      await ph.analytics.posthog.flush();
 
       const toolCallEvents = ph.capturedEvents.filter(event => event.event === '$mcp_tool_call');
       assert.equal(toolCallEvents.length, 1);
@@ -1312,5 +1281,389 @@ test('exchangeTracker receives the strong McpAnalytics handle and awaits handler
     process.off('unhandledRejection', onUnhandled);
     await handler.close();
     await ph.close();
+  }
+});
+
+test('compliance check tools pass SDK output validation across 2025-11-25 and 2026-07-28 with full completed payload and object outcome', async () => {
+  const mcpHandler = createMcpHandler(
+    ({ authInfo }) =>
+      createPresscartMcpServer({
+        getSessionAuthInfo: () => authInfo ?? oauthAuthInfo,
+      }),
+    { legacy: 'stateless' },
+  );
+
+  const completedCompliancePayload = {
+    state: 'needs_fixes',
+    check_id: '4d5e6f7a-8b9c-4d0e-8f1a-2b3c4d5e6f7a',
+    version: 2,
+    document: 'draft',
+    document_name: 'Series A Draft.docx',
+    document_source: 'file',
+    rules_audience: 'client',
+    is_press_release: true,
+    check_scope: 'full',
+    progress: { checked: 8, total: 8 },
+    parts: [
+      { id: 'rules', status: 'done', issue_count: 1 },
+      { id: 'niches', status: 'done', issue_count: 0 },
+      { id: 'claims', status: 'done', issue_count: 1 },
+      { id: 'writing', status: 'done', issue_count: 0 },
+      { id: 'ai_detection', status: 'done', issue_count: 0 },
+    ],
+    score: 74,
+    ai_percentage: 12.5,
+    outcome: {
+      verdict: 'needs_fixes',
+      score: 74,
+      failed_rule_count: 1,
+      blocking_niche_count: 0,
+      is_under_pass_mark: true,
+    },
+    rules: [{ id: 'dateline', result: 'fail' }],
+    rule_issues: [],
+    niche_issues: [],
+    claims: [{ id: 'claim-1', issue_id: 'issue-claim-1', points: 0 }],
+    writing_issues: [],
+    ai_issues: [],
+    unreadable_reason: null,
+    approved_rule_ids: [],
+    is_whole_check_approved: false,
+    review_request: {
+      issue_ids: ['claim-1'],
+      note: 'Please review this citation.',
+      sent_at: '2026-12-06T00:00:00.000Z',
+      comment_id: '5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b',
+      status: 'waiting',
+    },
+    publisher_notes: [],
+    started_at: '2026-12-06T00:00:00.000Z',
+    read_at: '2026-12-06T00:00:02.000Z',
+    checked_at: '2026-12-06T00:00:10.000Z',
+    next_allowed_at: null,
+  };
+
+  try {
+    await withStubbedFetch(
+      request => {
+        if (request.url.pathname.startsWith(`/teams/acme-media/articles/${TEST_IDS.articleId}/compliance-check`)) {
+          return jsonResponse(completedCompliancePayload);
+        }
+        return jsonResponse({});
+      },
+      async () => {
+        const calls: Array<{ name: string; args: Record<string, unknown> }> = [
+          {
+            name: 'get_article_compliance_check',
+            args: { team_slug: 'acme-media', article_id: TEST_IDS.articleId },
+          },
+          {
+            name: 'start_article_compliance_check',
+            args: { team_slug: 'acme-media', article_id: TEST_IDS.articleId },
+          },
+          {
+            name: 'request_compliance_check_review',
+            args: {
+              team_slug: 'acme-media',
+              article_id: TEST_IDS.articleId,
+              issue_ids: ['claim-1'],
+              note: 'Please review this citation.',
+            },
+          },
+        ];
+
+        for (const { name, args } of calls) {
+          const modern = await postModernJsonRpc(
+            mcpHandler,
+            'tools/call',
+            { name, arguments: args },
+            oauthAuthInfo,
+          );
+          assert.equal(modern.status, 200, `modern ${name}`);
+          assert.equal(modern.body.error, undefined, `modern ${name} error: ${JSON.stringify(modern.body.error)}`);
+          assert.equal(modern.body.result?.isError, undefined, `modern ${name} isError: ${JSON.stringify(modern.body.result)}`);
+          assert.deepEqual(
+            (modern.body.result?.structuredContent as Record<string, unknown>)?.outcome,
+            completedCompliancePayload.outcome,
+            `modern ${name} outcome`,
+          );
+
+          const legacy = await postLegacyJsonRpc(
+            mcpHandler,
+            'tools/call',
+            { name, arguments: args },
+            oauthAuthInfo,
+          );
+          assert.equal(legacy.status, 200, `legacy ${name}`);
+          assert.equal(legacy.body.error, undefined, `legacy ${name} error: ${JSON.stringify(legacy.body.error)}`);
+          assert.equal(legacy.body.result?.isError, undefined, `legacy ${name} isError: ${JSON.stringify(legacy.body.result)}`);
+          assert.deepEqual(
+            (legacy.body.result?.structuredContent as Record<string, unknown>)?.outcome,
+            completedCompliancePayload.outcome,
+            `legacy ${name} outcome`,
+          );
+        }
+      },
+    );
+  } finally {
+    await mcpHandler.close();
+  }
+});
+
+test('canonical output schemas align with backend API contracts and tighten recordsArray and create_order validation', () => {
+  // 1. complianceCheckOutputSchema accepts all view states (null and object outcome) and rejects string outcome.
+  assert.equal(
+    complianceCheckOutputSchema.safeParse({ state: 'not_checked', outcome: null, score: null }).success,
+    true,
+  );
+  assert.equal(
+    complianceCheckOutputSchema.safeParse({
+      state: 'passed',
+      score: 92,
+      ai_percentage: 5,
+      outcome: {
+        verdict: 'passed',
+        score: 92,
+        failed_rule_count: 0,
+        blocking_niche_count: 0,
+        is_under_pass_mark: false,
+      },
+      review_request: null,
+    }).success,
+    true,
+  );
+  assert.equal(
+    complianceCheckOutputSchema.safeParse({ state: 'passed', outcome: 'passed' }).success,
+    false,
+  );
+
+  // 2. teamFundingOutputSchema uses funding_enabled and includes currency, processing_fee_percent, offer, processing arrays.
+  const fundingJson = z.toJSONSchema(teamFundingOutputSchema) as { properties?: Record<string, unknown> };
+  assert.ok(fundingJson.properties?.funding_enabled);
+  assert.ok(fundingJson.properties?.currency);
+  assert.ok(fundingJson.properties?.processing_fee_percent);
+  assert.ok(fundingJson.properties?.offer);
+  assert.ok(fundingJson.properties?.processing_purchases);
+  assert.ok(fundingJson.properties?.processing_order_holds);
+  assert.equal('enabled' in (fundingJson.properties ?? {}), false);
+
+  // 3. publisherScoreboardOutputSchema omits fictional *_cents and active_outlets fields.
+  const scoreboardJson = z.toJSONSchema(publisherScoreboardOutputSchema) as {
+    properties?: Record<string, unknown>;
+  };
+  assert.equal('active_outlets' in (scoreboardJson.properties ?? {}), false);
+  const payablesJson = JSON.stringify(scoreboardJson.properties?.payables ?? {});
+  assert.match(payablesJson, /earned_in_period_minor/);
+  assert.match(payablesJson, /owed_balance_minor/);
+  assert.match(payablesJson, /paid_in_period_minor/);
+  assert.doesNotMatch(payablesJson, /_cents/);
+
+  // 4. campaignArticleStatusOutputSchema matches { records: [{ name, prefix, id, count }] } with required records.
+  const statusJson = z.toJSONSchema(campaignArticleStatusOutputSchema) as {
+    properties?: Record<string, unknown>;
+    required?: string[];
+  };
+  assert.deepEqual(statusJson.required, ['records']);
+  assert.equal('campaign_id' in (statusJson.properties ?? {}), false);
+  assert.equal('total_articles' in (statusJson.properties ?? {}), false);
+  assert.equal('status_counts' in (statusJson.properties ?? {}), false);
+  assert.equal(campaignArticleStatusOutputSchema.safeParse({}).success, false);
+  assert.equal(
+    campaignArticleStatusOutputSchema.safeParse({
+      records: [{ id: 'st-1', name: 'Published', prefix: 'published', count: 3 }],
+    }).success,
+    true,
+  );
+
+  // 5. recordsArrayOutputSchema requires records array.
+  assert.equal(recordsArrayOutputSchema.safeParse({}).success, false);
+  assert.equal(recordsArrayOutputSchema.safeParse({ records: [] }).success, true);
+
+  // 6. create_order rejects pending approval without approval_id, accepts valid pending approvals and normal orders, and converts to JSON Schema.
+  const createOrderJson = z.toJSONSchema(CANONICAL_TOOL_OUTPUT_SCHEMAS.create_order) as {
+    anyOf?: Array<{ type?: string }>;
+  };
+  assert.ok(Array.isArray(createOrderJson.anyOf) && createOrderJson.anyOf.length === 2);
+  for (const branch of createOrderJson.anyOf) {
+    assert.equal(branch.type, 'object');
+  }
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.create_order.safeParse({ status: 'PENDING_APPROVAL' }).success,
+    false,
+  );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.create_order.safeParse({ status: 'pending_approval' }).success,
+    false,
+  );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.create_order.safeParse({
+      status: 'PENDING_APPROVAL',
+      approval_id: 'appr-1',
+      amount: 1500,
+      expires_at: '2026-12-08T00:00:00.000Z',
+    }).success,
+    true,
+  );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.create_order.safeParse({
+      status: 'pending_approval',
+      approval_id: 'appr-1',
+      amount: 1500,
+      expires_at: '2026-12-08T00:00:00.000Z',
+    }).success,
+    true,
+  );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.create_order.safeParse({
+      id: TEST_IDS.orderId,
+      reference_number: 'ORD12345',
+      status: 'CREATED',
+      payment_status: 'NOT_STARTED',
+      total: 103,
+      checkout_link: 'https://app.presscart.test/orders/checkout/ORD12345',
+    }).success,
+    true,
+  );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.create_order.safeParse({
+      id: TEST_IDS.orderId,
+      reference_number: 'ORD12346',
+      status: 'PAID',
+      payment_status: 'PAID',
+      total: 0,
+      credits_applied: 100,
+    }).success,
+    true,
+  );
+});
+
+test('stateless canonical and directory servers disable listChanged capabilities and close subscriptions/listen immediately with empty honored filter', async () => {
+  const canonicalHandler = createMcpHandler(
+    () => createPresscartMcpServerWithSkills({ hasPublisherTeam: true }),
+    { legacy: 'stateless' },
+  );
+  const canonicalNoSkillsServer = createPresscartMcpServer({ hasPublisherTeam: true });
+  const directoryHandler = createMcpHandler(
+    () =>
+      createDirectoryMcpServer(DIRECTORY_PROFILES.openai, {
+        getSessionAuthInfo: () => oauthAuthInfo,
+      }),
+    { legacy: 'stateless' },
+  );
+
+  try {
+    // Without skillsCatalog, canonical server advertises tools.listChanged=false and no resources capability.
+    const noSkillsCaps = canonicalNoSkillsServer.server.getCapabilities();
+    assert.equal(noSkillsCaps.tools?.listChanged, false);
+    assert.equal(noSkillsCaps.resources, undefined);
+
+    // Canonical server with skills advertises tools.listChanged=false and resources.listChanged=false.
+    const canonicalDiscover = await postModernJsonRpc(canonicalHandler, 'server/discover');
+    assert.equal(canonicalDiscover.status, 200);
+    const canonicalCaps = canonicalDiscover.body.result?.capabilities as {
+      tools?: { listChanged?: boolean };
+      resources?: { listChanged?: boolean };
+    };
+    assert.equal(canonicalCaps.tools?.listChanged, false);
+    assert.equal(canonicalCaps.resources?.listChanged, false);
+
+    // Directory server advertises tools.listChanged=false and no resources capability.
+    const dirDiscover = await postModernJsonRpc(directoryHandler, 'server/discover');
+    assert.equal(dirDiscover.status, 200);
+    const dirCaps = dirDiscover.body.result?.capabilities as {
+      tools?: { listChanged?: boolean };
+      resources?: { listChanged?: boolean };
+    };
+    assert.equal(dirCaps.tools?.listChanged, false);
+    assert.equal(dirCaps.resources, undefined);
+
+    // Sending MCP 2026-07-28 subscriptions/listen requesting toolsListChanged + resourcesListChanged
+    // must complete immediately with honored notifications: {} instead of holding an SSE stream open.
+    for (const [label, handler] of [
+      ['canonical', canonicalHandler],
+      ['directory', directoryHandler],
+    ] as const) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 500);
+      try {
+        const response = await handler.fetch(
+          new Request('https://mcp.presscart.test/mcp', {
+            method: 'POST',
+            signal: controller.signal,
+            headers: {
+              'content-type': 'application/json',
+              accept: 'application/json, text/event-stream',
+              'mcp-protocol-version': '2026-07-28',
+              'mcp-method': 'subscriptions/listen',
+            },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 7,
+              method: 'subscriptions/listen',
+              params: {
+                notifications: {
+                  toolsListChanged: true,
+                  resourcesListChanged: true,
+                },
+                _meta: {
+                  'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+                  'io.modelcontextprotocol/clientCapabilities': {},
+                  'io.modelcontextprotocol/clientInfo': { name: 'presscart-test-client', version: '1.0.0' },
+                },
+              },
+            }),
+          }),
+          { authInfo: oauthAuthInfo },
+        );
+        assert.equal(response.status, 200, label);
+        const sseText = await response.text();
+        assert.equal(controller.signal.aborted, false, `${label} subscriptions/listen must close immediately`);
+        const frames = sseText
+          .split('\n')
+          .filter(line => line.startsWith('data: '))
+          .map(line => JSON.parse(line.slice('data: '.length)) as Record<string, unknown>);
+        const ack = frames.find(frame => frame.method === 'notifications/subscriptions/acknowledged');
+        assert.ok(ack, `${label} expected acknowledged notification in: ${sseText}`);
+        assert.deepEqual(
+          (ack.params as { notifications?: Record<string, unknown> })?.notifications,
+          {},
+          `${label} honored notifications must be empty`,
+        );
+        const complete = frames.find(frame => frame.id === 7);
+        assert.equal(
+          (complete?.result as { resultType?: string } | undefined)?.resultType,
+          'complete',
+          `${label} expected immediate complete result`,
+        );
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+  } finally {
+    await canonicalNoSkillsServer.close();
+    await canonicalHandler.close();
+    await directoryHandler.close();
+  }
+});
+
+test('piped email and URL input fields emit descriptive JSON Schema documentation', async () => {
+  const { client, close } = await connectInMemoryClient(createPresscartMcpServer({}));
+  try {
+    const { tools } = await client.listTools();
+    const submitAuth = tools.find(tool => tool.name === 'submit_outlet_authorization');
+    const uploadArticle = tools.find(tool => tool.name === 'upload_article');
+    const replaceArticle = tools.find(tool => tool.name === 'replace_article_file');
+
+    const authEmailSchema = (submitAuth?.inputSchema.properties as Record<string, { description?: string }> | undefined)
+      ?.authorizer_email;
+    assert.match(authEmailSchema?.description ?? '', /email/i);
+
+    for (const tool of [uploadArticle, replaceArticle]) {
+      const docUrlSchema = (tool?.inputSchema.properties as Record<string, { description?: string }> | undefined)
+        ?.google_doc_url;
+      assert.match(docUrlSchema?.description ?? '', /https|url|docs\.google\.com/i, tool?.name);
+    }
+  } finally {
+    await close();
   }
 });

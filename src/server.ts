@@ -5,12 +5,17 @@ import type { McpAnalytics } from '@posthog/mcp';
 import {
   instrumentPresscartMcpServer,
   type PostHogMcpAnalyticsClient,
+  type PostHogMcpProfile,
 } from './analytics.js';
 import { DIRECTORY_SERVER_INSTRUCTIONS } from './directory/instructions.js';
 import { DIRECTORY_PROFILES, type DirectoryProfile } from './directory/policy.js';
 import { registerDirectoryTools } from './directory/tools/index.js';
 import { CANONICAL_SERVER_INSTRUCTIONS, getPresscartSkillsCatalog } from './skills/index.js';
-import { registerPresscartTools, resolveToolCatalogMode } from './tools/index.js';
+import {
+  PUBLISHER_ONLY_TOOL_NAMES,
+  registerPresscartTools,
+  resolveToolCatalogMode,
+} from './tools/index.js';
 import { isRecord } from './utils/is-record.js';
 import type { ServerOptions } from './utils/tool-context.js';
 import { PACKAGE_VERSION } from './version.js';
@@ -68,6 +73,10 @@ export function createPresscartMcpServer(
       version: PACKAGE_VERSION,
     },
     {
+      capabilities: {
+        tools: { listChanged: false },
+        ...(options.skillsCatalog ? { resources: { listChanged: false } } : {}),
+      },
       instructions: CANONICAL_SERVER_INSTRUCTIONS,
       cacheHints: {
         'server/discover': { ttlMs: 300_000, cacheScope: 'public' },
@@ -82,19 +91,14 @@ export function createPresscartMcpServer(
   // Wrap the SDK's static tools/list schema compilation via setRequestHandler BEFORE @posthog/mcp
   // wraps tools/list, so repeated sessions reuse compiled JSON schemas, Server._wrapHandler still
   // attaches cacheHints on 2026-07-28 responses, and PostHog still observes every listing.
-  cacheStaticToolsList(server, `legacy:${mode}`);
-
-  if (analytics) {
-    const handle = instrumentPresscartMcpServer(server, analytics, {
-      profile: 'legacy',
-      getSessionAuthInfo: options.getSessionAuthInfo,
-    });
-    options.exchangeTracker?.setAnalyticsHandle(handle);
-  }
-
-  if (options.exchangeTracker) {
-    installExchangeTracker(server, options.exchangeTracker);
-  }
+  // In buyer-only ('client') mode, publisher-only tools are hidden from tools/list only so direct
+  // tools/call remains available for live backend permission enforcement.
+  cacheStaticToolsList(
+    server,
+    `legacy:${mode}`,
+    mode === 'client' ? PUBLISHER_ONLY_TOOL_NAMES : undefined,
+  );
+  attachAnalyticsAndTracker(server, 'legacy', options, analytics);
 
   return server;
 }
@@ -126,6 +130,9 @@ export function createDirectoryMcpServer(
       version: PACKAGE_VERSION,
     },
     {
+      capabilities: {
+        tools: { listChanged: false },
+      },
       instructions: DIRECTORY_SERVER_INSTRUCTIONS,
       cacheHints: {
         'server/discover': { ttlMs: 300_000, cacheScope: 'public' },
@@ -138,10 +145,20 @@ export function createDirectoryMcpServer(
   if (profile === DIRECTORY_PROFILES[profile.id]) {
     cacheStaticToolsList(server, `${profile.id}:${profile.tools.join(',')}`);
   }
+  attachAnalyticsAndTracker(server, profile.id, options, analytics);
 
+  return server;
+}
+
+function attachAnalyticsAndTracker(
+  server: McpServer,
+  profile: PostHogMcpProfile,
+  options: CreateMcpServerOptions,
+  analytics?: PostHogMcpAnalyticsClient,
+): void {
   if (analytics) {
     const handle = instrumentPresscartMcpServer(server, analytics, {
-      profile: profile.id,
+      profile,
       getSessionAuthInfo: options.getSessionAuthInfo,
     });
     options.exchangeTracker?.setAnalyticsHandle(handle);
@@ -150,29 +167,40 @@ export function createDirectoryMcpServer(
   if (options.exchangeTracker) {
     installExchangeTracker(server, options.exchangeTracker);
   }
-
-  return server;
 }
 
-function cacheStaticToolsList(server: McpServer, cacheKey: string) {
+function cacheStaticToolsList(
+  server: McpServer,
+  cacheKey: string,
+  omittedToolNames?: ReadonlySet<string>,
+) {
   const handlers = getRequestHandlers(server);
   const originalHandler = handlers?.get('tools/list');
   const baselineSnapshot = getRegisteredToolSnapshots(server);
-  if (!handlers || !originalHandler || !baselineSnapshot) return;
+  if (!handlers || !originalHandler) return;
 
   server.server.setRequestHandler('tools/list', async (request, extra) => {
-    if (hasCursor(request)) {
-      return (await originalHandler(request, extra)) as ListToolsResult;
+    if (!baselineSnapshot || hasCursor(request)) {
+      return filterToolsListResult(
+        await originalHandler(request, extra),
+        omittedToolNames,
+      ) as ListToolsResult;
     }
 
     const currentSnapshot = getRegisteredToolSnapshots(server);
     if (!currentSnapshot || !sameToolSnapshots(currentSnapshot, baselineSnapshot)) {
-      return (await originalHandler(request, extra)) as ListToolsResult;
+      return filterToolsListResult(
+        await originalHandler(request, extra),
+        omittedToolNames,
+      ) as ListToolsResult;
     }
 
     let cached = staticToolsListCache.get(cacheKey);
     if (cached && !sameToolMetadata(cached.toolMetadata, currentSnapshot)) {
-      return (await originalHandler(request, extra)) as ListToolsResult;
+      return filterToolsListResult(
+        await originalHandler(request, extra),
+        omittedToolNames,
+      ) as ListToolsResult;
     }
 
     if (!cached) {
@@ -180,19 +208,40 @@ function cacheStaticToolsList(server: McpServer, cacheKey: string) {
       if (!isCachedToolsListResult(result)) {
         return result as ListToolsResult;
       }
+      const filteredResult = filterToolsListResult(result, omittedToolNames);
+      if (!isCachedToolsListResult(filteredResult)) {
+        return filteredResult as ListToolsResult;
+      }
       cached = {
         toolMetadata: currentSnapshot.map(({ name, title, description }) => ({
           name,
           title,
           description,
         })),
-        result: cloneToolsListResult(result),
+        result: cloneToolsListResult(filteredResult),
       };
       staticToolsListCache.set(cacheKey, cached);
     }
 
     return cloneToolsListResult(cached.result) as ListToolsResult;
   });
+}
+
+function filterToolsListResult(
+  result: unknown,
+  omittedToolNames?: ReadonlySet<string>,
+): unknown {
+  if (!omittedToolNames || omittedToolNames.size === 0 || !isCachedToolsListResult(result)) {
+    return result;
+  }
+  const copy: Record<string, unknown> = {};
+  for (const key of Object.keys(result)) {
+    copy[key] = result[key];
+  }
+  copy.tools = result.tools
+    .filter(tool => typeof tool.name !== 'string' || !omittedToolNames.has(tool.name))
+    .map(tool => ({ ...tool }));
+  return copy as CachedToolsListResult;
 }
 
 function installExchangeTracker(server: McpServer, tracker: McpExchangeTracker) {

@@ -1,4 +1,5 @@
 import {
+  getArticleLiveUrl,
   parseSafeHttpUrl,
   safeBuildCampaignArticlePageUrl,
   type AppUrlConfig,
@@ -150,7 +151,7 @@ export function buildListCampaignsResult(response: unknown): ListCampaignsResult
         published_count:
           articles === null
             ? null
-            : articles.filter(article => readHttpUrl(article, 'live_url') !== null).length,
+            : articles.filter(article => getArticleLiveUrl(article) !== null).length,
       };
     }),
     ...readPagination(envelope),
@@ -194,7 +195,7 @@ export function buildListCampaignArticlesResult(
       return {
         id: articleId,
         name: readString(article, 'name'),
-        live_url: readHttpUrl(article, 'live_url'),
+        live_url: getArticleLiveUrl(article),
         article_page_url: safeBuildCampaignArticlePageUrl({ ...context, articleId }, appUrlConfig),
         status:
           firstStatus === undefined

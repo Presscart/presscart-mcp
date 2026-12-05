@@ -27,7 +27,7 @@ export const paginatedListOutputSchema = z.looseObject({
 });
 
 export const recordsArrayOutputSchema = z.looseObject({
-  records: z.array(z.unknown()).optional(),
+  records: z.array(z.unknown()),
 });
 
 export const recordsListOutputSchema = recordsArrayOutputSchema;
@@ -61,7 +61,7 @@ export const citiesListOutputSchema = z.looseObject({
 });
 
 export const orderCheckoutResultOutputSchema = z.looseObject({
-  id: z.string().nullish(),
+  id: z.string().min(1),
   reference_number: z.string().nullish(),
   status: z.string().nullish(),
   payment_status: z.string().nullish(),
@@ -74,8 +74,8 @@ export const orderCheckoutResultOutputSchema = z.looseObject({
 });
 
 export const orderPendingApprovalOutputSchema = z.looseObject({
-  status: z.string(),
-  approval_id: z.string().nullish(),
+  status: z.enum(['pending_approval', 'PENDING_APPROVAL']),
+  approval_id: z.string().min(1),
   amount: numericAmountSchema.nullish(),
   monthly_cap: numericAmountSchema.nullish(),
   spent_this_month: numericAmountSchema.nullish(),
@@ -119,10 +119,15 @@ export const teamCreditsOutputSchema = z.looseObject({
 });
 
 export const teamFundingOutputSchema = z.looseObject({
-  enabled: z.boolean().nullish(),
+  funding_enabled: z.boolean().nullish(),
+  currency: z.string().nullish(),
   min_amount: z.number().nullish(),
   max_amount: z.number().nullish(),
   preset_amounts: z.array(z.unknown()).nullish(),
+  processing_fee_percent: z.number().nullish(),
+  offer: z.looseObject({}).nullish(),
+  processing_purchases: z.array(z.unknown()).nullish(),
+  processing_order_holds: z.array(z.unknown()).nullish(),
   packs: z.array(z.unknown()).nullish(),
 });
 
@@ -136,12 +141,8 @@ export const publisherScoreboardOutputSchema = z.looseObject({
       earned_in_period_minor: z.number().nullish(),
       owed_balance_minor: z.number().nullish(),
       paid_in_period_minor: z.number().nullish(),
-      earned_in_period_cents: z.number().nullish(),
-      owed_balance_cents: z.number().nullish(),
-      paid_in_period_cents: z.number().nullish(),
     })
     .nullish(),
-  active_outlets: z.number().nullish(),
   alarms: z.array(z.unknown()).nullish(),
 });
 
@@ -196,16 +197,36 @@ export const complianceCheckOutputSchema = z.looseObject({
   document_source: z.string().nullish(),
   document_name: z.string().nullish(),
   check_id: z.string().nullish(),
-  outcome: z.string().nullish(),
+  score: z.number().nullish(),
+  ai_percentage: z.number().nullish(),
+  outcome: z
+    .looseObject({
+      verdict: z.string().optional(),
+      score: z.number().nullish(),
+      failed_rule_count: z.number().int().nonnegative().optional(),
+      blocking_niche_count: z.number().int().nonnegative().optional(),
+      is_under_pass_mark: z.boolean().optional(),
+    })
+    .nullish(),
   next_allowed_at: z.string().nullish(),
-  progress: z.looseObject({}).nullish(),
+  progress: z
+    .looseObject({
+      checked: z.number().int().nonnegative().optional(),
+      total: z.number().int().nonnegative().optional(),
+    })
+    .nullish(),
+  review_request: z.looseObject({}).nullish(),
 });
 
 export const campaignArticleStatusOutputSchema = z.looseObject({
-  campaign_id: z.string().nullish(),
-  total_articles: z.number().nullish(),
-  status_counts: z.record(z.string(), numericAmountSchema).nullish(),
-  records: z.array(z.unknown()).optional(),
+  records: z.array(
+    z.looseObject({
+      name: z.string().optional(),
+      prefix: z.string().optional(),
+      id: z.string().optional(),
+      count: z.number().optional(),
+    })
+  ),
 });
 
 export const listCampaignArticlesOutputSchema = z.looseObject({

@@ -345,7 +345,13 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
         outlet_id: uuidSchema,
         document: authorizationDocumentSchema,
         authorizer_name: z.string().trim().min(1),
-        authorizer_email: z.string().trim().pipe(z.email()),
+        authorizer_email: z
+          .string()
+          .trim()
+          .pipe(z.email())
+          .describe(
+            'Work email address of the outlet owner or editor authorizing representation (e.g. editor@publication.com).'
+          ),
         authorizer_role: z.string().trim().min(1),
       }),
       outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.submit_outlet_authorization,

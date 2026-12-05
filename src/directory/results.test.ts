@@ -598,6 +598,51 @@ test('list_campaigns published_count only counts articles with an http(s) live_u
   assert.equal(result.records[0]?.published_count, 1);
 });
 
+test('directory list_campaign_articles and list_campaigns scrub misplaced Google Docs URLs in live_url', () => {
+  const googleDocUrls = [
+    'https://docs.google.com/document/d/private-draft-1/edit',
+    'https://sub.docs.google.com/document/d/private-draft-2/view',
+    'https://example.com/redirect?url=https%3A%2F%2Fdocs.google.com%2Fdocument%2Fd%2Fprivate-3%2Fedit',
+  ];
+
+  const articlesResult = results.buildListCampaignArticlesResult(
+    {
+      records: [
+        { id: ids.articleId, name: 'Published', live_url: 'https://news.example.com/story' },
+        ...googleDocUrls.map((live_url, index) => ({
+          id: `article-gdoc-${index}`,
+          name: `Draft ${index}`,
+          live_url,
+        })),
+      ],
+      total_records: 1 + googleDocUrls.length,
+    },
+    { teamSlug: ids.teamSlug, campaignId: ids.campaignId, profileId: ids.profileId },
+  );
+
+  assert.equal(articlesResult.records[0]?.live_url, 'https://news.example.com/story');
+  for (let i = 0; i < googleDocUrls.length; i += 1) {
+    assert.equal(articlesResult.records[i + 1]?.live_url, null, googleDocUrls[i]);
+  }
+  assertNoLeaks(articlesResult);
+
+  const campaignsResult = results.buildListCampaignsResult({
+    records: [
+      {
+        id: ids.campaignId,
+        name: 'Campaign With Misplaced GDoc',
+        articles: [
+          { id: ids.articleId, live_url: 'https://news.example.com/story' },
+          ...googleDocUrls.map((live_url, index) => ({ id: `a-${index}`, live_url })),
+        ],
+      },
+    ],
+  });
+  assert.equal(campaignsResult.records[0]?.article_count, 1 + googleDocUrls.length);
+  assert.equal(campaignsResult.records[0]?.published_count, 1);
+  assertNoLeaks(campaignsResult);
+});
+
 test('buildOAuthUserResult trims accountName and token claim names so whitespace-only strings are ignored', () => {
   assert.deepEqual(
     results.buildOAuthUserResult(

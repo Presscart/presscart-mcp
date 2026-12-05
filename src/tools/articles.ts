@@ -43,7 +43,14 @@ const articleFileInputSchema = z.object({
   team_slug: teamSlugSchema,
   article_id: uuidSchema,
   source: articleSourceSchema,
-  google_doc_url: z.string().trim().pipe(z.url()).optional(),
+  google_doc_url: z
+    .string()
+    .trim()
+    .pipe(z.url())
+    .optional()
+    .describe(
+      'HTTPS Google Docs URL (https://docs.google.com/...) for the client-written draft when source is google_doc.'
+    ),
   file_id: uuidSchema.optional(),
 });
 

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { test } from 'node:test';
-import { gunzipSync } from 'node:zlib';
 
 import {
   CLIENT_CAPABILITIES_META_KEY,
@@ -35,94 +34,11 @@ const {
   TEST_PRESSCART_API_SETTINGS,
 } = await import('./http-app.fixtures.js');
 const { createDirectoryMcpServer, createPresscartMcpServer } = await import('./server.js');
+const { startPostHogCaptureServer } = await import('./posthog.fixtures.js');
 
 const TEAM_ID = '11111111-1111-4111-8111-111111111111';
 const ARTICLE_ID = '22222222-2222-4222-8222-222222222222';
 const PRESSCART_API_ORIGIN = new URL(env.PRESSCART_API_URL).origin;
-
-type CapturedPostHogEvent = {
-  event: string;
-  distinct_id: string;
-  properties: Record<string, unknown>;
-  options?: Record<string, unknown>;
-  timestamp?: string;
-};
-
-type CapturedPostHogRequest = {
-  method: string;
-  path: string;
-  batch: CapturedPostHogEvent[];
-};
-
-type LocalPostHogServer = {
-  host: string;
-  requests: CapturedPostHogRequest[];
-  events: () => CapturedPostHogEvent[];
-  close: () => Promise<void>;
-};
-
-async function startLocalPostHogServer(): Promise<LocalPostHogServer> {
-  const requests: CapturedPostHogRequest[] = [];
-  const server = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on('data', chunk => {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    });
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks);
-      const bodyText =
-        req.headers['content-encoding'] === 'gzip'
-          ? gunzipSync(raw).toString('utf8')
-          : raw.toString('utf8');
-
-      let batch: CapturedPostHogEvent[] = [];
-      if (bodyText.length > 0) {
-        const parsed = JSON.parse(bodyText) as {
-          batch?: CapturedPostHogEvent[];
-          event?: string;
-          distinct_id?: string;
-          properties?: Record<string, unknown>;
-        };
-        if (Array.isArray(parsed.batch)) {
-          batch = parsed.batch;
-        } else if (typeof parsed.event === 'string') {
-          batch = [
-            {
-              event: parsed.event,
-              distinct_id: parsed.distinct_id ?? '',
-              properties: parsed.properties ?? {},
-            },
-          ];
-        }
-      }
-
-      requests.push({
-        method: req.method ?? 'POST',
-        path: req.url ?? '/',
-        batch,
-      });
-
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ status: 1, results: {} }));
-    });
-  });
-
-  await new Promise<void>(resolve => {
-    server.listen(0, '127.0.0.1', () => resolve());
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === 'object');
-
-  return {
-    host: `http://127.0.0.1:${address.port}`,
-    requests,
-    events: () => requests.flatMap(request => request.batch),
-    close: () =>
-      new Promise<void>((resolve, reject) => {
-        server.close(error => (error ? reject(error) : resolve()));
-      }),
-  };
-}
 
 // Stubs only Presscart upstream API calls while letting loopback PostHog HTTP requests run normally.
 async function withPresscartApiStub<T>(
@@ -167,10 +83,10 @@ const apiTokenAuthInfo = {
 };
 
 test('canonical /mcp injects analytics params, captures OAuth identity/groups, and redacts sensitive payloads', async () => {
-  const mockPostHog = await startLocalPostHogServer();
+  const mockPostHog = await startPostHogCaptureServer();
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_canonical_key',
-    host: mockPostHog.host,
+    host: mockPostHog.url,
     serverBuild: 'sha-abc123',
   });
 
@@ -266,7 +182,7 @@ test('canonical /mcp injects analytics params, captures OAuth identity/groups, a
     );
     assert.ok(captureRequests.length >= 1);
 
-    const events = mockPostHog.events();
+    const events = mockPostHog.events;
     const toolCalls = events.filter(event => event.event === '$mcp_tool_call');
     assert.equal(toolCalls.length, 3);
 
@@ -329,10 +245,10 @@ test('canonical /mcp injects analytics params, captures OAuth identity/groups, a
 });
 
 test('directory profile (openai) injects zero schema params, strips $mcp_response, and captures latency', async () => {
-  const mockPostHog = await startLocalPostHogServer();
+  const mockPostHog = await startPostHogCaptureServer();
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_directory_key',
-    host: mockPostHog.host,
+    host: mockPostHog.url,
   });
 
   const server = createDirectoryMcpServer(
@@ -382,7 +298,7 @@ test('directory profile (openai) injects zero schema params, strips $mcp_respons
     await analytics.flush();
 
     const toolCallEvent = mockPostHog
-      .events()
+      .events
       .find(event => event.event === '$mcp_tool_call' && event.properties.$mcp_tool_name === 'get_team');
     assert.ok(toolCallEvent);
     assert.equal(toolCallEvent.distinct_id, 'user-oauth-1');
@@ -400,10 +316,10 @@ test('directory profile (openai) injects zero schema params, strips $mcp_respons
 });
 
 test('API-token session attributes distinct_id to team:<id> and attaches team group', async () => {
-  const mockPostHog = await startLocalPostHogServer();
+  const mockPostHog = await startPostHogCaptureServer();
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_api_token_key',
-    host: mockPostHog.host,
+    host: mockPostHog.url,
   });
 
   const server = createPresscartMcpServer(
@@ -427,7 +343,7 @@ test('API-token session attributes distinct_id to team:<id> and attaches team gr
     await analytics.flush();
 
     const toolCallEvent = mockPostHog
-      .events()
+      .events
       .find(event => event.event === '$mcp_tool_call');
     assert.ok(toolCallEvent);
     assert.equal(toolCallEvent.distinct_id, `team:${TEAM_ID}`);
@@ -443,10 +359,10 @@ test('API-token session attributes distinct_id to team:<id> and attaches team gr
 });
 
 test('flush() and shutdown() deliver queued events and cleanly close the local PostHog mock server', async () => {
-  const mockPostHog = await startLocalPostHogServer();
+  const mockPostHog = await startPostHogCaptureServer();
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_flush_shutdown_key',
-    host: mockPostHog.host,
+    host: mockPostHog.url,
   });
 
   const server = createPresscartMcpServer({}, analytics);
@@ -455,14 +371,14 @@ test('flush() and shutdown() deliver queued events and cleanly close the local P
   try {
     await client.listTools();
     await analytics.flush();
-    const afterFlushCount = mockPostHog.events().length;
+    const afterFlushCount = mockPostHog.events.length;
     assert.ok(afterFlushCount >= 1);
 
     await client.listTools();
     await close();
     await analytics.shutdown();
 
-    const afterShutdownEvents = mockPostHog.events();
+    const afterShutdownEvents = mockPostHog.events;
     assert.ok(afterShutdownEvents.length > afterFlushCount);
     const listEvents = afterShutdownEvents.filter(event => event.event === '$mcp_tools_list');
     assert.equal(listEvents.length, 2);
@@ -717,10 +633,10 @@ test('sanitizeAnalyticsEvent redacts $mcp_error_message and $exception_list for 
   }
 
   // End-to-end check: failed directory and legacy tool calls emitting $mcp_tool_call + $exception
-  const mockPostHog = await startLocalPostHogServer();
+  const mockPostHog = await startPostHogCaptureServer();
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_error_redaction_key',
-    host: mockPostHog.host,
+    host: mockPostHog.url,
   });
   const dirServer = createDirectoryMcpServer(
     DIRECTORY_PROFILES.openai,
@@ -761,7 +677,7 @@ test('sanitizeAnalyticsEvent redacts $mcp_error_message and $exception_list for 
 
     await analytics.flush();
 
-    const dirEvents = mockPostHog.events().filter(e => e.properties.mcp_profile === 'openai');
+    const dirEvents = mockPostHog.events.filter(e => e.properties.mcp_profile === 'openai');
     const dirToolCall = dirEvents.find(e => e.event === '$mcp_tool_call');
     const dirException = dirEvents.find(e => e.event === '$exception');
     assert.ok(dirToolCall);
@@ -772,7 +688,7 @@ test('sanitizeAnalyticsEvent redacts $mcp_error_message and $exception_list for 
     const dirExList = dirException.properties.$exception_list as Array<{ value?: string }>;
     assert.equal(dirExList[0]?.value, '[redacted]');
 
-    const legacyEvents = mockPostHog.events().filter(e => e.properties.mcp_profile === 'legacy');
+    const legacyEvents = mockPostHog.events.filter(e => e.properties.mcp_profile === 'legacy');
     const legacyToolCall = legacyEvents.find(e => e.event === '$mcp_tool_call');
     const legacyException = legacyEvents.find(e => e.event === '$exception');
     assert.ok(legacyToolCall);
@@ -879,10 +795,10 @@ test('PostHog delivery errors are caught and logged without leaking API keys, to
 });
 
 test('canonical /mcp redacts private Google Docs URLs passed in context ($mcp_intent) end-to-end', async () => {
-  const mockPostHog = await startLocalPostHogServer();
+  const mockPostHog = await startPostHogCaptureServer();
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_intent_redaction_key',
-    host: mockPostHog.host,
+    host: mockPostHog.url,
   });
 
   const server = createPresscartMcpServer(
@@ -910,7 +826,7 @@ test('canonical /mcp redacts private Google Docs URLs passed in context ($mcp_in
     await analytics.flush();
 
     const toolCallEvent = mockPostHog
-      .events()
+      .events
       .find(event => event.event === '$mcp_tool_call' && event.properties.$mcp_tool_name === 'list_profiles');
     assert.ok(toolCallEvent);
     assert.equal(
@@ -1018,17 +934,16 @@ test('sanitizeAnalyticsEvent redacts Google Docs port/bare-host variants and cli
 });
 
 test('HTTP transport redacts PII in $mcp_client_user_agent and $mcp_vendor_client while preserving product identifiers', async () => {
-  const mockPostHog = await startLocalPostHogServer();
+  const mockPostHog = await startPostHogCaptureServer();
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_http_headers_key',
-    host: mockPostHog.host,
+    host: mockPostHog.url,
   });
 
   const httpApp = createHttpApp({
     host: '127.0.0.1',
     mcpServerUrl: new URL('https://mcp.presscart.test/mcp'),
     allowedOrigins: ['https://mcp.presscart.test'],
-    sessionIdleTtlMs: 60_000,
     ...TEST_PRESSCART_API_SETTINGS,
     analytics,
   });
@@ -1087,13 +1002,13 @@ test('HTTP transport redacts PII in $mcp_client_user_agent and $mcp_vendor_clien
     await analytics.flush();
 
     const toolCallEvent = mockPostHog
-      .events()
+      .events
       .find(event => event.event === '$mcp_tool_call' && event.properties.$mcp_tool_name === 'list_teams');
     assert.ok(toolCallEvent);
     assert.equal(toolCallEvent.properties.$mcp_client_user_agent, 'CustomBot/1.0 ([redacted])');
     assert.equal(toolCallEvent.properties.$mcp_vendor_client, 'ClaudeCode ([redacted])');
 
-    const serialized = JSON.stringify(mockPostHog.events());
+    const serialized = JSON.stringify(mockPostHog.events);
     assert.equal(serialized.includes('contact@customer.example'), false);
     assert.equal(serialized.includes('secret@customer.example'), false);
   } finally {
@@ -1274,10 +1189,10 @@ test('sanitizeAnalyticsEvent validates team_id, team_slug, and $groups and strip
 });
 
 test('malformed or secret-bearing team_id and team_slug never leak on canonical or directory routes even when Zod rejects', async () => {
-  const mockPostHog = await startLocalPostHogServer();
+  const mockPostHog = await startPostHogCaptureServer();
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_invalid_team_args_key',
-    host: mockPostHog.host,
+    host: mockPostHog.url,
   });
 
   const legacyServer = createPresscartMcpServer(
@@ -1331,7 +1246,7 @@ test('malformed or secret-bearing team_id and team_slug never leak on canonical 
 
     await analytics.flush();
 
-    const events = mockPostHog.events();
+    const events = mockPostHog.events;
     const toolCalls = events.filter(event => event.event === '$mcp_tool_call');
     assert.equal(toolCalls.length, 8);
 
@@ -1356,10 +1271,10 @@ test('malformed or secret-bearing team_id and team_slug never leak on canonical 
 
 test('api_token sessions ignore spoofed arguments.team_id in favor of verified authExtra.team_id', async () => {
   const victimTeamId = '99999999-9999-4999-8999-999999999999';
-  const mockPostHog = await startLocalPostHogServer();
+  const mockPostHog = await startPostHogCaptureServer();
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_api_token_spoof_key',
-    host: mockPostHog.host,
+    host: mockPostHog.url,
   });
 
   const server = createPresscartMcpServer(
@@ -1383,7 +1298,7 @@ test('api_token sessions ignore spoofed arguments.team_id in favor of verified a
     await analytics.flush();
 
     const toolCallEvent = mockPostHog
-      .events()
+      .events
       .find(
         event =>
           event.event === '$mcp_tool_call' && event.properties.$mcp_tool_name === 'list_profiles',
@@ -1403,10 +1318,10 @@ test('api_token sessions ignore spoofed arguments.team_id in favor of verified a
 
 test('OAuth sessions clear $groups.team when subsequent calls omit team_id and strip $groups on failed calls', async () => {
   const victimTeamId = '88888888-8888-4888-8888-888888888888';
-  const mockPostHog = await startLocalPostHogServer();
+  const mockPostHog = await startPostHogCaptureServer();
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_oauth_groups_key',
-    host: mockPostHog.host,
+    host: mockPostHog.url,
   });
 
   const server = createPresscartMcpServer(
@@ -1462,7 +1377,7 @@ test('OAuth sessions clear $groups.team when subsequent calls omit team_id and s
 
     await analytics.flush();
 
-    const events = mockPostHog.events();
+    const events = mockPostHog.events;
     const toolCalls = events.filter(event => event.event === '$mcp_tool_call');
     assert.equal(toolCalls.length, 4);
 
@@ -1737,10 +1652,10 @@ test('compliance check tools omit $mcp_response and request_compliance_check_rev
   }
 
   // End-to-end check through createPresscartMcpServer + local PostHog capture
-  const mockPostHog = await startLocalPostHogServer();
+  const mockPostHog = await startPostHogCaptureServer();
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_review_note_redaction_key',
-    host: mockPostHog.host,
+    host: mockPostHog.url,
   });
   const server = createPresscartMcpServer(
     { getSessionAuthInfo: () => oauthAuthInfo },
@@ -1796,7 +1711,7 @@ test('compliance check tools omit $mcp_response and request_compliance_check_rev
 
     await analytics.flush();
 
-    const toolCalls = mockPostHog.events().filter(e => e.event === '$mcp_tool_call');
+    const toolCalls = mockPostHog.events.filter(e => e.event === '$mcp_tool_call');
     const reviewEvent = toolCalls.find(
       e => e.properties.$mcp_tool_name === 'request_compliance_check_review',
     );
@@ -1844,6 +1759,7 @@ test('sanitizeAnalyticsEvent redacts $mcp_input_requests and $mcp_input_response
     timestamp: new Date().toISOString(),
     properties: {
       mcp_profile: 'legacy',
+      $mcp_input_request_methods: ['elicitation/create'],
       $mcp_input_requests: [
         {
           id: 'confirm-order',
@@ -1906,14 +1822,15 @@ test('sanitizeAnalyticsEvent redacts $mcp_input_requests and $mcp_input_response
   assert.equal('google_doc_url' in inputResponses['confirm-order'].content, false);
   assert.equal('checkout_link' in inputResponses['confirm-order'].content, false);
 
-  // Directory profiles strip $mcp_input_requests and $mcp_input_responses completely.
+  // Directory profiles strip $mcp_input_requests, $mcp_input_responses, and $mcp_input_request_methods completely.
   for (const profile of ['openai', 'claude-directory'] as const) {
     const dirSanitized = sanitizeAnalyticsEvent(baseEvent, profile);
     assert.equal('$mcp_input_requests' in dirSanitized.properties, false, profile);
     assert.equal('$mcp_input_responses' in dirSanitized.properties, false, profile);
+    assert.equal('$mcp_input_request_methods' in dirSanitized.properties, false, profile);
   }
 
-  // Fail-closed catch block deletes both properties when another property throws.
+  // Fail-closed catch block deletes all input-request properties when another property throws.
   const hostileParameters: Record<string, unknown> = {};
   Object.defineProperty(hostileParameters, 'boom', {
     enumerable: true,
@@ -1928,6 +1845,7 @@ test('sanitizeAnalyticsEvent redacts $mcp_input_requests and $mcp_input_response
     timestamp: new Date().toISOString(),
     properties: {
       $mcp_parameters: hostileParameters,
+      $mcp_input_request_methods: ['elicitation/create'],
       $mcp_input_requests: [{ secret: 'must-drop' }],
       $mcp_input_responses: { secret: 'must-drop' },
     },
@@ -1935,13 +1853,58 @@ test('sanitizeAnalyticsEvent redacts $mcp_input_requests and $mcp_input_response
   const catchSanitized = sanitizeAnalyticsEvent(catchEvent, 'legacy');
   assert.equal('$mcp_input_requests' in catchSanitized.properties, false);
   assert.equal('$mcp_input_responses' in catchSanitized.properties, false);
+  assert.equal('$mcp_input_request_methods' in catchSanitized.properties, false);
+});
+
+test('sanitizeAnalyticsEvent redacts staged_brief_google_doc_url and staged_draft_google_doc_url keys and embedded text', () => {
+  const event: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_parameters: {
+        staged_brief_google_doc_url: 'https://example.test/staged-brief-token',
+        staged_draft_google_doc_url: 'https://example.test/staged-draft-token',
+        safe_field: 'keep-me',
+      },
+      $mcp_response: {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              id: 'art-1',
+              staged_brief_google_doc_url: 'https://example.test/resp-staged-brief',
+              staged_draft_google_doc_url: 'https://example.test/resp-staged-draft',
+            }),
+          },
+        ],
+      },
+      $mcp_error_message:
+        '{"staged_brief_google_doc_url":"https://example.test/err-staged-brief","staged_draft_google_doc_url":"https://example.test/err-staged-draft"}',
+    },
+  };
+
+  const sanitized = sanitizeAnalyticsEvent(event, 'legacy');
+  const serialized = JSON.stringify(sanitized);
+  for (const leaked of [
+    'staged-brief-token',
+    'staged-draft-token',
+    'resp-staged-brief',
+    'resp-staged-draft',
+    'err-staged-brief',
+    'err-staged-draft',
+  ]) {
+    assert.equal(serialized.includes(leaked), false, `leaked ${leaked}`);
+  }
+  assert.deepEqual(sanitized.properties.$mcp_parameters, { safe_field: 'keep-me' });
 });
 
 test('instrumentPresscartMcpServer identifies MCP v2 extra.http.authInfo and edgeMode flushes immediately', async () => {
-  const mockPostHog = await startLocalPostHogServer();
+  const mockPostHog = await startPostHogCaptureServer();
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_v2_edge_key',
-    host: mockPostHog.host,
+    host: mockPostHog.url,
     serverBuild: 'sha-v2-edge',
     edgeMode: true,
   });
@@ -2004,7 +1967,7 @@ test('instrumentPresscartMcpServer identifies MCP v2 extra.http.authInfo and edg
     await analytics.flush();
 
     const toolCallEvent = mockPostHog
-      .events()
+      .events
       .find(event => event.event === '$mcp_tool_call' && event.properties.$mcp_tool_name === 'ping_team');
     assert.ok(toolCallEvent);
     assert.equal(toolCallEvent.distinct_id, 'user-oauth-1');
@@ -2013,6 +1976,47 @@ test('instrumentPresscartMcpServer identifies MCP v2 extra.http.authInfo and edg
     assert.equal(toolCallEvent.properties.team_slug, 'acme');
     assert.deepEqual(toolCallEvent.properties.$groups, { team: TEAM_ID });
     assert.equal(toolCallEvent.properties.$mcp_server_build, 'sha-v2-edge');
+  } finally {
+    await analytics.shutdown();
+    await mockPostHog.close();
+  }
+});
+
+test('createPostHogMcpClient in edgeMode defers shared PostHog creation until accessed and works with waitForEvents', async () => {
+  const mockPostHog = await startPostHogCaptureServer();
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_edge_lazy_key',
+    host: mockPostHog.url,
+    edgeMode: true,
+  });
+
+  try {
+    // `posthog` is exposed as a lazy getter so edgeMode never allocates an unused shared client.
+    const descriptor = Object.getOwnPropertyDescriptor(analytics, 'posthog');
+    assert.equal(typeof descriptor?.get, 'function');
+
+    // Flushing and shutting down an unused edgeMode client sends zero requests.
+    await analytics.flush();
+    assert.equal(mockPostHog.requests.length, 0);
+
+    const server = new McpServer({ name: 'presscart-edge-lazy-test', version: '1.0.0' });
+    server.registerTool(
+      'edge_ping',
+      { description: 'Ping for edgeMode test' },
+      async () => ({ content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] }),
+    );
+    const handle = instrumentPresscartMcpServer(server, analytics, { profile: 'legacy' });
+    const { client, close } = await connectInMemoryClient(server);
+    try {
+      await client.callTool({ name: 'edge_ping', arguments: {} });
+      await handle.flush();
+      const captured = await mockPostHog.waitForEvents(1);
+      assert.ok(
+        captured.some(event => event.event === '$mcp_tool_call' && event.properties.$mcp_tool_name === 'edge_ping'),
+      );
+    } finally {
+      await close();
+    }
   } finally {
     await analytics.shutdown();
     await mockPostHog.close();
