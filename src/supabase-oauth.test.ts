@@ -176,3 +176,48 @@ test('caches verified tokens within TTL, strictly enforces exp, and shares one J
     await closeServer(server);
   }
 });
+
+test('extracts boolean has_publisher_team claim into auth.extra and omits non-boolean or missing values', async () => {
+  const verifier = new SupabaseOAuthVerifier({
+    issuerUrl: issuer,
+    audiences: [canonical],
+    resource: canonical,
+  });
+
+  const trueAuth = await verifier.verifyAccessToken(
+    await jwks.sign(canonical.href, { has_publisher_team: true }),
+  );
+  assert.equal(trueAuth.extra?.has_publisher_team, true);
+
+  const falseAuth = await verifier.verifyAccessToken(
+    await jwks.sign(canonical.href, { has_publisher_team: false }),
+  );
+  assert.equal(falseAuth.extra?.has_publisher_team, false);
+
+  const omittedAuth = await verifier.verifyAccessToken(await jwks.sign(canonical.href));
+  assert.equal(omittedAuth.extra?.has_publisher_team, undefined);
+
+  for (const nonBoolean of ['true', 'false', 1, 0, null]) {
+    const auth = await verifier.verifyAccessToken(
+      await jwks.sign(canonical.href, { has_publisher_team: nonBoolean }),
+    );
+    assert.equal(
+      auth.extra?.has_publisher_team,
+      undefined,
+      `non-boolean ${JSON.stringify(nonBoolean)} should resolve to undefined`,
+    );
+  }
+});
+
+test('ignores user_metadata.has_publisher_team when top-level has_publisher_team claim is absent', async () => {
+  const verifier = new SupabaseOAuthVerifier({
+    issuerUrl: issuer,
+    audiences: [canonical],
+    resource: canonical,
+  });
+
+  const auth = await verifier.verifyAccessToken(
+    await jwks.sign(canonical.href, { user_metadata: { has_publisher_team: true } }),
+  );
+  assert.equal(auth.extra?.has_publisher_team, undefined);
+});

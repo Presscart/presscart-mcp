@@ -10,6 +10,7 @@ delete process.env.PRESSCART_APP_URL;
 
 const { createHttpApp } = await import('./http-app.js');
 const { DIRECTORY_PROFILES, STAGE_A_TOOLS } = await import('./directory/policy.js');
+const { LEGACY_TOOL_COUNT } = await import('./legacy-tools.fixtures.js');
 const {
   apiJson,
   initializeRequest,
@@ -93,7 +94,7 @@ test('each route lists only its own tool surface', async () => {
   const claude = await initializeSession(base, '/mcp/claude-directory', tokenHeader);
 
   assert.equal(STAGE_A.length, 10);
-  assert.equal((await listToolNames(base, '/mcp', legacy)).length, 79);
+  assert.equal((await listToolNames(base, '/mcp', legacy)).length, LEGACY_TOOL_COUNT);
   assert.deepEqual(await listToolNames(base, '/mcp/openai', openai), STAGE_A);
   assert.deepEqual(await listToolNames(base, '/mcp/claude-directory', claude), STAGE_A);
   assert.equal(httpApp.sessions.get(legacy)?.profile, 'legacy');
@@ -133,7 +134,7 @@ test('a session cannot be driven through another route in any direction', async 
   }
 
   assert.equal(httpApp.sessions.size, 3);
-  assert.equal((await listToolNames(base, '/mcp', sessions['/mcp'])).length, 79);
+  assert.equal((await listToolNames(base, '/mcp', sessions['/mcp'])).length, LEGACY_TOOL_COUNT);
   assert.deepEqual(await listToolNames(base, '/mcp/openai', sessions['/mcp/openai']), STAGE_A);
 });
 
@@ -191,7 +192,7 @@ test('no header, query parameter, user agent, or body field changes the session 
   const legacySession = legacy.headers.get('mcp-session-id');
   assert.ok(legacySession);
   assert.equal(httpApp.sessions.get(legacySession)?.profile, 'legacy');
-  assert.equal((await listToolNames(base, '/mcp', legacySession)).length, 79);
+  assert.equal((await listToolNames(base, '/mcp', legacySession)).length, LEGACY_TOOL_COUNT);
 });
 
 test('directory tools run through HTTP and excluded tools never reach the API', async () => {
@@ -416,7 +417,7 @@ test('legacy /mcp with OAuth rejects a session reused with a different grant', a
   assert.match(message, IDENTITY_MISMATCH);
   assert.equal(
     (await listToolNames(base, '/mcp', sessionId, { authorization: 'Bearer canonical-aud' })).length,
-    79,
+    LEGACY_TOOL_COUNT,
   );
 });
 

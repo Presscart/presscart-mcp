@@ -1534,3 +1534,282 @@ test('analytics.shutdown bounds shutdown timeout by default and honors explicit 
     );
   }
 });
+
+test('sanitizeAnalyticsEvent redacts notes, publisher_notes, original_text, and escaped quotes inside non-JSON note strings', () => {
+  const phone = '+1 (415) 555-0199';
+  const noteWithPii = `Please call me at ${phone} about citation 1`;
+  const escapedQuoteComplete = `Log prefix {"note":"She said \\"call ${phone}\\" now"} trailing`;
+  const escapedQuoteTruncated = `Log prefix {"publisher_notes":"She said \\"call ${phone}\\" cut off`;
+  const paramWithEscapedQuote = `{"note":"She said \\"call ${phone}\\" now"}`;
+  const articlePayload = {
+    state: 'failed',
+    review_request: {
+      status: 'waiting',
+      issue_ids: ['issue-1'],
+      note: noteWithPii,
+      review_notes: `Follow up at ${phone}`,
+    },
+    notes: `Extra notes ${phone}`,
+    publisher_notes: `Publisher private note ${phone}`,
+    writing_issues: [
+      {
+        id: 'writing-1',
+        original_text: 'Embargoed draft paragraph quoting Jane Doe',
+      },
+    ],
+  };
+
+  const event: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_tool_name: 'get_article',
+      $mcp_parameters: {
+        team_slug: 'acme',
+        article_id: ARTICLE_ID,
+        note: noteWithPii,
+        publisher_notes: `Publisher param ${phone}`,
+        original_text: 'Secret draft excerpt in params',
+        raw_fragment: paramWithEscapedQuote,
+      },
+      $mcp_response: {
+        content: [
+          { type: 'text', text: JSON.stringify(articlePayload) },
+          {
+            type: 'text',
+            text: `Non-JSON log fragment "note": "${noteWithPii}", "notes": "Call ${phone}", "review_notes": "Dial ${phone}", "publisher_notes": "Ping ${phone}"`,
+          },
+          { type: 'text', text: escapedQuoteComplete },
+          { type: 'text', text: escapedQuoteTruncated },
+        ],
+        structuredContent: articlePayload,
+      },
+    },
+  };
+
+  const sanitized = sanitizeAnalyticsEvent(event, 'legacy');
+  const serialized = JSON.stringify(sanitized);
+  assert.equal(serialized.includes(phone), false);
+  assert.equal(serialized.includes('555-0199'), false);
+  assert.equal(serialized.includes('citation 1'), false);
+  assert.equal(serialized.includes('Embargoed draft paragraph'), false);
+  assert.equal(serialized.includes('Secret draft excerpt'), false);
+  assert.equal(serialized.includes('Publisher private note'), false);
+
+  const params = sanitized.properties.$mcp_parameters as Record<string, unknown>;
+  assert.equal('note' in params, false);
+  assert.equal('publisher_notes' in params, false);
+  assert.equal('original_text' in params, false);
+  assert.equal(params.team_slug, 'acme');
+  assert.equal(params.raw_fragment, '{"note":"[redacted]"}');
+
+  const response = sanitized.properties.$mcp_response as {
+    content: Array<{ type: string; text: string }>;
+    structuredContent: {
+      state: string;
+      review_request: Record<string, unknown>;
+      writing_issues: Array<Record<string, unknown>>;
+    };
+  };
+  assert.equal('note' in response.structuredContent.review_request, false);
+  assert.equal('review_notes' in response.structuredContent.review_request, false);
+  assert.equal('notes' in response.structuredContent, false);
+  assert.equal('publisher_notes' in response.structuredContent, false);
+  assert.equal('original_text' in (response.structuredContent.writing_issues[0] ?? {}), false);
+  assert.deepEqual(response.structuredContent, {
+    state: 'failed',
+    review_request: { status: 'waiting', issue_ids: ['issue-1'] },
+    writing_issues: [{ id: 'writing-1' }],
+  });
+  assert.deepEqual(JSON.parse(response.content[0]?.text ?? '{}'), {
+    state: 'failed',
+    review_request: { status: 'waiting', issue_ids: ['issue-1'] },
+    writing_issues: [{ id: 'writing-1' }],
+  });
+  assert.equal(
+    response.content[1]?.text,
+    'Non-JSON log fragment "note":"[redacted]", "notes":"[redacted]", "review_notes":"[redacted]", "publisher_notes":"[redacted]"',
+  );
+  assert.equal(response.content[2]?.text, 'Log prefix {"note":"[redacted]"} trailing');
+  assert.equal(response.content[3]?.text, 'Log prefix {"publisher_notes":"[redacted]"');
+});
+
+test('compliance check tools omit $mcp_response and request_compliance_check_review omits $mcp_intent', async () => {
+  const phone = '+1 (415) 555-0199';
+  const noteWithPii = `Please call me at ${phone} about citation 1`;
+  const privateIntent = `Escalate compliance review for Jane Doe at ${phone}`;
+  const compliancePayload = {
+    state: 'failed',
+    review_request: {
+      status: 'waiting',
+      issue_ids: ['issue-1'],
+      note: noteWithPii,
+    },
+    publisher_notes: `Private publisher guidance ${phone}`,
+    writing_issues: [
+      {
+        id: 'writing-1',
+        original_text: 'Confidential M&A draft quote from CEO',
+      },
+    ],
+  };
+
+  // Unit checks for all three compliance check tools on legacy profile.
+  const reviewUnitEvent: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_tool_name: 'request_compliance_check_review',
+      $mcp_intent: privateIntent,
+      $mcp_parameters: {
+        team_slug: 'acme',
+        article_id: ARTICLE_ID,
+        issue_ids: ['issue-1'],
+        note: noteWithPii,
+      },
+      $mcp_response: {
+        content: [{ type: 'text', text: JSON.stringify(compliancePayload) }],
+        structuredContent: compliancePayload,
+      },
+      $mcp_error_message: 'Review failed for victim@example.com with token pc_live_abc123',
+    },
+  };
+  const sanitizedReview = sanitizeAnalyticsEvent(reviewUnitEvent, 'legacy');
+  assert.equal('$mcp_response' in sanitizedReview.properties, false);
+  assert.equal('$mcp_intent' in sanitizedReview.properties, false);
+  assert.equal(
+    sanitizedReview.properties.$mcp_error_message,
+    'Review failed for [redacted] with token [redacted]',
+  );
+  const reviewParams = sanitizedReview.properties.$mcp_parameters as Record<string, unknown>;
+  assert.equal('note' in reviewParams, false);
+  assert.deepEqual(reviewParams.issue_ids, ['issue-1']);
+
+  for (const toolName of ['get_article_compliance_check', 'start_article_compliance_check'] as const) {
+    const unitEvent: AnalyticsCaptureEvent = {
+      type: 'capture',
+      event: '$mcp_tool_call',
+      distinct_id: 'user-1',
+      timestamp: new Date().toISOString(),
+      properties: {
+        $mcp_tool_name: toolName,
+        $mcp_intent: 'Check compliance status',
+        $mcp_response: {
+          content: [{ type: 'text', text: JSON.stringify(compliancePayload) }],
+          structuredContent: compliancePayload,
+        },
+        $mcp_error_message: 'Check error for victim@example.com',
+      },
+    };
+    const sanitized = sanitizeAnalyticsEvent(unitEvent, 'legacy');
+    assert.equal('$mcp_response' in sanitized.properties, false, `${toolName} must omit $mcp_response`);
+    assert.equal(sanitized.properties.$mcp_intent, 'Check compliance status', toolName);
+    assert.equal(sanitized.properties.$mcp_error_message, 'Check error for [redacted]', toolName);
+    const serialized = JSON.stringify(sanitized);
+    assert.equal(serialized.includes('Private publisher guidance'), false, toolName);
+    assert.equal(serialized.includes('Confidential M&A draft quote'), false, toolName);
+  }
+
+  // End-to-end check through createPresscartMcpServer + local PostHog capture
+  const mockPostHog = await startLocalPostHogServer();
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_review_note_redaction_key',
+    host: mockPostHog.host,
+  });
+  const server = createPresscartMcpServer(
+    { getSessionAuthInfo: () => oauthAuthInfo },
+    analytics,
+  );
+  const { client, close } = await connectInMemoryClient(server);
+
+  try {
+    await withPresscartApiStub(
+      url => {
+        if (url.pathname === `/teams/acme/articles/${ARTICLE_ID}/compliance-check/review-requests`) {
+          return jsonResponse(compliancePayload);
+        }
+        if (url.pathname === `/teams/acme/articles/${ARTICLE_ID}/compliance-check`) {
+          return jsonResponse(compliancePayload);
+        }
+        return jsonResponse({ error: 'unexpected' }, 404);
+      },
+      async () => {
+        const reviewResult = await client.callTool({
+          name: 'request_compliance_check_review',
+          arguments: {
+            team_slug: 'acme',
+            article_id: ARTICLE_ID,
+            issue_ids: ['issue-1'],
+            note: noteWithPii,
+            context: privateIntent,
+          },
+        });
+        assert.equal(reviewResult.isError, undefined);
+
+        const getResult = await client.callTool({
+          name: 'get_article_compliance_check',
+          arguments: {
+            team_slug: 'acme',
+            article_id: ARTICLE_ID,
+            context: 'Poll compliance check',
+          },
+        });
+        assert.equal(getResult.isError, undefined);
+
+        const startResult = await client.callTool({
+          name: 'start_article_compliance_check',
+          arguments: {
+            team_slug: 'acme',
+            article_id: ARTICLE_ID,
+            context: 'Start compliance check',
+          },
+        });
+        assert.equal(startResult.isError, undefined);
+      },
+    );
+
+    await analytics.flush();
+
+    const toolCalls = mockPostHog.events().filter(e => e.event === '$mcp_tool_call');
+    const reviewEvent = toolCalls.find(
+      e => e.properties.$mcp_tool_name === 'request_compliance_check_review',
+    );
+    const getEvent = toolCalls.find(
+      e => e.properties.$mcp_tool_name === 'get_article_compliance_check',
+    );
+    const startEvent = toolCalls.find(
+      e => e.properties.$mcp_tool_name === 'start_article_compliance_check',
+    );
+    assert.ok(reviewEvent);
+    assert.ok(getEvent);
+    assert.ok(startEvent);
+
+    assert.equal('$mcp_response' in reviewEvent.properties, false);
+    assert.equal('$mcp_intent' in reviewEvent.properties, false);
+    assert.equal('$mcp_response' in getEvent.properties, false);
+    assert.equal('$mcp_response' in startEvent.properties, false);
+
+    const reviewParamsSerialized = JSON.stringify(reviewEvent.properties.$mcp_parameters);
+    assert.equal(reviewParamsSerialized.includes('"note"'), false);
+
+    for (const captured of [reviewEvent, getEvent, startEvent]) {
+      const serialized = JSON.stringify(captured);
+      assert.equal(serialized.includes(phone), false);
+      assert.equal(serialized.includes('555-0199'), false);
+      assert.equal(serialized.includes('Jane Doe'), false);
+      assert.equal(serialized.includes('citation 1'), false);
+      assert.equal(serialized.includes('publisher_notes'), false);
+      assert.equal(serialized.includes('Private publisher guidance'), false);
+      assert.equal(serialized.includes('original_text'), false);
+      assert.equal(serialized.includes('Confidential M&A draft quote'), false);
+    }
+  } finally {
+    await close();
+    await analytics.shutdown();
+    await mockPostHog.close();
+  }
+});

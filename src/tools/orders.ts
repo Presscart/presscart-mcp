@@ -11,9 +11,10 @@ import {
 import { CONTROL_CHAR_PATTERN, getPresscartAppUrl } from '../utils/article-urls.js';
 import { isRecord } from '../utils/is-record.js';
 import { normalizePriceFields } from '../utils/price-fields.js';
+import { appendQueryFilters } from '../utils/query-filters.js';
 import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import { jsonResult } from '../utils/tool-result.js';
-import { teamRoute } from '../utils/team-routes.js';
+import { teamIdRoute, teamRoute } from '../utils/team-routes.js';
 import { encodePathSegment } from '../utils/url-segments.js';
 import { additiveWriteTool, readOnlyTool } from './metadata.js';
 import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
@@ -224,7 +225,7 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Get Team Credits',
       description:
-        'Check a team\'s available Presscart credit balance, held credits, promotional credits and expiration, and net balance before placing orders with create_order or checking whether Team Credits will auto-apply. Call list_teams first if team_slug is unknown.',
+        "Check a team's available Presscart credit balance, held credits, promotional credits and expiration, and net balance before placing orders with create_order or checking whether Team Credits will auto-apply. Use list_credit_transactions to inspect credit ledger history and get_team_funding to inspect credit funding options and packs. Call list_teams first if team_slug is unknown.",
       inputSchema: {
         team_slug: teamSlugSchema,
       },
@@ -302,6 +303,130 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
       );
       return jsonResult(sanitizeSensitiveFields(normalizePriceFields(response)));
     }
+  );
+
+  server.registerTool(
+    'list_credit_transactions',
+    {
+      title: 'List Credit Transactions',
+      description:
+        'List credit ledger transactions (credits, debits, refunds, promotional grants, and order spends with order_reference_number) for a Presscart team. Requires team_id (call list_teams first to get the team UUID). Supported sort_by values: created_at, amount, type. Use get_team_credits for the current available balance summary.',
+      inputSchema: {
+        team_id: z.string().uuid().describe('Required team UUID from list_teams.'),
+        ...paginationSchema,
+        ...sortSchema,
+        type: z
+          .enum(['CREDIT', 'DEBIT'])
+          .optional()
+          .describe('Filter by transaction direction: CREDIT or DEBIT.'),
+        reason: z.string().trim().min(1).optional().describe('Filter by transaction reason.'),
+        entity_type: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('Filter by linked entity type, such as order or credits.'),
+        entity_id: z.string().uuid().optional().describe('Filter by linked entity UUID.'),
+      },
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'credits.read');
+      const api = createPresscartApiClient(extra, options);
+      const query = appendQueryFilters(
+        {
+          limit: input.limit,
+          page: input.page,
+          sort_by: input.sort_by,
+          order_by: input.order_by,
+        },
+        {
+          type: input.type,
+          reason: input.reason,
+          entity_type: input.entity_type,
+          entity_id: input.entity_id,
+        }
+      );
+      const response = await api.get(teamIdRoute(input.team_id, '/credits'), query);
+      return jsonResult(sanitizeSensitiveFields(response));
+    }
+  );
+
+  server.registerTool(
+    'get_team_funding',
+    {
+      title: 'Get Team Funding',
+      description:
+        "Inspect a team's credit funding options: whether funding is enabled, min/max amounts, preset amounts, available credit packs with bonus/processing fee/total, first-funding match offer eligibility, processing purchases, and processing order holds. Read-only; funding purchases are completed in the Presscart web app. Call list_teams first if team_slug is unknown.",
+      inputSchema: {
+        team_slug: teamSlugSchema,
+      },
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'credits.read');
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.get(teamRoute(input.team_slug, '/funding'));
+      return jsonResult(sanitizeSensitiveFields(response));
+    }
+  );
+
+  server.registerTool(
+    'list_pending_swaps',
+    {
+      title: 'List Pending Swaps',
+      description:
+        "List publication swaps on a profile's orders that are awaiting client payment, newest first. Payment links are intentionally omitted; direct the user to pay from the order page in the Presscart web app (or inspect the order with get_order). Call list_teams and list_profiles first if team_slug or profile_id is unknown.",
+      inputSchema: {
+        team_slug: teamSlugSchema,
+        profile_id: z.string().uuid(),
+      },
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'orders.lists');
+      const api = createPresscartApiClient(extra, options);
+      const profileId = encodePathSegment(resolveProfileId(input.profile_id), 'profile_id');
+      const response = await api.get(
+        teamRoute(input.team_slug, `/profiles/${profileId}/pending-swaps`)
+      );
+      return jsonResult(projectPendingSwapRecords(response));
+    }
+  );
+}
+
+const PENDING_SWAP_ALLOWED_FIELDS = new Set([
+  'id',
+  'order_id',
+  'order_item_id',
+  'from_name',
+  'to_name',
+  'from_logo',
+  'to_logo',
+  'total',
+  'created_at',
+]);
+
+function projectSinglePendingSwap(record: unknown): unknown {
+  if (!isRecord(record)) {
+    return sanitizeSensitiveFields(record, { stripPaymentUrl: true });
+  }
+  const projected: Record<string, unknown> = {};
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    if (key === '__proto__' || !PENDING_SWAP_ALLOWED_FIELDS.has(key)) continue;
+    projected[key] = record[key];
+  }
+  return projected;
+}
+
+function projectPendingSwapRecords(value: unknown): unknown {
+  if (!isRecord(value) || !Array.isArray(value.records)) {
+    return sanitizeSensitiveFields(value, { stripPaymentUrl: true });
+  }
+  return sanitizeSensitiveFields(
+    { records: value.records.map(projectSinglePendingSwap) },
+    { stripPaymentUrl: true }
   );
 }
 

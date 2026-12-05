@@ -9,12 +9,14 @@ import {
   getRegisteredTool,
   isRecord,
   jsonResponse,
+  oauthExtra,
   toolArrayOutput,
   toolOutput,
   withStubbedFetch,
 } from './tool-test.fixtures.js';
 
 process.env.PRESSCART_API_URL = 'https://api.presscart.test';
+process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 delete process.env.PRESSCART_APP_URL;
 
 const { isCheckoutPaymentDue, registerOrderTools } = await import('./orders.js');
@@ -29,6 +31,8 @@ const ids = {
   addOnProductId: '1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f',
   nicheId: '2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d',
   approvalId: '3b4c5d6e-7f8a-4b9c-8d0e-2f3a4b5c6d7e',
+  teamId: '4c5d6e7f-8a9b-4c0d-9e1f-3a4b5c6d7e8f',
+  entityId: '5d6e7f8a-9b0c-4d1e-8f2a-4b5c6d7e8f9a',
 };
 
 const checkoutLink = 'https://app.presscart.com/orders/checkout/ABC123';
@@ -863,6 +867,8 @@ test('get_team_credits fetches balanceSummarySchema wire shape and strips sensit
     async calls => {
       const tool = getTool('get_team_credits');
       assert.equal(tool.config.annotations.readOnlyHint, true);
+      assert.match(tool.config.description, /list_credit_transactions/);
+      assert.match(tool.config.description, /get_team_funding/);
 
       const result = await tool.handler(
         z.object(tool.config.inputSchema).parse({ team_slug: 'raintech' }),
@@ -976,6 +982,343 @@ test('list_profile_order_items forwards filters, handles top-level array wire sh
         currency: 'USD',
         is_default_price: true,
       });
+    }
+  );
+});
+
+test('list_credit_transactions routes with required team_id over OAuth, maps filters[...], and sanitizes sensitive fields', async () => {
+  const safeTransaction = {
+    transaction_id: '7f8a9b0c-1d2e-4f3a-8b4c-5d6e7f8a9b0c',
+    type: 'DEBIT',
+    amount: 500,
+    credit_type: 'FUNDED_CASH',
+    entity: 'order',
+    entity_id: ids.entityId,
+    order_reference_number: 'NXT0D6VV',
+    legs: [{ credit_type: 'FUNDED_CASH', direction: 'DEBIT', amount: 500 }],
+    created_at: '2026-12-01T12:00:00.000Z',
+    deleted_at: null,
+  };
+  const creditPagination = {
+    total_records: 1,
+    total_pages: 1,
+    current_page: 2,
+    next_page: null,
+    previous_page: 1,
+  };
+
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        records: [
+          {
+            ...safeTransaction,
+            stripe_payment_intent_id: 'pi_secret',
+            billing_email: 'billing@example.com',
+            receipt_url: 'https://receipt.example.com/1',
+            metadata: { internal: true },
+          },
+        ],
+        ...creditPagination,
+      }),
+    async calls => {
+      const tool = getTool('list_credit_transactions');
+      assert.equal(tool.config.annotations.readOnlyHint, true);
+      assert.match(tool.config.description, /Requires team_id/i);
+      assert.match(tool.config.description, /list_teams/);
+      assert.match(tool.config.description, /created_at, amount, type/);
+
+      const schema = z.object(tool.config.inputSchema);
+      const parsedExplicit = schema.parse({
+        team_id: ids.teamId,
+        limit: 20,
+        page: 2,
+        sort_by: 'created_at',
+        order_by: 'desc',
+        type: 'DEBIT',
+        reason: '  order_checkout  ',
+        entity_type: '  order  ',
+        entity_id: ids.entityId,
+      });
+      const explicitResult = await tool.handler(parsedExplicit, oauthExtra());
+
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.method, 'GET');
+      assert.equal(calls[0]?.url.pathname, `/teams/${ids.teamId}/credits`);
+      assert.equal(calls[0]?.headers.get('authorization'), 'Bearer internal-token-placeholder');
+      assert.equal(calls[0]?.headers.get('x-presscart-oauth-grant-id'), 'grant-1');
+      assert.equal(calls[0]?.url.searchParams.get('limit'), '20');
+      assert.equal(calls[0]?.url.searchParams.get('page'), '2');
+      assert.equal(calls[0]?.url.searchParams.get('sort_by'), 'created_at');
+      assert.equal(calls[0]?.url.searchParams.get('order_by'), 'desc');
+      assert.equal(calls[0]?.url.searchParams.get('filters[type]'), 'DEBIT');
+      assert.equal(calls[0]?.url.searchParams.get('filters[reason]'), 'order_checkout');
+      assert.equal(calls[0]?.url.searchParams.get('filters[entity_type]'), 'order');
+      assert.equal(calls[0]?.url.searchParams.get('filters[entity_id]'), ids.entityId);
+      assert.equal(calls[0]?.url.searchParams.has('team_id'), false);
+      assert.equal(calls[0]?.url.searchParams.has('type'), false);
+      assert.equal(calls[0]?.url.searchParams.has('reason'), false);
+      assert.equal(calls[0]?.url.searchParams.has('entity_type'), false);
+      assert.equal(calls[0]?.url.searchParams.has('entity_id'), false);
+
+      const output = toolOutput(explicitResult);
+      const keys = collectKeys(output);
+      for (const forbidden of [
+        'stripe_payment_intent_id',
+        'billing_email',
+        'receipt_url',
+        'metadata',
+      ]) {
+        assert.equal(keys.has(forbidden), false, `${forbidden} should be stripped`);
+      }
+      assert.deepEqual(output, {
+        records: [safeTransaction],
+        ...creditPagination,
+      });
+
+      // Minimal call with only required team_id omits optional pagination/sort/filter params
+      const parsedMinimal = schema.parse({ team_id: ids.teamId, type: 'CREDIT' });
+      await tool.handler(parsedMinimal, oauthExtra());
+
+      assert.equal(calls.length, 2);
+      assert.equal(calls[1]?.method, 'GET');
+      assert.equal(calls[1]?.url.pathname, `/teams/${ids.teamId}/credits`);
+      assert.equal(calls[1]?.url.searchParams.get('filters[type]'), 'CREDIT');
+      assert.equal(calls[1]?.url.searchParams.has('limit'), false);
+      assert.equal(calls[1]?.url.searchParams.has('page'), false);
+      assert.equal(calls[1]?.url.searchParams.has('sort_by'), false);
+      assert.equal(calls[1]?.url.searchParams.has('order_by'), false);
+    }
+  );
+});
+
+test('list_credit_transactions validates schema inputs and requires team_id', () => {
+  const schema = z.object(getTool('list_credit_transactions').config.inputSchema);
+  assert.equal(schema.safeParse({}).success, false);
+  assert.equal(schema.safeParse({ type: 'CREDIT' }).success, false);
+  assert.equal(schema.safeParse({ team_id: 'not-a-uuid' }).success, false);
+  assert.equal(schema.safeParse({ team_id: ids.teamId }).success, true);
+  assert.equal(schema.safeParse({ team_id: ids.teamId, entity_id: 'not-a-uuid' }).success, false);
+  assert.equal(schema.safeParse({ team_id: ids.teamId, type: 'CREDIT' }).success, true);
+  assert.equal(schema.safeParse({ team_id: ids.teamId, type: 'DEBIT' }).success, true);
+  assert.equal(schema.safeParse({ team_id: ids.teamId, type: 'REFUND' }).success, false);
+  assert.equal(schema.safeParse({ team_id: ids.teamId, type: 'credit' }).success, false);
+  assert.equal(schema.safeParse({ team_id: ids.teamId, reason: '   ' }).success, false);
+  assert.equal(schema.safeParse({ team_id: ids.teamId, entity_type: '' }).success, false);
+});
+
+test('get_team_funding fetches team funding options over OAuth and strips sensitive fields', async () => {
+  const safeFunding = {
+    funding_enabled: true,
+    currency: 'USD',
+    min_amount: 500,
+    max_amount: 50000,
+    preset_amounts: [1000, 2500, 5000],
+    processing_fee_percent: 3,
+    packs: [
+      {
+        key: 'growth_2500',
+        name: 'Growth Pack',
+        amount: 2500,
+        bonus_percent: 10,
+        bonus_amount: 250,
+        processing_fee: 75,
+        total: 2575,
+        match_amount: 500,
+      },
+    ],
+    offer: {
+      eligible: true,
+      reason: null,
+      offer: {
+        fund_amount: 2500,
+        match_amount: 500,
+        cap: 1000,
+        match_percent: 20,
+        promotional_expiry_days: 90,
+      },
+    },
+    processing_purchases: [],
+    processing_order_holds: [],
+  };
+
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        ...safeFunding,
+        stripe_customer_id: 'cus_secret',
+        payment_intent_id: 'pi_secret',
+        checkout_url: 'https://checkout.stripe.example/session',
+        billing_email: 'billing@example.com',
+        client_secret: 'pi_secret_value',
+      }),
+    async calls => {
+      const tool = getTool('get_team_funding');
+      assert.equal(tool.config.annotations.readOnlyHint, true);
+
+      const schema = z.object(tool.config.inputSchema);
+      assert.equal(schema.safeParse({ team_slug: '' }).success, false);
+      assert.equal(schema.safeParse({ team_slug: '../admin' }).success, false);
+
+      const result = await tool.handler(schema.parse({ team_slug: 'raintech' }), oauthExtra());
+
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.method, 'GET');
+      assert.equal(calls[0]?.url.pathname, '/teams/raintech/funding');
+      assert.equal(calls[0]?.headers.get('authorization'), 'Bearer internal-token-placeholder');
+      assert.equal(calls[0]?.headers.get('x-presscart-oauth-grant-id'), 'grant-1');
+
+      const output = toolOutput(result);
+      assert.deepEqual(output, safeFunding);
+    }
+  );
+});
+
+test('list_pending_swaps fetches profile pending swaps over OAuth, allowlists record fields and strips payment_token/payment_url/links, while get_order preserves swaps[].payment_url and strips payment_token', async () => {
+  const safeSwap = {
+    id: 'swap-1',
+    order_id: ids.orderId,
+    order_item_id: '8a9b0c1d-2e3f-4a5b-8c6d-7e8f9a0b1c2d',
+    from_name: 'Old Publication',
+    to_name: 'Tech Digest',
+    from_logo: 'https://cdn.example.com/old-pub.png',
+    to_logo: 'https://cdn.example.com/tech-digest.png',
+    total: 400,
+    created_at: '2026-12-01T12:00:00.000Z',
+  };
+
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        payment_token: 'tok_envelope_secret',
+        unexpected_envelope_field: 'should_be_omitted',
+        records: [
+          {
+            ...safeSwap,
+            payment_token: 'tok_secret_swap',
+            swap_payment_token: 'tok_nested_swap',
+            payment_url: 'https://checkout.presscart.com/swap/secret',
+            paymentUrl: 'https://checkout.presscart.com/swap/secret-camel',
+            'payment-url': 'https://checkout.presscart.com/swap/secret-kebab',
+            payment_link: 'https://checkout.example/swap-1',
+            checkout_link: 'https://app.presscart.test/orders/checkout/NXT0D6VV',
+            checkout_url: 'https://checkout.stripe.example/swap-1',
+            payment_intent_id: 'pi_swap_secret',
+            stripe_price_id: 'price_swap_secret',
+            guest_email: 'guest@example.com',
+            client_secret: 'pi_swap_client_secret',
+            extra_unallowlisted_href: 'https://checkout.example/unallowlisted-swap',
+          },
+        ],
+      }),
+    async calls => {
+      const tool = getTool('list_pending_swaps');
+      assert.equal(tool.config.annotations.readOnlyHint, true);
+
+      const schema = z.object(tool.config.inputSchema);
+      assert.equal(
+        schema.safeParse({ team_slug: 'raintech', profile_id: 'not-a-uuid' }).success,
+        false
+      );
+      assert.equal(
+        schema.safeParse({ team_slug: '../bad', profile_id: ids.profileId }).success,
+        false
+      );
+
+      const result = await tool.handler(
+        schema.parse({ team_slug: 'raintech', profile_id: ids.profileId }),
+        oauthExtra()
+      );
+
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.method, 'GET');
+      assert.equal(
+        calls[0]?.url.pathname,
+        `/teams/raintech/profiles/${ids.profileId}/pending-swaps`
+      );
+      assert.equal(calls[0]?.headers.get('authorization'), 'Bearer internal-token-placeholder');
+      assert.equal(calls[0]?.headers.get('x-presscart-oauth-grant-id'), 'grant-1');
+
+      const output = toolOutput(result);
+      const rawContentText = result.content[0]?.text ?? '';
+      const structuredText = JSON.stringify(result.structuredContent);
+      const keys = collectKeys(output);
+      const structuredKeys = collectKeys(result.structuredContent);
+      for (const forbidden of [
+        'payment_token',
+        'swap_payment_token',
+        'payment_url',
+        'paymentUrl',
+        'payment-url',
+        'payment_link',
+        'checkout_link',
+        'checkout_url',
+        'payment_intent_id',
+        'stripe_price_id',
+        'guest_email',
+        'client_secret',
+        'extra_unallowlisted_href',
+        'unexpected_envelope_field',
+      ]) {
+        assert.equal(keys.has(forbidden), false, `${forbidden} should not reach content`);
+        assert.equal(
+          structuredKeys.has(forbidden),
+          false,
+          `${forbidden} should not reach structuredContent`
+        );
+      }
+      for (const secretValue of [
+        'tok_secret_swap',
+        'tok_nested_swap',
+        'tok_envelope_secret',
+        'https://checkout.presscart.com/swap/secret',
+        'https://checkout.example/swap-1',
+        'https://app.presscart.test/orders/checkout/NXT0D6VV',
+        'https://checkout.example/unallowlisted-swap',
+      ]) {
+        assert.equal(rawContentText.includes(secretValue), false, `content leaked ${secretValue}`);
+        assert.equal(
+          structuredText.includes(secretValue),
+          false,
+          `structuredContent leaked ${secretValue}`
+        );
+      }
+
+      assert.deepEqual(output, { records: [safeSwap] });
+      assert.deepEqual(result.structuredContent, { records: [safeSwap] });
+    }
+  );
+
+  // Verify get_order still preserves swaps[].payment_url while stripping payment_token even after list_pending_swaps.
+  const { checkout_link: _omitted, ...wireOrder } = apiOrder();
+  void _omitted;
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        ...wireOrder,
+        swaps: [
+          {
+            id: 'swap-1',
+            status: 'pending_payment',
+            payment_url: 'https://app.presscart.test/orders/swaps/swap-1',
+            payment_token: 'tok_order_swap_secret',
+          },
+        ],
+      }),
+    async () => {
+      const orderResult = await getTool('get_order').handler(
+        { team_slug: 'raintech', order_id: ids.orderId },
+        oauthExtra()
+      );
+      const order = toolOutput(orderResult);
+      assert.equal(collectKeys(order).has('payment_token'), false);
+      assert.deepEqual(order.swaps, [
+        {
+          id: 'swap-1',
+          status: 'pending_payment',
+          payment_url: 'https://app.presscart.test/orders/swaps/swap-1',
+        },
+      ]);
     }
   );
 });

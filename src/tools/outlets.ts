@@ -2,8 +2,10 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 
 import { PresscartApiError } from '../api.js';
+import { filterActiveCatalogRecords } from '../utils/active-records.js';
 import { buildUploadFormData } from '../utils/file-upload.js';
 import { isRecord } from '../utils/is-record.js';
+import { appendQueryFilters } from '../utils/query-filters.js';
 import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import {
   createPresscartApiClient,
@@ -145,7 +147,7 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Create Outlet',
       description:
-        'Create an outlet for the selected team. The API associates it with the authenticated publisher provider team. Collect the outlet name, website URL, location fields, index/date/author flags, and tag IDs before calling this tool. Use status=DRAFT when the user wants to save without submitting for review.',
+        'Create an outlet for the selected team. The API associates it with the authenticated publisher provider team. Collect the outlet name, website URL, location fields, index/date/author flags, and tag IDs before calling this tool. Call list_tags first to look up valid active tag_id UUIDs. Use status=DRAFT when the user wants to save without submitting for review.',
       inputSchema: {
         team_slug: teamSlugSchema,
         ...outletPayloadSchema,
@@ -167,7 +169,7 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Update Outlet',
       description:
-        'Update an outlet owned by the selected team (PUT). Send the full outlet payload, not just changed fields — PUT replaces tags if omitted, so always call get_outlet first and include existing tags. For editorial_requirements, omit the field to keep existing editorial rules unchanged, or pass null to clear them. Use status=DRAFT to keep it as a draft, or status=ACTIVE only when the user explicitly wants to submit it for review and get_publisher_agreement_status shows the publisher agreement is signed. It is not live until Presscart approves it. Report the returned status to the user: a submit returns PENDING_REVIEW, whether or not the agreement is signed. PENDING_AGREEMENT is set later, only if Presscart approves the outlet while the agreement is still unsigned. Do not say it is live. When Presscart approves, every linked product is switched on, so use set_product_active afterwards for any product that should stay off.',
+        'Update an outlet owned by the selected team (PUT). Send the full outlet payload, not just changed fields — PUT replaces tags if omitted, so always call get_outlet first and include existing tags, and call list_tags to look up valid active tag_id UUIDs when adding or changing tags. For editorial_requirements, omit the field to keep existing editorial rules unchanged, or pass null to clear them. Use status=DRAFT to keep it as a draft, or status=ACTIVE only when the user explicitly wants to submit it for review and get_publisher_agreement_status shows the publisher agreement is signed. It is not live until Presscart approves it. Report the returned status to the user: a submit returns PENDING_REVIEW, whether or not the agreement is signed. PENDING_AGREEMENT is set later, only if Presscart approves the outlet while the agreement is still unsigned. Do not say it is live. When Presscart approves, every linked product is switched on, so use set_product_active afterwards for any product that should stay off.',
       inputSchema: {
         team_slug: teamSlugSchema,
         outlet_id: z.string().uuid(),
@@ -358,6 +360,80 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
         ...authorizer,
       });
       return jsonResult(response);
+    }
+  );
+
+  server.registerTool(
+    'list_tags',
+    {
+      title: 'List Tags',
+      description:
+        'List active Presscart outlet/topic tags. Archived tags are never included and include_archived is not supported. Sorting (sort_by/order_by) is ignored when fetch_all=true. Full tag records with `id` UUIDs, names, prefixes, and categories are returned for MCP OAuth sessions; direct API-key auth returns tag names only, so MCP OAuth is required to look up valid active `tag_id` UUIDs for create_outlet or update_outlet.',
+      inputSchema: z
+        .object({
+          ...paginationSchema,
+          sort_by: z
+            .enum(['id', 'name', 'prefix', 'category', 'created_at', 'updated_at'])
+            .optional()
+            .describe('Field to sort active tags by. Ignored when fetch_all=true.'),
+          order_by: z.enum(['asc', 'desc']).optional(),
+          search: z.string().trim().min(1).optional().describe('Search active tags by name.'),
+          category: z
+            .enum(['TOPIC', 'AUDIENCE', 'LOCATION', 'ROLE', 'COMPANY_SIZE'])
+            .optional()
+            .describe('Filter active tags by category.'),
+          fetch_all: z
+            .boolean()
+            .optional()
+            .describe('When true, return all active tags without pagination (sorting is ignored).'),
+        })
+        .strict(),
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'tags.lists');
+      const api = createPresscartApiClient(extra, options);
+      const query = appendQueryFilters(
+        {
+          limit: input.limit,
+          page: input.page,
+          sort_by: input.sort_by,
+          order_by: input.order_by,
+        },
+        {
+          search: input.search,
+          category: input.category,
+          fetch_all: input.fetch_all,
+        }
+      );
+      const response = await api.get('/tags', query);
+      return jsonResult(sanitizeSensitiveFields(filterActiveCatalogRecords(response)));
+    }
+  );
+
+  server.registerTool(
+    'get_publisher_scoreboard',
+    {
+      title: 'Get Publisher Scoreboard',
+      description:
+        'Fetch operational fulfillment health, overdue/live-link alarms, and publisher payables summary for a publisher team over a selected period (today, sevenDays, or monthToDate). Requires a publisher team (is_publisher=true); call list_teams first if team_slug is unknown. Units: payables.*_minor amounts (earned_in_period_minor, owed_balance_minor, paid_in_period_minor) are integer USD cents (divide by 100 for USD dollars), and *_bps rates are basis points (100 bps = 1%, divide by 100 for percentages; null when the cohort is empty).',
+      inputSchema: {
+        team_slug: teamSlugSchema,
+        period: z
+          .enum(['today', 'sevenDays', 'monthToDate'])
+          .optional()
+          .describe('Scoreboard period: today, sevenDays, or monthToDate (defaults to monthToDate).'),
+      },
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'outlets.read');
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.get(
+        teamRoute(input.team_slug, '/overview/scoreboard'),
+        input.period ? { period: input.period } : undefined
+      );
+      return jsonResult(sanitizeSensitiveFields(response));
     }
   );
 }

@@ -3,6 +3,8 @@ import { hasEnumerableObjectPrototypeKeys } from './is-record.js';
 export type SanitizeSensitiveFieldsOptions = {
   /** create_order keeps top-level checkout_link when payment is still due: it is how the buyer pays. */
   keepCheckoutLink?: boolean;
+  /** list_pending_swaps omits swap payment_url (and case/delimiter variants) at any depth. */
+  stripPaymentUrl?: boolean;
 };
 
 const MAX_KEY_CACHE_SIZE = 2048;
@@ -11,7 +13,12 @@ const ANCESTOR_SET_PROMOTION_THRESHOLD = 32;
 const KEY_SAFE = 0;
 const KEY_SENSITIVE = 1;
 const KEY_CHECKOUT_LINK = 2;
-type KeyClassification = typeof KEY_SAFE | typeof KEY_SENSITIVE | typeof KEY_CHECKOUT_LINK;
+const KEY_PAYMENT_URL = 3;
+type KeyClassification =
+  | typeof KEY_SAFE
+  | typeof KEY_SENSITIVE
+  | typeof KEY_CHECKOUT_LINK
+  | typeof KEY_PAYMENT_URL;
 
 const keyClassificationCache = new Map<string, KeyClassification>();
 
@@ -23,6 +30,7 @@ const exactSensitiveKeys = new Set([
   'checkout_session',
   'checkout_session_id',
   'payment_link',
+  'payment_token',
   'metadata',
   'posthog_distinct_id',
   'charge_id',
@@ -61,6 +69,7 @@ const sensitiveTokenPatterns = [
   /(^|_)api_keys?(_|$)/,
   /(^|_)access_tokens?(_|$)/,
   /(^|_)refresh_tokens?(_|$)/,
+  /(^|_)payment_tokens?(_|$)/,
 ];
 
 /**
@@ -85,6 +94,8 @@ function classifyAndCacheKey(key: string): KeyClassification {
   let classification: KeyClassification;
   if (normalized === 'checkout_link') {
     classification = KEY_CHECKOUT_LINK;
+  } else if (normalized === 'payment_url') {
+    classification = KEY_PAYMENT_URL;
   } else if (PRESERVED_NON_SENSITIVE_KEYS.has(normalized)) {
     classification = KEY_SAFE;
   } else if (
@@ -115,6 +126,7 @@ export function sanitizeSensitiveFields(
   if (typeof data !== 'object' || data === null) return data;
 
   const checkHasOwn = hasEnumerableObjectPrototypeKeys();
+  const stripPaymentUrl = options.stripPaymentUrl === true;
   if (options.keepCheckoutLink === true && !Array.isArray(data)) {
     const proto: unknown = Object.getPrototypeOf(data);
     if (proto !== Object.prototype && proto !== null) {
@@ -130,12 +142,14 @@ export function sanitizeSensitiveFields(
         const c = keyClassificationCache.get(key);
         if (c !== KEY_SAFE) {
           const resolved = c !== undefined ? c : classifyAndCacheKey(key);
-          if (resolved === KEY_SENSITIVE) continue;
+          if (resolved === KEY_SENSITIVE || (resolved === KEY_PAYMENT_URL && stripPaymentUrl)) {
+            continue;
+          }
         }
         const value = record[key];
         sanitized[key] =
           typeof value === 'object' && value !== null
-            ? sanitizeNodeSlow(value, seenSet, true)
+            ? sanitizeNodeSlow(value, seenSet, true, stripPaymentUrl)
             : value;
       }
       return sanitized;
@@ -146,31 +160,33 @@ export function sanitizeSensitiveFields(
       const c = keyClassificationCache.get(key);
       if (c !== KEY_SAFE) {
         const resolved = c !== undefined ? c : classifyAndCacheKey(key);
-        if (resolved === KEY_SENSITIVE) continue;
+        if (resolved === KEY_SENSITIVE || (resolved === KEY_PAYMENT_URL && stripPaymentUrl)) {
+          continue;
+        }
       }
       const value = record[key];
       sanitized[key] =
         typeof value === 'object' && value !== null
-          ? sanitizeNodeFast(value, ancestors)
+          ? sanitizeNodeFast(value, ancestors, stripPaymentUrl)
           : value;
     }
     return sanitized;
   }
 
   if (checkHasOwn) {
-    return sanitizeNodeSlow(data, new Set<object>(), true);
+    return sanitizeNodeSlow(data, new Set<object>(), true, stripPaymentUrl);
   }
-  return sanitizeNodeFast(data, []);
+  return sanitizeNodeFast(data, [], stripPaymentUrl);
 }
 
-function sanitizeNodeFast(data: object, ancestors: object[]): unknown {
+function sanitizeNodeFast(data: object, ancestors: object[], stripPaymentUrl: boolean): unknown {
   if (Array.isArray(data)) {
     const depth = ancestors.length;
     for (let i = 0; i < depth; i += 1) {
       if (ancestors[i] === data) return undefined;
     }
     if (depth >= ANCESTOR_SET_PROMOTION_THRESHOLD) {
-      return sanitizeNodeSlow(data, new Set(ancestors), false);
+      return sanitizeNodeSlow(data, new Set(ancestors), false, stripPaymentUrl);
     }
 
     ancestors.push(data);
@@ -179,7 +195,9 @@ function sanitizeNodeFast(data: object, ancestors: object[]): unknown {
     for (let i = 0; i < len; i += 1) {
       const item = data[i];
       result[i] =
-        typeof item === 'object' && item !== null ? sanitizeNodeFast(item, ancestors) : item;
+        typeof item === 'object' && item !== null
+          ? sanitizeNodeFast(item, ancestors, stripPaymentUrl)
+          : item;
     }
     ancestors.pop();
     return result;
@@ -195,7 +213,7 @@ function sanitizeNodeFast(data: object, ancestors: object[]): unknown {
     if (ancestors[i] === data) return undefined;
   }
   if (depth >= ANCESTOR_SET_PROMOTION_THRESHOLD) {
-    return sanitizeNodeSlow(data, new Set(ancestors), false);
+    return sanitizeNodeSlow(data, new Set(ancestors), false, stripPaymentUrl);
   }
 
   ancestors.push(data);
@@ -204,20 +222,28 @@ function sanitizeNodeFast(data: object, ancestors: object[]): unknown {
   for (const key in record) {
     const c = keyClassificationCache.get(key);
     if (c !== KEY_SAFE) {
-      if (c !== undefined || classifyAndCacheKey(key) !== KEY_SAFE) {
+      const resolved = c !== undefined ? c : classifyAndCacheKey(key);
+      if (resolved !== KEY_SAFE && (resolved !== KEY_PAYMENT_URL || stripPaymentUrl)) {
         continue;
       }
     }
 
     const value = record[key];
     sanitized[key] =
-      typeof value === 'object' && value !== null ? sanitizeNodeFast(value, ancestors) : value;
+      typeof value === 'object' && value !== null
+        ? sanitizeNodeFast(value, ancestors, stripPaymentUrl)
+        : value;
   }
   ancestors.pop();
   return sanitized;
 }
 
-function sanitizeNodeSlow(data: object, seenSet: Set<object>, checkHasOwn: boolean): unknown {
+function sanitizeNodeSlow(
+  data: object,
+  seenSet: Set<object>,
+  checkHasOwn: boolean,
+  stripPaymentUrl: boolean
+): unknown {
   if (Array.isArray(data)) {
     if (seenSet.has(data)) return undefined;
     seenSet.add(data);
@@ -227,7 +253,7 @@ function sanitizeNodeSlow(data: object, seenSet: Set<object>, checkHasOwn: boole
       const item = data[i];
       result[i] =
         typeof item === 'object' && item !== null
-          ? sanitizeNodeSlow(item, seenSet, checkHasOwn)
+          ? sanitizeNodeSlow(item, seenSet, checkHasOwn, stripPaymentUrl)
           : item;
     }
     seenSet.delete(data);
@@ -250,7 +276,8 @@ function sanitizeNodeSlow(data: object, seenSet: Set<object>, checkHasOwn: boole
     if (checkHasOwn && !Object.hasOwn(record, key)) continue;
     const c = keyClassificationCache.get(key);
     if (c !== KEY_SAFE) {
-      if (c !== undefined || classifyAndCacheKey(key) !== KEY_SAFE) {
+      const resolved = c !== undefined ? c : classifyAndCacheKey(key);
+      if (resolved !== KEY_SAFE && (resolved !== KEY_PAYMENT_URL || stripPaymentUrl)) {
         continue;
       }
     }
@@ -258,7 +285,7 @@ function sanitizeNodeSlow(data: object, seenSet: Set<object>, checkHasOwn: boole
     const value = record[key];
     sanitized[key] =
       typeof value === 'object' && value !== null
-        ? sanitizeNodeSlow(value, seenSet, checkHasOwn)
+        ? sanitizeNodeSlow(value, seenSet, checkHasOwn, stripPaymentUrl)
         : value;
   }
   seenSet.delete(data);

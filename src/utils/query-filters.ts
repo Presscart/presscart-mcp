@@ -1,5 +1,6 @@
 export type QueryParamValue = string | number | boolean;
 export type QueryParams = Record<string, QueryParamValue>;
+export type NullableQueryParams = Record<string, QueryParamValue | null | undefined>;
 export type RangeFilter = { min?: number; max?: number };
 export type QueryFilters = Record<
   string,
@@ -14,14 +15,26 @@ export type QueryFilters = Record<
  * - array values become `filters[key][index]=value`
  * - nested objects become `filters[key][subkey]=value`
  *
- * Null and undefined values are ignored.
+ * Null and undefined values in both `query` and `filters` are ignored.
  */
-export function appendQueryFilters(query: QueryParams, filters?: QueryFilters): QueryParams {
-  if (!filters) return query;
+export function appendQueryFilters(
+  query: NullableQueryParams,
+  filters?: QueryFilters
+): QueryParams {
+  const nextQuery: QueryParams = {};
 
-  const nextQuery: QueryParams = { ...query };
+  for (const key of Object.keys(query)) {
+    if (!Object.hasOwn(query, key) || key === '__proto__') continue;
+    const value = query[key];
+    if (value === undefined || value === null) continue;
+    nextQuery[key] = value;
+  }
 
-  for (const [key, value] of Object.entries(filters)) {
+  if (!filters) return nextQuery;
+
+  for (const key of Object.keys(filters)) {
+    if (!Object.hasOwn(filters, key) || key === '__proto__') continue;
+    const value = filters[key];
     if (value === undefined || value === null) continue;
 
     if (Array.isArray(value)) {
@@ -34,7 +47,7 @@ export function appendQueryFilters(query: QueryParams, filters?: QueryFilters): 
     // Handle nested objects (e.g. { min: 100, max: 500 } → filters[key][min]=100&filters[key][max]=500)
     if (typeof value === 'object') {
       for (const [subKey, subValue] of Object.entries(value)) {
-        if (subValue === undefined || subValue === null) continue;
+        if (subKey === '__proto__' || subValue === undefined || subValue === null) continue;
         nextQuery[`filters[${key}][${subKey}]`] = subValue;
       }
       continue;

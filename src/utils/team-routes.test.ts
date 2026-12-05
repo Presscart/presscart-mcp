@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { teamBySlugRoute, teamRoute } from './team-routes.js';
+import { teamBySlugRoute, teamIdRoute, teamRoute } from './team-routes.js';
 import { teamSlugSchema } from '../tools/schemas.js';
 import { directoryTeamSlugSchema } from '../directory/tools/definition.js';
 
@@ -10,6 +10,20 @@ test('builds encoded team-scoped route paths and trims surrounding whitespace', 
   assert.equal(teamBySlugRoute('team one'), '/teams/slug/team%20one');
   assert.equal(teamRoute('  acme-media  ', '/orders'), '/teams/acme-media/orders');
   assert.equal(teamBySlugRoute('  team one  '), '/teams/slug/team%20one');
+});
+
+test('teamIdRoute encodes team_id, normalizes optional path, and rejects invalid segments', () => {
+  const teamId = '11111111-1111-4111-8111-111111111111';
+  assert.equal(teamIdRoute(teamId), `/teams/${teamId}`);
+  assert.equal(teamIdRoute(teamId, '/credits'), `/teams/${teamId}/credits`);
+  assert.equal(teamIdRoute(teamId, 'credits'), `/teams/${teamId}/credits`);
+  assert.equal(teamIdRoute(`  ${teamId}  `, '/profiles'), `/teams/${teamId}/profiles`);
+  assert.equal(teamIdRoute('team/one', '/credits'), '/teams/team%2Fone/credits');
+  assert.equal(teamIdRoute('team one', '/credits'), '/teams/team%20one/credits');
+
+  for (const invalid of ['', '   ', '.', '..', '...', ' .. ', '\uD800']) {
+    assert.throws(() => teamIdRoute(invalid, '/credits'), /Invalid team_id/);
+  }
 });
 
 test('teamRoute and teamBySlugRoute reject empty, dot-only, and lone surrogate slugs', () => {

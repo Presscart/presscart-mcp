@@ -23,7 +23,7 @@ import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { teamBySlugRoute, teamRoute } from '../utils/team-routes.js';
 import { encodePathSegment } from '../utils/url-segments.js';
-import { readOnlyTool, replaceTool, updateTool } from './metadata.js';
+import { additiveWriteTool, readOnlyTool, replaceTool, updateTool } from './metadata.js';
 import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
 
 const articleSourceSchema = z.enum(['google_doc', 'file_attachment']);
@@ -54,6 +54,7 @@ const complianceCheckInputSchema = {
 
 const complianceCheckGuidance =
   'Claims findings are advisory and carry no points. The current client-written draft must pass before submit_article can move it to pending-publishing. ' +
+  'If a finished check has findings the user wants Presscart to review manually, confirm with the user and call request_compliance_check_review. ' +
   'Starting a check can return 400 for a missing title, 403 for a Presscart-written draft or insufficient access, and 409 NO_DRAFT_DOCUMENT for a missing draft. ' +
   'A 429 means checks were requested too often. Read next_allowed_at with get_article_compliance_check before trying again.';
 
@@ -301,6 +302,52 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
   );
 
   server.registerTool(
+    'request_compliance_check_review',
+    {
+      title: 'Request Compliance Check Review',
+      description:
+        'Ask the Presscart team to manually review the newest draft compliance check — either specific flagged issues (issue_ids) or the whole check when issue_ids is empty/omitted. Call get_article_compliance_check first to verify the check is in a reviewable state and inspect valid issue_ids (for claim findings, submit claims[].id — not claims[].issue_id). Side effect: posts the review request as a public article comment attributed to the signed-in user and alerts the Presscart review team, so confirm with the user first. Returns 409 PRESS_RELEASE_CHECK_NOT_REVIEWABLE while checking or once passed, 409 PRESS_RELEASE_REVIEW_ALREADY_WAITING when a review request is already waiting, and 422 UNKNOWN_PRESS_RELEASE_ISSUES for an unknown issue_id (including submitting claims[].issue_id instead of claims[].id).',
+      inputSchema: {
+        ...complianceCheckInputSchema,
+        issue_ids: z
+          .array(
+            z
+              .string()
+              .trim()
+              .min(1)
+              .max(64)
+              .refine(value => !value.includes('\u0000'), 'issue_ids must not contain null bytes.')
+          )
+          .max(20)
+          .optional()
+          .describe(
+            'Optional list of up to 20 issue IDs from get_article_compliance_check. For claim findings, submit claims[].id — not claims[].issue_id (submitting claims[].issue_id returns 422 UNKNOWN_PRESS_RELEASE_ISSUES). Omit or pass [] to request review of the whole check.'
+          ),
+        note: z
+          .string()
+          .trim()
+          .max(2000)
+          .refine(value => !value.includes('\u0000'), 'note must not contain null bytes.')
+          .optional()
+          .describe('Optional context for the Presscart review team (max 2,000 characters).'),
+      },
+      annotations: additiveWriteTool,
+    },
+    async ({ team_slug, article_id, issue_ids, note }, extra) => {
+      requirePermission(extra, options, 'articles.update');
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.post<Record<string, unknown>>(
+        teamRoute(
+          team_slug,
+          `/articles/${encodePathSegment(article_id, 'article_id')}/compliance-check/review-requests`
+        ),
+        { issue_ids: issue_ids ?? [], note: note ?? '' }
+      );
+      return complianceCheckResult(response);
+    }
+  );
+
+  server.registerTool(
     'submit_article',
     {
       title: 'Submit Article',
@@ -352,7 +399,7 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
 }
 
 function complianceCheckResult(response: Record<string, unknown>) {
-  return jsonResult(sanitizeSensitiveFields(omitInternalArticleUrls(response)));
+  return jsonResult(sanitizeArticleValue(response));
 }
 
 function buildArticleFileBody(input: ArticleFileInput) {
