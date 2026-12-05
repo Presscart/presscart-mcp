@@ -1,6 +1,9 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 
+import { filterActiveCatalogRecords } from '../utils/active-records.js';
+import { appendQueryFilters } from '../utils/query-filters.js';
+import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import {
   createPresscartApiClient,
   requirePermission,
@@ -9,7 +12,12 @@ import {
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
 import { additiveWriteTool, readOnlyTool, replaceTool, updateTool } from './metadata.js';
-import { channelTypeSchema, placementTypeSchema, teamSlugSchema } from './schemas.js';
+import {
+  channelTypeSchema,
+  paginationSchema,
+  placementTypeSchema,
+  teamSlugSchema,
+} from './schemas.js';
 
 const outletChannelTypeSchema = channelTypeSchema.describe('Distribution channel type.');
 
@@ -58,7 +66,7 @@ export function registerOutletChannelTools(server: McpServer, options: ServerOpt
     {
       title: 'Create Outlet Channel',
       description:
-        'Create a distribution channel for an outlet owned by the selected publisher team. Website channels should usually include placement_type, channel_url, do-follow settings, and disclaimer_id. Non-website channels should use placement_type=null. Presscart measures DR and DA itself, so they cannot be set here.',
+        'Create a distribution channel for an outlet owned by the selected publisher team. Website channels should usually include placement_type, channel_url, do-follow settings, and disclaimer_id (call list_disclaimers first to look up valid active disclaimer_id UUIDs). Non-website channels should use placement_type=null. Presscart measures DR and DA itself, so they cannot be set here.',
       inputSchema: {
         team_slug: teamSlugSchema,
         outlet_id: z.string().uuid(),
@@ -80,7 +88,7 @@ export function registerOutletChannelTools(server: McpServer, options: ServerOpt
     {
       title: 'Update Outlet Channel',
       description:
-        'Update a distribution channel for an outlet owned by the selected publisher team. Use list_outlet_channels first if the user only wants to change one value. Presscart measures DR and DA itself, so they cannot be set here.',
+        'Update a distribution channel for an outlet owned by the selected publisher team. Use list_outlet_channels first if the user only wants to change one value, and call list_disclaimers to look up valid active disclaimer_id UUIDs when setting or changing disclaimer_id. Presscart measures DR and DA itself, so they cannot be set here.',
       inputSchema: {
         team_slug: teamSlugSchema,
         outlet_id: z.string().uuid(),
@@ -129,6 +137,49 @@ export function registerOutletChannelTools(server: McpServer, options: ServerOpt
         teamRoute(input.team_slug, `/outlets/${input.outlet_id}/channels/${input.channel_id}`)
       );
       return jsonResult(response);
+    }
+  );
+
+  server.registerTool(
+    'list_disclaimers',
+    {
+      title: 'List Disclaimers',
+      description:
+        'List active Presscart outlet disclaimers with their UUIDs (`id`), names, prefixes, and descriptions. Archived disclaimers are never included and include_archived is not supported. Sorting (sort_by/order_by) is ignored when fetch_all=true. Full disclaimer records including `prefix` are returned on MCP OAuth sessions. Use this before create_outlet_channel or update_outlet_channel to look up valid active disclaimer_id values.',
+      inputSchema: z
+        .object({
+          ...paginationSchema,
+          sort_by: z
+            .enum(['id', 'name', 'prefix', 'description', 'created_at', 'updated_at'])
+            .optional()
+            .describe('Field to sort active disclaimers by. Ignored when fetch_all=true.'),
+          order_by: z.enum(['asc', 'desc']).optional(),
+          fetch_all: z
+            .boolean()
+            .optional()
+            .describe(
+              'When true, return all active disclaimers without pagination (sorting is ignored).'
+            ),
+        })
+        .strict(),
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'outlet_disclaimers.lists');
+      const api = createPresscartApiClient(extra, options);
+      const query = appendQueryFilters(
+        {
+          limit: input.limit,
+          page: input.page,
+          sort_by: input.sort_by,
+          order_by: input.order_by,
+        },
+        {
+          fetch_all: input.fetch_all,
+        }
+      );
+      const response = await api.get('/outlet-disclaimers', query);
+      return jsonResult(sanitizeSensitiveFields(filterActiveCatalogRecords(response)));
     }
   );
 }

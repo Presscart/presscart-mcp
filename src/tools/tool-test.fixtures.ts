@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { z } from 'zod';
+import { z } from 'zod';
 
 import {
   jsonResponse,
@@ -18,32 +18,46 @@ export type ToolResult = {
   structuredContent?: Record<string, unknown>;
 };
 
-export type ToolConfig = {
+export type ToolInputSchema = z.ZodRawShape | z.ZodTypeAny;
+
+export type ToolConfig<TSchema extends ToolInputSchema = ToolInputSchema> = {
   title?: string;
   description: string;
-  annotations: { readOnlyHint?: boolean; destructiveHint?: boolean };
-  inputSchema: z.ZodRawShape;
+  annotations: {
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+  };
+  inputSchema: TSchema;
 };
 
-export type RegisteredTool = {
-  config: ToolConfig;
+export type RegisteredTool<TSchema extends ToolInputSchema = ToolInputSchema> = {
+  config: ToolConfig<TSchema>;
   handler: (input: Record<string, unknown>, extra: unknown) => Promise<ToolResult>;
 };
 
 export type ToolRegistrar = (server: McpServer, options: ServerOptions) => void;
 
-export function createToolHarness(
+function isZodSchema(schema: ToolInputSchema): schema is z.ZodTypeAny {
+  return 'safeParse' in schema && typeof schema.safeParse === 'function';
+}
+
+export function toInputSchema(schema: ToolInputSchema): z.ZodTypeAny {
+  return isZodSchema(schema) ? schema : z.object(schema);
+}
+
+export function createToolHarness<TSchema extends ToolInputSchema = z.ZodRawShape>(
   register: ToolRegistrar,
   options: ServerOptions = {}
-): Map<string, RegisteredTool> {
-  const tools = new Map<string, RegisteredTool>();
+): Map<string, RegisteredTool<TSchema>> {
+  const tools = new Map<string, RegisteredTool<TSchema>>();
 
   register(
     {
       registerTool(
         toolName: string,
-        config: ToolConfig,
-        handler: RegisteredTool['handler']
+        config: ToolConfig<TSchema>,
+        handler: RegisteredTool<TSchema>['handler']
       ) {
         tools.set(toolName, { config, handler });
       },
@@ -54,12 +68,12 @@ export function createToolHarness(
   return tools;
 }
 
-export function getRegisteredTool(
+export function getRegisteredTool<TSchema extends ToolInputSchema = z.ZodRawShape>(
   register: ToolRegistrar,
   name: string,
   options: ServerOptions = {}
-): RegisteredTool {
-  const tool = createToolHarness(register, options).get(name);
+): RegisteredTool<TSchema> {
+  const tool = createToolHarness<TSchema>(register, options).get(name);
   assert.ok(tool, `${name} should be registered`);
   return tool;
 }
@@ -72,6 +86,19 @@ export function apiTokenExtra(teamId?: string) {
         source: 'api_token',
         presscart_api_token: 'api-token-placeholder',
         ...(teamId ? { team_id: teamId } : {}),
+      },
+    },
+  };
+}
+
+export function oauthExtra(grantId = 'grant-1') {
+  return {
+    authInfo: {
+      token: 'access-token-placeholder',
+      extra: {
+        source: 'mcp',
+        sub: 'user-oauth-1',
+        oauth_grant_id: grantId,
       },
     },
   };

@@ -2,49 +2,31 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { z } from 'zod';
 
-import { jsonResponse, withStubbedFetch } from '../directory/mcp-client.fixtures.js';
-import type { jsonResult } from '../utils/tool-result.js';
+import {
+  connectInMemoryClient,
+  readTextContent,
+} from '../directory/mcp-client.fixtures.js';
+import {
+  getRegisteredTool,
+  jsonResponse,
+  oauthExtra,
+  toolOutput,
+  withStubbedFetch,
+} from './tool-test.fixtures.js';
 
 process.env.PRESSCART_API_URL = 'https://api.presscart.test';
 process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 
 const { registerArticleTools } = await import('./articles.js');
 const { PresscartApiError } = await import('../api.js');
+const { createPresscartMcpServer } = await import('../server.js');
 
 const article = { team_slug: 'example-team', article_id: '6b2f4eb8-46db-4ef2-9c44-46b94a7049c7' };
 const path = `/teams/example-team/articles/${article.article_id}/compliance-check`;
 const docUrl = 'https://docs.google.com/document/d/private-draft/edit';
-const extra = {
-  authInfo: {
-    token: 'access-token-placeholder',
-    extra: { source: 'mcp', oauth_grant_id: 'grant-1' },
-  },
-};
+const extra = oauthExtra();
 
-type ToolConfig = {
-  description: string;
-  annotations: { readOnlyHint: boolean };
-  inputSchema: z.ZodRawShape;
-};
-type RegisteredTool = {
-  config: ToolConfig;
-  handler: (input: Record<string, unknown>, extra: unknown) => Promise<ReturnType<typeof jsonResult>>;
-};
-
-function getTool(name: string) {
-  const tools = new Map<string, RegisteredTool>();
-  registerArticleTools(
-    {
-      registerTool(name: string, config: ToolConfig, handler: RegisteredTool['handler']) {
-        tools.set(name, { config, handler });
-      },
-    } as never,
-    {}
-  );
-  const tool = tools.get(name);
-  assert.ok(tool, `${name} should be registered`);
-  return tool;
-}
+const getTool = (name: string) => getRegisteredTool(registerArticleTools, name);
 
 test('get_article_compliance_check reads the current draft without starting a check', async () => {
   const view = {
@@ -58,6 +40,7 @@ test('get_article_compliance_check reads the current draft without starting a ch
   };
   const tool = getTool('get_article_compliance_check');
   assert.equal(tool.config.annotations.readOnlyHint, true);
+  assert.match(tool.config.description, /request_compliance_check_review/);
   await withStubbedFetch(
     () => jsonResponse({ ...view, document_name: docUrl, draft_google_doc_url: docUrl }),
     async calls => {
@@ -76,6 +59,7 @@ for (const reason of [undefined, 'recheck', 'retry', 'submit']) {
   test(`start_article_compliance_check sends ${reason ?? 'the default reason'} and returns progress`, async () => {
     const tool = getTool('start_article_compliance_check');
     assert.equal(tool.config.annotations.readOnlyHint, false);
+    assert.match(tool.config.description, /request_compliance_check_review/);
     const view = {
       state: 'checking',
       progress: { checked: 1, total: 3 },
@@ -130,6 +114,271 @@ test('compliance tools require an article UUID and restrict start reasons', () =
   assert.equal(startSchema.safeParse({ ...article, reason: 'publish' }).success, false);
 });
 
+test('request_compliance_check_review posts default empty issue_ids and note, trims explicit inputs, and sanitizes response', async () => {
+  const tool = getTool('request_compliance_check_review');
+  assert.equal(tool.config.annotations.readOnlyHint, false);
+  assert.equal(tool.config.annotations.destructiveHint, false);
+  assert.match(tool.config.description, /get_article_compliance_check first/i);
+  assert.match(tool.config.description, /confirm/i);
+  assert.match(tool.config.description, /PRESS_RELEASE_CHECK_NOT_REVIEWABLE/);
+  assert.match(tool.config.description, /PRESS_RELEASE_REVIEW_ALREADY_WAITING/);
+  assert.match(tool.config.description, /UNKNOWN_PRESS_RELEASE_ISSUES/);
+  assert.match(tool.config.description, /claims\[\]\.id/);
+  assert.match(tool.config.description, /claims\[\]\.issue_id/);
+  const issueIdsDescription = tool.config.inputSchema.issue_ids?.description ?? '';
+  assert.match(issueIdsDescription, /claims\[\]\.id/);
+  assert.match(issueIdsDescription, /claims\[\]\.issue_id/);
+  assert.match(issueIdsDescription, /422 UNKNOWN_PRESS_RELEASE_ISSUES/);
+
+  const schema = z.object(tool.config.inputSchema);
+  const reviewPath = `${path}/review-requests`;
+  const cleanView = {
+    state: 'failed',
+    review_request: {
+      status: 'waiting',
+      issue_ids: ['issue-1'],
+      note: 'Please review claim citation',
+    },
+    document_source: 'google_doc',
+    document_name: null,
+  };
+
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        ...cleanView,
+        document_name: docUrl,
+        google_doc_url: docUrl,
+        draft_google_doc_url: docUrl,
+        contact_email: 'reviewer@example.com',
+        stripe_customer_id: 'cus_secret',
+      }),
+    async calls => {
+      const defaultResult = await tool.handler(schema.parse(article), extra);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.method, 'POST');
+      assert.equal(calls[0]?.url.pathname, reviewPath);
+      assert.deepEqual(JSON.parse(String(calls[0]?.body)), { issue_ids: [], note: '' });
+      assert.deepEqual(defaultResult.structuredContent, cleanView);
+      assert.deepEqual(JSON.parse(defaultResult.content[0].text), cleanView);
+
+      const explicitResult = await tool.handler(
+        schema.parse({
+          ...article,
+          issue_ids: ['  issue-1  ', 'issue-2'],
+          note: '  Please review claim citation  ',
+        }),
+        extra
+      );
+      assert.equal(calls.length, 2);
+      assert.equal(calls[1]?.method, 'POST');
+      assert.equal(calls[1]?.url.pathname, reviewPath);
+      assert.deepEqual(JSON.parse(String(calls[1]?.body)), {
+        issue_ids: ['issue-1', 'issue-2'],
+        note: 'Please review claim citation',
+      });
+      assert.deepEqual(explicitResult.structuredContent, cleanView);
+    }
+  );
+});
+
+test('request_compliance_check_review enforces issue_ids count/length and note length limits', () => {
+  const schema = z.object(getTool('request_compliance_check_review').config.inputSchema);
+
+  assert.equal(schema.safeParse(article).success, true);
+  assert.equal(schema.safeParse({ ...article, issue_ids: [], note: '' }).success, true);
+  assert.equal(
+    schema.safeParse({
+      ...article,
+      issue_ids: Array.from({ length: 20 }, (_, index) => `issue-${index + 1}`),
+      note: 'a'.repeat(2000),
+    }).success,
+    true
+  );
+  assert.equal(
+    schema.safeParse({ ...article, issue_ids: ['x'.repeat(64)] }).success,
+    true
+  );
+
+  // >20 issue_ids
+  assert.equal(
+    schema.safeParse({
+      ...article,
+      issue_ids: Array.from({ length: 21 }, (_, index) => `issue-${index + 1}`),
+    }).success,
+    false
+  );
+  // issue_id >64 chars
+  assert.equal(
+    schema.safeParse({ ...article, issue_ids: ['x'.repeat(65)] }).success,
+    false
+  );
+  // empty / whitespace issue_id
+  assert.equal(schema.safeParse({ ...article, issue_ids: [''] }).success, false);
+  assert.equal(schema.safeParse({ ...article, issue_ids: ['   '] }).success, false);
+  // note >2000 chars
+  assert.equal(
+    schema.safeParse({ ...article, note: 'a'.repeat(2001) }).success,
+    false
+  );
+  // null bytes in note or issue_ids
+  assert.equal(schema.safeParse({ ...article, note: '\u0000' }).success, false);
+  assert.equal(schema.safeParse({ ...article, note: 'Please review\u0000claim' }).success, false);
+  assert.equal(schema.safeParse({ ...article, issue_ids: ['\u0000'] }).success, false);
+  assert.equal(schema.safeParse({ ...article, issue_ids: ['issue\u00001'] }).success, false);
+  // invalid article_id
+  assert.equal(
+    schema.safeParse({ ...article, article_id: 'not-a-uuid' }).success,
+    false
+  );
+});
+
+test('compliance check tools redact embedded/percent-encoded Google Docs URLs and strip file objects in both content and structuredContent', async () => {
+  const encodedDocUrl = 'https%3A%2F%2Fdocs.google.com%2Fdocument%2Fd%2Fsecret-encoded%2Fedit';
+  const rawPayload = {
+    state: 'failed',
+    document_source: 'file',
+    document_name: `Draft from ${docUrl} and ${encodedDocUrl}`,
+    draft_file: { id: 'df-1', file_url: 'https://files.example/draft.docx' },
+    brief_file: { id: 'bf-1', file_url: 'https://files.example/brief.pdf' },
+    files: [{ id: 'f-1', file_url: 'https://files.example/att.docx' }],
+    review_request: {
+      status: 'waiting',
+      issue_ids: ['issue-1'],
+      note: `See ${docUrl} and https://example.com/open?url=${encodedDocUrl}`,
+    },
+    findings: [
+      {
+        id: 'issue-1',
+        summary: `Source link ${docUrl} failed verification`,
+        detail: `Encoded reference https://docs%2Egoogle%2Ecom/document/d/secret-dots`,
+      },
+    ],
+    comment: {
+      id: 'comment-1',
+      body: `Escalated with ${docUrl}`,
+    },
+  };
+
+  const expectedSanitized = {
+    state: 'failed',
+    document_source: 'file',
+    document_name: 'Draft from [redacted] and [redacted]',
+    review_request: {
+      status: 'waiting',
+      issue_ids: ['issue-1'],
+      note: 'See [redacted] and [redacted]',
+    },
+    findings: [
+      {
+        id: 'issue-1',
+        summary: 'Source link [redacted] failed verification',
+        detail: 'Encoded reference [redacted]',
+      },
+    ],
+    comment: {
+      id: 'comment-1',
+      body: 'Escalated with [redacted]',
+    },
+  };
+
+  for (const name of ['request_compliance_check_review', 'get_article_compliance_check'] as const) {
+    const tool = getTool(name);
+    await withStubbedFetch(
+      () => jsonResponse(rawPayload),
+      async () => {
+        const result = await tool.handler(article, extra);
+        const output = toolOutput(result);
+        assert.deepEqual(output, expectedSanitized, name);
+        assert.deepEqual(JSON.parse(result.content[0]?.text ?? 'null'), expectedSanitized, name);
+        assert.deepEqual(result.structuredContent, expectedSanitized, name);
+
+        for (const serialized of [
+          (result.content[0]?.text ?? '').toLowerCase(),
+          JSON.stringify(result.structuredContent).toLowerCase(),
+        ]) {
+          assert.equal(serialized.includes('docs.google.com'), false, `${name}: leaked docs.google.com`);
+          assert.equal(serialized.includes('docs%2egoogle%2ecom'), false, `${name}: leaked encoded host`);
+          assert.equal(serialized.includes('private-draft'), false, `${name}: leaked raw doc id`);
+          assert.equal(serialized.includes('secret-encoded'), false, `${name}: leaked encoded doc id`);
+          assert.equal(serialized.includes('secret-dots'), false, `${name}: leaked dotted doc id`);
+          assert.equal(serialized.includes('draft_file'), false, `${name}: leaked draft_file`);
+          assert.equal(serialized.includes('brief_file'), false, `${name}: leaked brief_file`);
+          assert.equal(serialized.includes('"files"'), false, `${name}: leaked files`);
+        }
+      }
+    );
+  }
+});
+
+test('request_compliance_check_review surfaces 422 UNKNOWN_PRESS_RELEASE_ISSUES and 409 review codes cleanly through MCP callTool', async () => {
+  const cases = [
+    {
+      status: 422,
+      code: 'UNKNOWN_PRESS_RELEASE_ISSUES',
+      hostileMessage: 'SQL error sk_live_secret_422 on table compliance_issues',
+      extraMatch: /get_article_compliance_check/,
+    },
+    {
+      status: 409,
+      code: 'PRESS_RELEASE_CHECK_NOT_REVIEWABLE',
+      hostileMessage: 'Internal state dump sk_live_secret_409_not_reviewable',
+    },
+    {
+      status: 409,
+      code: 'PRESS_RELEASE_REVIEW_ALREADY_WAITING',
+      hostileMessage: 'Internal state dump sk_live_secret_409_waiting',
+    },
+  ];
+
+  const server = createPresscartMcpServer({
+    getSessionAuthInfo: () => extra.authInfo,
+  });
+  const { client, close } = await connectInMemoryClient(server);
+
+  try {
+    for (const testCase of cases) {
+      await withStubbedFetch(
+        () =>
+          jsonResponse(
+            {
+              code: testCase.code,
+              message: testCase.hostileMessage,
+              meta: { internal_secret: 'must_not_leak' },
+            },
+            testCase.status
+          ),
+        async calls => {
+          const result = await client.callTool({
+            name: 'request_compliance_check_review',
+            arguments: {
+              ...article,
+              issue_ids: ['issue-1'],
+              note: 'Please review',
+            },
+          });
+
+          assert.equal(calls.length, 1);
+          assert.equal(calls[0]?.method, 'POST');
+          assert.equal(calls[0]?.url.pathname, `${path}/review-requests`);
+          assert.equal(result.isError, true, testCase.code);
+
+          const text = readTextContent(result);
+          assert.match(text, new RegExp(`code ${testCase.code}`), testCase.code);
+          if (testCase.extraMatch) {
+            assert.match(text, testCase.extraMatch, testCase.code);
+          }
+          assert.equal(text.includes('sk_live_'), false, `${testCase.code} leaked secret`);
+          assert.equal(text.includes('must_not_leak'), false, `${testCase.code} leaked meta`);
+          assert.equal(text.includes('Internal state dump'), false, `${testCase.code} leaked upstream message`);
+        }
+      );
+    }
+  } finally {
+    await close();
+  }
+});
+
 test('submit_article describes the compliance check and how to act on its result', () => {
   const { description } = getTool('submit_article').config;
   assert.match(description, /confirm/i);
@@ -169,7 +418,7 @@ test('list_publisher_articles sets article_page_url to null for rows with empty 
       const result = await tool.handler({ team_slug: article.team_slug }, extra);
       assert.equal(calls.length, 1);
       assert.equal(calls[0]?.url.pathname, `/teams/${article.team_slug}/articles`);
-      const records = result.structuredContent.records as Array<Record<string, unknown>>;
+      const records = toolOutput(result).records as Array<Record<string, unknown>>;
       assert.equal(records.length, 3);
       assert.equal(
         records[0]?.article_page_url,
@@ -223,7 +472,7 @@ test('list_publisher_articles strips internal URLs and unsafe live_url even when
     async calls => {
       const result = await tool.handler({ team_slug: article.team_slug }, extra);
       assert.equal(calls.length, 1);
-      const records = result.structuredContent.records as Array<Record<string, unknown>>;
+      const records = toolOutput(result).records as Array<Record<string, unknown>>;
       assert.equal(records.length, 3);
 
       for (const row of records) {
@@ -294,7 +543,7 @@ test('get_article returns sanitized buyer view with campaign article_page_url an
         `/teams/slug/${article.team_slug}`,
       ]);
 
-      const data = result.structuredContent;
+      const data = toolOutput(result);
       assert.equal(
         data.article_page_url,
         `https://app.presscart.test/${article.team_slug}/profiles/${PROFILE_ID}/campaigns/${CAMPAIGN_ID}/articles/${article.article_id}`
@@ -346,13 +595,14 @@ test('get_article buyer view nullifies unsafe or Google Doc live_url, strips fil
     },
     async () => {
       const result = await tool.handler(article, extra);
-      assert.equal(result.structuredContent.article_page_url, null);
-      assert.equal(result.structuredContent.live_url, null);
-      assert.equal(result.structuredContent.campaign_id, CAMPAIGN_ID);
-      assert.equal('draft_google_doc_url' in result.structuredContent, false);
-      assert.equal('brief_file' in result.structuredContent, false);
-      assert.equal('files' in result.structuredContent, false);
-      assert.equal('file_attachments' in result.structuredContent, false);
+      const data = toolOutput(result);
+      assert.equal(data.article_page_url, null);
+      assert.equal(data.live_url, null);
+      assert.equal(data.campaign_id, CAMPAIGN_ID);
+      assert.equal('draft_google_doc_url' in data, false);
+      assert.equal('brief_file' in data, false);
+      assert.equal('files' in data, false);
+      assert.equal('file_attachments' in data, false);
     }
   );
 });
@@ -445,7 +695,7 @@ test('get_article strips brief_file, files, campaign/profile IDs, unknown fields
       },
       async () => {
         const result = await tool.handler(article, extra);
-        const data = result.structuredContent;
+        const data = toolOutput(result);
         assert.equal(
           data.article_page_url,
           `https://app.presscart.test/publisher/articles/${article.article_id}`,
@@ -506,7 +756,7 @@ test('get_article honors explicit backend audience=publisher and audience=client
         calls.some(call => call.url.pathname.includes('/campaigns/')),
         false
       );
-      const data = result.structuredContent;
+      const data = toolOutput(result);
       assert.equal(
         data.article_page_url,
         `https://app.presscart.test/publisher/articles/${article.article_id}`
@@ -551,7 +801,7 @@ test('get_article honors explicit backend audience=publisher and audience=client
         calls.some(call => call.url.pathname.includes('/campaigns/')),
         false
       );
-      const data = result.structuredContent;
+      const data = toolOutput(result);
       assert.equal(
         data.article_page_url,
         `https://app.presscart.test/${article.team_slug}/profiles/${PROFILE_ID}/campaigns/${CAMPAIGN_ID}/articles/${article.article_id}`
@@ -613,7 +863,7 @@ test('get_article in publisher workspace without audience, publisher_payout, or 
         ),
         true
       );
-      const data = result.structuredContent;
+      const data = toolOutput(result);
       assert.equal(
         data.article_page_url,
         `https://app.presscart.test/publisher/articles/${article.article_id}`
@@ -670,7 +920,7 @@ test('get_article fails closed to ambiguous (publisher allowlist and null articl
         ),
         true
       );
-      const data = result.structuredContent;
+      const data = toolOutput(result);
       assert.equal(data.article_page_url, null);
       assert.equal(data.live_url, 'https://example.com/article');
       assert.equal('campaign_id' in data, false);
@@ -717,7 +967,7 @@ test('get_article resolves buyer view for dual-role publisher team that owns the
         ),
         true
       );
-      const data = result.structuredContent;
+      const data = toolOutput(result);
       assert.equal(
         data.article_page_url,
         `https://app.presscart.test/${article.team_slug}/profiles/${PROFILE_ID}/campaigns/${CAMPAIGN_ID}/articles/${article.article_id}`
@@ -759,7 +1009,7 @@ test('get_article fails closed with publisher allowlist and null article_page_ur
     async calls => {
       const result = await tool.handler(article, extra);
       assert.equal(calls.length, 3);
-      const data = result.structuredContent;
+      const data = toolOutput(result);
       assert.equal(data.article_page_url, null);
       assert.equal(data.live_url, 'https://example.com/article');
       assert.equal('campaign_id' in data, false);
@@ -820,7 +1070,7 @@ test('get_article, list_publisher_articles, and rename_article omit live_article
     },
     async () => {
       const result = await getToolRef.handler(article, extra);
-      const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
+      const liveCheck = toolOutput(result).live_article_check as Record<string, unknown>;
       assert.equal('live_url' in liveCheck, false);
       assert.equal(liveCheck.status, 'failed');
       assert.deepEqual(liveCheck.issues, [
@@ -849,7 +1099,7 @@ test('get_article, list_publisher_articles, and rename_article omit live_article
     },
     async () => {
       const result = await getToolRef.handler(article, extra);
-      const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
+      const liveCheck = toolOutput(result).live_article_check as Record<string, unknown>;
       assert.equal('live_url' in liveCheck, false);
       assert.equal(JSON.stringify(result).includes('cloudfront.net'), false);
       assert.equal(JSON.stringify(result).includes('signed-secret'), false);
@@ -871,9 +1121,10 @@ test('get_article, list_publisher_articles, and rename_article omit live_article
     },
     async () => {
       const result = await getToolRef.handler(article, extra);
-      const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
+      const data = toolOutput(result);
+      const liveCheck = data.live_article_check as Record<string, unknown>;
       assert.equal('live_url' in liveCheck, false);
-      assert.equal(result.structuredContent.live_url, 'https://example.com/article');
+      assert.equal(data.live_url, 'https://example.com/article');
     }
   );
 
@@ -899,7 +1150,7 @@ test('get_article, list_publisher_articles, and rename_article omit live_article
       }),
     async () => {
       const result = await listTool.handler({ team_slug: article.team_slug }, extra);
-      const records = result.structuredContent.records as Array<Record<string, unknown>>;
+      const records = toolOutput(result).records as Array<Record<string, unknown>>;
       const failedRowCheck = records[0]?.live_article_check as Record<string, unknown>;
       const passedRowCheck = records[1]?.live_article_check as Record<string, unknown>;
       assert.equal('live_url' in failedRowCheck, false);
@@ -920,7 +1171,7 @@ test('get_article, list_publisher_articles, and rename_article omit live_article
       }),
     async () => {
       const result = await renameTool.handler({ ...article, name: 'Renamed Failed Check' }, extra);
-      const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
+      const liveCheck = toolOutput(result).live_article_check as Record<string, unknown>;
       assert.equal('live_url' in liveCheck, false);
       assert.equal(JSON.stringify(result).includes('signed-secret'), false);
     }
@@ -936,9 +1187,10 @@ test('get_article, list_publisher_articles, and rename_article omit live_article
       }),
     async () => {
       const result = await renameTool.handler({ ...article, name: 'Renamed Passed Check' }, extra);
-      const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
+      const data = toolOutput(result);
+      const liveCheck = data.live_article_check as Record<string, unknown>;
       assert.equal('live_url' in liveCheck, false);
-      assert.equal(result.structuredContent.live_url, 'https://example.com/article');
+      assert.equal(data.live_url, 'https://example.com/article');
     }
   );
 });
@@ -1027,7 +1279,7 @@ test('get_article, list_publisher_articles, and rename_article project live_arti
     },
     async () => {
       const result = await getToolRef.handler(article, extra);
-      const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
+      const liveCheck = toolOutput(result).live_article_check as Record<string, unknown>;
       assertSafeOutletMismatchCheck(result, liveCheck, 'get_article');
     }
   );
@@ -1049,7 +1301,7 @@ test('get_article, list_publisher_articles, and rename_article project live_arti
       }),
     async () => {
       const result = await listTool.handler({ team_slug: article.team_slug }, extra);
-      const records = result.structuredContent.records as Array<Record<string, unknown>>;
+      const records = toolOutput(result).records as Array<Record<string, unknown>>;
       const liveCheck = records[0]?.live_article_check as Record<string, unknown>;
       assertSafeOutletMismatchCheck(result, liveCheck, 'list_publisher_articles');
     }
@@ -1070,7 +1322,7 @@ test('get_article, list_publisher_articles, and rename_article project live_arti
         { ...article, name: 'Renamed Outlet Mismatch Story' },
         extra
       );
-      const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
+      const liveCheck = toolOutput(result).live_article_check as Record<string, unknown>;
       assertSafeOutletMismatchCheck(result, liveCheck, 'rename_article');
     }
   );
@@ -1113,7 +1365,7 @@ test('get_article, list_publisher_articles, and rename_article project live_arti
       const serialized = JSON.stringify(result);
       assert.equal(serialized.includes('docs.google.com'), false);
       assert.equal(serialized.includes('secret-doc'), false);
-      const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
+      const liveCheck = toolOutput(result).live_article_check as Record<string, unknown>;
       assert.equal(liveCheck.summary, 'Found [redacted] in submission');
       assert.deepEqual(liveCheck.audience_messages, {
         publisher: {
@@ -1199,7 +1451,7 @@ test('get_article (publisher, ambiguous, buyer), list_publisher_articles, and re
     },
     async () => {
       const result = await getToolRef.handler(article, extra);
-      const data = result.structuredContent;
+      const data = toolOutput(result);
       assertScrubbedArticleFields(result, data, 'get_article publisher');
       assert.equal(
         data.article_page_url,
@@ -1223,7 +1475,7 @@ test('get_article (publisher, ambiguous, buyer), list_publisher_articles, and re
     },
     async () => {
       const result = await getToolRef.handler(article, extra);
-      const data = result.structuredContent;
+      const data = toolOutput(result);
       assertScrubbedArticleFields(result, data, 'get_article ambiguous');
       assert.equal(data.article_page_url, null);
       assert.equal('campaign_id' in data, false);
@@ -1241,7 +1493,7 @@ test('get_article (publisher, ambiguous, buyer), list_publisher_articles, and re
     },
     async () => {
       const result = await getToolRef.handler(article, extra);
-      const data = result.structuredContent;
+      const data = toolOutput(result);
       assertScrubbedArticleFields(result, data, 'get_article buyer');
       assert.equal(
         data.article_page_url,
@@ -1258,7 +1510,7 @@ test('get_article (publisher, ambiguous, buyer), list_publisher_articles, and re
     () => jsonResponse({ total_records: 1, records: [embeddedPayload] }),
     async () => {
       const result = await listTool.handler({ team_slug: article.team_slug }, extra);
-      const records = result.structuredContent.records as Array<Record<string, unknown>>;
+      const records = toolOutput(result).records as Array<Record<string, unknown>>;
       const row = records[0];
       assert.ok(row);
       assertScrubbedArticleFields(result, row, 'list_publisher_articles');
@@ -1275,7 +1527,7 @@ test('get_article (publisher, ambiguous, buyer), list_publisher_articles, and re
     () => jsonResponse(embeddedPayload),
     async () => {
       const result = await renameTool.handler({ ...article, name: 'Clean Title' }, extra);
-      assertScrubbedArticleFields(result, result.structuredContent, 'rename_article');
+      assertScrubbedArticleFields(result, toolOutput(result), 'rename_article');
     }
   );
 });
@@ -1308,7 +1560,7 @@ test('get_article (publisher and ambiguous views) redacts percent-encoded Google
       assert.equal(serialized.includes('docs.google.com'), false);
       assert.equal(serialized.includes('docs%2egoogle%2ecom'), false);
       assert.equal(serialized.includes('secret'), false);
-      assert.equal(result.structuredContent.description, expectedDescription);
+      assert.equal(toolOutput(result).description, expectedDescription);
     }
   );
 
@@ -1329,8 +1581,9 @@ test('get_article (publisher and ambiguous views) redacts percent-encoded Google
       assert.equal(serialized.includes('docs.google.com'), false);
       assert.equal(serialized.includes('docs%2egoogle%2ecom'), false);
       assert.equal(serialized.includes('secret'), false);
-      assert.equal(result.structuredContent.article_page_url, null);
-      assert.equal(result.structuredContent.description, expectedDescription);
+      const data = toolOutput(result);
+      assert.equal(data.article_page_url, null);
+      assert.equal(data.description, expectedDescription);
     }
   );
 });
@@ -1375,7 +1628,7 @@ test('list_publisher_articles preserves effective_at, outlet_logo, includes, and
       }),
     async () => {
       const result = await listTool.handler({ team_slug: article.team_slug }, extra);
-      const records = result.structuredContent.records as Array<Record<string, unknown>>;
+      const records = toolOutput(result).records as Array<Record<string, unknown>>;
       const row = records[0];
       assert.ok(row);
       assert.equal(row.effective_at, '2026-04-15T12:00:00.000Z');
@@ -1430,7 +1683,7 @@ test('get_article fails closed when team lookup fails (403/500) and audience is 
       },
       async () => {
         const result = await tool.handler(article, extra);
-        const data = result.structuredContent;
+        const data = toolOutput(result);
         assert.equal(data.id, article.article_id);
         assert.equal(data.name, 'Ambiguous Audience Story');
         assert.equal(data.article_page_url, null, `status ${status} should not guess article_page_url`);
@@ -1483,7 +1736,7 @@ test('list_publisher_articles and rename_article strip nested doc URLs, brief_fi
       }),
     async () => {
       const result = await listTool.handler({ team_slug: article.team_slug }, extra);
-      const records = result.structuredContent.records as Array<Record<string, unknown>>;
+      const records = toolOutput(result).records as Array<Record<string, unknown>>;
       const row = records[0];
       assert.ok(row);
       assert.equal(row.id, article.article_id);
@@ -1540,7 +1793,7 @@ test('list_publisher_articles and rename_article strip nested doc URLs, brief_fi
       }),
     async () => {
       const result = await renameTool.handler({ ...article, name: 'Buyer Renamed Without Payout' }, extra);
-      const data = result.structuredContent;
+      const data = toolOutput(result);
       assert.equal(data.id, article.article_id);
       assert.equal(data.name, 'Buyer Renamed Without Payout');
       assert.equal(data.live_url, null);
@@ -1591,7 +1844,7 @@ test('get_article nullifies query-wrapped and percent-encoded Google Docs live_u
       },
       async () => {
         const result = await getToolRef.handler(article, extra);
-        const data = result.structuredContent;
+        const data = toolOutput(result);
         assert.equal(data.live_url, null, `should reject wrapped live_url: ${wrappedUrl}`);
         assert.deepEqual(data.order_item, { id: 'oi-nested' });
         assert.equal(JSON.stringify(result).includes('secret-doc'), false);
@@ -1646,8 +1899,9 @@ test('get_article_order_line_items fetches order line items, normalizes prices, 
         `/teams/${article.team_slug}/articles/${article.article_id}/order-line-items`
       );
 
-      const lineItem = result.structuredContent.article_order_line_item as Record<string, unknown>;
-      const addOnItem = result.structuredContent.add_on_order_line_item as Record<string, unknown>;
+      const data = toolOutput(result);
+      const lineItem = data.article_order_line_item as Record<string, unknown>;
+      const addOnItem = data.add_on_order_line_item as Record<string, unknown>;
       assert.equal('stripe_price_id' in lineItem, false);
       assert.equal('draft_google_doc_url' in lineItem, false);
       assert.equal('staged_draft_google_doc_url' in lineItem, false);
@@ -1712,7 +1966,7 @@ test('rename_article sends only { name }, rejects invalid names, and sanitizes t
       assert.equal(calls[0]?.url.pathname, `/teams/${article.team_slug}/articles/${article.article_id}`);
       assert.deepEqual(JSON.parse(String(calls[0]?.body)), { name: 'Updated Headline' });
 
-      const data = result.structuredContent;
+      const data = toolOutput(result);
       assert.equal(data.name, 'Updated Headline');
       assert.equal('brief_google_doc_url' in data, false);
       assert.equal('draft_google_doc_url' in data, false);
