@@ -1,4 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { PresscartApiError } from '../api.js';
@@ -14,6 +14,7 @@ import {
   safeBuildCampaignArticlePageUrl,
   safeBuildPublisherArticlePageUrl,
   stripArticleFileFields,
+  type AppUrlConfig,
 } from '../utils/article-urls.js';
 import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
 import { assertGoogleDocUrl } from '../utils/file-upload.js';
@@ -24,7 +25,8 @@ import { jsonResult } from '../utils/tool-result.js';
 import { teamBySlugRoute, teamRoute } from '../utils/team-routes.js';
 import { encodePathSegment } from '../utils/url-segments.js';
 import { additiveWriteTool, readOnlyTool, replaceTool, updateTool } from './metadata.js';
-import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
+import { CANONICAL_TOOL_OUTPUT_SCHEMAS } from './output-schemas.js';
+import { paginationSchema, sortSchema, teamSlugSchema, uuidSchema } from './schemas.js';
 
 const articleSourceSchema = z.enum(['google_doc', 'file_attachment']);
 const publisherArticleStatusSchema = z.enum([
@@ -37,20 +39,22 @@ const publisherArticleStatusSchema = z.enum([
   'rejected',
 ]);
 
-const articleFileInputSchema = {
+const articleFileInputSchema = z.object({
   team_slug: teamSlugSchema,
-  article_id: z.string().uuid(),
+  article_id: uuidSchema,
   source: articleSourceSchema,
-  google_doc_url: z.string().trim().url().optional(),
-  file_id: z.string().uuid().optional(),
-};
+  google_doc_url: z.string().trim().pipe(z.url()).optional(),
+  file_id: uuidSchema.optional(),
+});
 
-type ArticleFileInput = z.infer<z.ZodObject<typeof articleFileInputSchema>>;
+type ArticleFileInput = z.infer<typeof articleFileInputSchema>;
 
-const complianceCheckInputSchema = {
+const complianceCheckInputShape = {
   team_slug: teamSlugSchema,
-  article_id: z.string().uuid().describe('Article ID from list_campaign_articles.'),
+  article_id: uuidSchema.describe('Article ID from list_campaign_articles.'),
 };
+
+const complianceCheckInputSchema = z.object(complianceCheckInputShape);
 
 const complianceCheckGuidance =
   'Claims findings are advisory and carry no points. The current client-written draft must pass before submit_article can move it to pending-publishing. ' +
@@ -65,7 +69,7 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
       title: 'List Publisher Articles',
       description:
         'List publisher-owned content/articles for a publisher team, matching the dashboard publisher content page. Use this when a publisher asks for their content, submitted articles, published content, articles needing updates, content status, or article URLs. This does not list buyer campaign articles; use list_campaign_articles after selecting a buyer campaign. When the user asks for an article URL, use article_page_url for the Presscart article page and live_url only when available; do not present brief or draft document links as article URLs.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
         ...paginationSchema,
         ...sortSchema,
@@ -90,13 +94,14 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
               .optional()
               .describe('Filter by end date using the API-supported date format.'),
             product_ids: z
-              .array(z.string().uuid())
+              .array(uuidSchema)
               .optional()
               .describe('Filter to publisher articles for specific product IDs.'),
           })
           .optional()
           .describe('Publisher-safe article filters from the dashboard content page.'),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_publisher_articles,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -105,7 +110,7 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
       const { team_slug, filters, ...params } = input;
       const query = appendQueryFilters(params as QueryParams, filters);
       const response = await api.get(teamRoute(team_slug, '/articles'), query);
-      return jsonResult(withPublisherArticleUrls(response));
+      return jsonResult(withPublisherArticleUrls(response, options.runtimeEnv));
     }
   );
 
@@ -115,13 +120,13 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
       title: 'Get Article',
       description:
         'Fetch status, metadata, compliance/live-check state, and the Presscart article_page_url for one article. Requires article_id; call list_campaign_articles or list_publisher_articles first if you do not have it. Publishers and buyers must review brief/draft documents directly in the Presscart web app at article_page_url; Google Doc links and draft/brief files are never exposed through MCP.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        article_id: z
-          .string()
-          .uuid()
-          .describe('Article ID from list_campaign_articles or list_publisher_articles.'),
-      },
+        article_id: uuidSchema.describe(
+          'Article ID from list_campaign_articles or list_publisher_articles.'
+        ),
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_article,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -145,7 +150,8 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
           articleResult.value,
           input.team_slug,
           input.article_id,
-          audience
+          audience,
+          options.runtimeEnv
         )
       );
     }
@@ -157,13 +163,13 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
       title: 'Get Article Order Line Items',
       description:
         'Fetch the article order line item and linked writing add-on line item for one article to check pricing and whether internal writing was purchased. Requires orders.read access and article_id from list_campaign_articles, list_publisher_articles, or get_article.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        article_id: z
-          .string()
-          .uuid()
-          .describe('Article ID from list_campaign_articles, list_publisher_articles, or get_article.'),
-      },
+        article_id: uuidSchema.describe(
+          'Article ID from list_campaign_articles, list_publisher_articles, or get_article.'
+        ),
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_article_order_line_items,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -182,19 +188,17 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
       title: 'Rename Article',
       description:
         'Rename an article by setting a new title (for example, to set a missing title before running start_article_compliance_check). Only updates the article name; does not change article status or publish articles.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        article_id: z
-          .string()
-          .uuid()
-          .describe('Article ID from list_campaign_articles or get_article.'),
+        article_id: uuidSchema.describe('Article ID from list_campaign_articles or get_article.'),
         name: z
           .string()
           .trim()
           .min(1)
           .max(500)
           .describe('New non-empty title for the article (max 500 characters).'),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.rename_article,
       annotations: updateTool,
     },
     async (input, extra) => {
@@ -215,6 +219,7 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
       description:
         'Use when the user already wrote their own article and wants to submit that article for review. For an uploaded file, call upload_files first and pass source=file_attachment with the returned file_id. For a Google Doc, pass source=google_doc with an HTTPS docs.google.com URL. Do not use this when the article has a writing add-on or the user wants Presscart internal writers to write the article; use request_article_writing instead.',
       inputSchema: articleFileInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.upload_article,
       annotations: updateTool,
     },
     async (input, extra) => {
@@ -236,6 +241,7 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
       description:
         'Use when the user already submitted their own article and wants to replace it with a newer article file or Google Doc. For an uploaded file, call upload_files first and pass source=file_attachment with the returned file_id. For a Google Doc, pass source=google_doc with an HTTPS docs.google.com URL. Do not use this for internal writer requests.',
       inputSchema: articleFileInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.replace_article_file,
       annotations: replaceTool,
     },
     async (input, extra) => {
@@ -260,6 +266,7 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
         'While the background check is queued or checking, poll this tool at modest intervals. Once it finishes, read outcome and the findings. ' +
         complianceCheckGuidance,
       inputSchema: complianceCheckInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_article_compliance_check,
       annotations: readOnlyTool,
     },
     async ({ team_slug, article_id }, extra) => {
@@ -281,13 +288,14 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
         'Use upload_article to supply a missing draft or replace_article_file to upload a revision. A running check of the same draft is reused. ' +
         'Poll get_article_compliance_check at modest intervals until it finishes, without calling start again. ' +
         complianceCheckGuidance,
-      inputSchema: {
-        ...complianceCheckInputSchema,
+      inputSchema: z.object({
+        ...complianceCheckInputShape,
         reason: z
           .enum(['recheck', 'retry', 'submit'])
           .optional()
           .describe('Reason for starting the check. Defaults to recheck.'),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.start_article_compliance_check,
       annotations: updateTool,
     },
     async ({ team_slug, article_id, reason = 'recheck' }, extra) => {
@@ -307,8 +315,8 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
       title: 'Request Compliance Check Review',
       description:
         'Ask the Presscart team to manually review the newest draft compliance check — either specific flagged issues (issue_ids) or the whole check when issue_ids is empty/omitted. Call get_article_compliance_check first to verify the check is in a reviewable state and inspect valid issue_ids (for claim findings, submit claims[].id — not claims[].issue_id). Side effect: posts the review request as a public article comment attributed to the signed-in user and alerts the Presscart review team, so confirm with the user first. Returns 409 PRESS_RELEASE_CHECK_NOT_REVIEWABLE while checking or once passed, 409 PRESS_RELEASE_REVIEW_ALREADY_WAITING when a review request is already waiting, and 422 UNKNOWN_PRESS_RELEASE_ISSUES for an unknown issue_id (including submitting claims[].issue_id instead of claims[].id).',
-      inputSchema: {
-        ...complianceCheckInputSchema,
+      inputSchema: z.object({
+        ...complianceCheckInputShape,
         issue_ids: z
           .array(
             z
@@ -330,7 +338,8 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
           .refine(value => !value.includes('\u0000'), 'note must not contain null bytes.')
           .optional()
           .describe('Optional context for the Presscart review team (max 2,000 characters).'),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.request_compliance_check_review,
       annotations: additiveWriteTool,
     },
     async ({ team_slug, article_id, issue_ids, note }, extra) => {
@@ -356,12 +365,13 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
         'For a draft the user wrote, this starts a background compliance check. The article enters scanning-for-compliance and moves to draft-ready-for-review only after it passes. ' +
         'Poll get_article_compliance_check for progress and findings. If the article enters needs-compliance-fixes, fix the draft, upload the revision with replace_article_file, and run start_article_compliance_check again. ' +
         'Use pending-publishing after the user approves the draft for publishing. Until a client-written draft passes, this action returns 409 with COMPLIANCE_CHECK_REQUIRED, COMPLIANCE_CHECK_RUNNING, COMPLIANCE_CHECK_FAILED, COMPLIANCE_CHECK_NEEDS_FIXES, or PRESS_RELEASE_RECHECK_REQUIRED.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        article_id: z.string().uuid(),
+        article_id: uuidSchema,
         action: z.enum(['draft-ready-for-review', 'pending-publishing']),
         feedback: z.string().trim().nullable().optional(),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.submit_article,
       annotations: updateTool,
     },
     async (input, extra) => {
@@ -381,10 +391,11 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
       title: 'Request Article Writing',
       description:
         'Use when the user does not have their own written article, the article has a writing add-on, or the user wants Presscart internal writers to write it. This starts the internal writing flow for the article. If the campaign questionnaire is missing, call upload_campaign_questionnaire first or ask the user for the questionnaire. Do not use upload_article unless the user is providing their own finished article file or Google Doc.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        article_id: z.string().uuid(),
-      },
+        article_id: uuidSchema,
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.request_article_writing,
       annotations: updateTool,
     },
     async (input, extra) => {
@@ -644,7 +655,8 @@ function sanitizeArticleDetailResponse(
   data: unknown,
   teamSlug: string,
   requestedArticleId: string,
-  audience: ArticleAudience
+  audience: ArticleAudience,
+  runtimeEnv?: AppUrlConfig
 ): unknown {
   if (!isRecord(data)) return sanitizeArticleValue(data);
 
@@ -658,7 +670,7 @@ function sanitizeArticleDetailResponse(
   let articlePageUrl: string | null = null;
   if (articleId) {
     if (audience === 'publisher') {
-      articlePageUrl = safeBuildPublisherArticlePageUrl(articleId);
+      articlePageUrl = safeBuildPublisherArticlePageUrl(articleId, runtimeEnv);
     } else if (audience === 'buyer') {
       const profileId =
         typeof data.profile_id === 'string' && data.profile_id.trim().length > 0
@@ -669,12 +681,15 @@ function sanitizeArticleDetailResponse(
           ? data.campaign_id.trim()
           : null;
       if (profileId && campaignId) {
-        articlePageUrl = safeBuildCampaignArticlePageUrl({
-          teamSlug,
-          profileId,
-          campaignId,
-          articleId,
-        });
+        articlePageUrl = safeBuildCampaignArticlePageUrl(
+          {
+            teamSlug,
+            profileId,
+            campaignId,
+            articleId,
+          },
+          runtimeEnv
+        );
       }
     }
   }
@@ -697,7 +712,7 @@ function sanitizeArticleMutationResponse(data: unknown): unknown {
   };
 }
 
-function withPublisherArticleUrls(data: unknown) {
+function withPublisherArticleUrls(data: unknown, runtimeEnv?: AppUrlConfig) {
   if (!isRecord(data) || !Array.isArray(data.records)) {
     return sanitizeArticleValue(data);
   }
@@ -717,7 +732,9 @@ function withPublisherArticleUrls(data: unknown) {
       if (!isRecord(record)) return sanitizeArticleValue(record);
 
       const articlePageUrl =
-        typeof record.id === 'string' ? safeBuildPublisherArticlePageUrl(record.id) : null;
+        typeof record.id === 'string'
+          ? safeBuildPublisherArticlePageUrl(record.id, runtimeEnv)
+          : null;
 
       return {
         ...projectSanitizedArticleRecord(record, PUBLISHER_ARTICLE_ALLOWED_FIELDS),

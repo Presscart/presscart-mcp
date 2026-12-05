@@ -148,7 +148,7 @@ test('submit_outlet_authorization only accepts PDF, DOC, or DOCX documents', asy
   });
 
   assert.equal(result.isError, true);
-  assert.match(readTextContent(result), /Input validation error[\s\S]*image\/png/);
+  assert.match(readTextContent(result), /Input validation error[\s\S]*document\.mime_type[\s\S]*application\/pdf/);
   assert.equal(calls.length, 0);
 });
 

@@ -35,7 +35,7 @@ test('upload_files posts multipart form data with files and optional folder_id',
       assert.equal(tool.config.annotations.readOnlyHint, false);
       assert.equal(tool.config.annotations.destructiveHint, false);
 
-      const parsed = z.object(tool.config.inputSchema).parse({
+      const parsed = tool.config.inputSchema.parse({
         team_slug: 'raintech',
         folder_id: ids.folderId,
         files: [
@@ -90,13 +90,13 @@ test('list_files forwards pagination, sort, search, and folder filters and strip
       const tool = getTool('list_files');
       assert.equal(tool.config.annotations.readOnlyHint, true);
 
-      const invalidSort = z.object(tool.config.inputSchema).safeParse({
+      const invalidSort = tool.config.inputSchema.safeParse({
         team_slug: 'raintech',
         sort_by: 'invalid_column',
       });
       assert.equal(invalidSort.success, false);
 
-      const parsed = z.object(tool.config.inputSchema).parse({
+      const parsed = tool.config.inputSchema.parse({
         team_slug: 'raintech',
         limit: 20,
         page: 2,
@@ -149,12 +149,12 @@ test('get_file fetches one file by UUID and strips sensitive fields', async () =
       assert.equal(tool.config.annotations.readOnlyHint, true);
 
       assert.equal(
-        z.object(tool.config.inputSchema).safeParse({ team_slug: 'raintech', file_id: 'bad-id' })
+        tool.config.inputSchema.safeParse({ team_slug: 'raintech', file_id: 'bad-id' })
           .success,
         false
       );
 
-      const parsed = z.object(tool.config.inputSchema).parse({
+      const parsed = tool.config.inputSchema.parse({
         team_slug: 'raintech',
         file_id: ids.fileId,
       });
@@ -184,7 +184,7 @@ test('delete_file archives a file via DELETE, returns wire shape { success: true
       assert.equal(tool.config.annotations.readOnlyHint, false);
       assert.equal(tool.config.annotations.destructiveHint, true);
 
-      const parsed = z.object(tool.config.inputSchema).parse({
+      const parsed = tool.config.inputSchema.parse({
         team_slug: 'raintech',
         file_id: ids.fileId,
       });
@@ -210,7 +210,7 @@ test('move_files moves files to a folder or root (folder_id: null) and validates
       assert.equal(tool.config.annotations.readOnlyHint, false);
       assert.equal(tool.config.annotations.destructiveHint, false);
 
-      const schema = z.object(tool.config.inputSchema);
+      const schema = tool.config.inputSchema;
       assert.equal(
         schema.safeParse({ team_slug: 'raintech', file_ids: [], folder_id: null }).success,
         false
@@ -274,13 +274,12 @@ test('delete_attachment detaches an attachment via DELETE, returns wire shape { 
       assert.equal(tool.config.annotations.destructiveHint, true);
 
       assert.equal(
-        z
-          .object(tool.config.inputSchema)
-          .safeParse({ team_slug: 'raintech', attachment_id: 'not-a-uuid' }).success,
+        tool.config.inputSchema.safeParse({ team_slug: 'raintech', attachment_id: 'not-a-uuid' })
+          .success,
         false
       );
 
-      const parsed = z.object(tool.config.inputSchema).parse({
+      const parsed = tool.config.inputSchema.parse({
         team_slug: 'raintech',
         attachment_id: ids.attachmentId,
       });

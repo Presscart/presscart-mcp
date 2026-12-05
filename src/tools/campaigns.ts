@@ -1,4 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import {
@@ -13,24 +13,21 @@ import {
   redactGoogleDocUrlsInValue,
   safeBuildCampaignArticlePageUrl,
   stripArticleFileFields,
+  type AppUrlConfig,
 } from '../utils/article-urls.js';
 import { formatServerError } from '../utils/errors.js';
 import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
-import {
-  additiveWriteTool,
-  addOrderItemsToCampaignOutputSchema,
-  readOnlyTool,
-  updateTool,
-} from './metadata.js';
+import { additiveWriteTool, readOnlyTool, updateTool } from './metadata.js';
+import { CANONICAL_TOOL_OUTPUT_SCHEMAS } from './output-schemas.js';
 import { orderItemRefSchema } from '../directory/output-schemas.js';
-import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
+import { paginationSchema, sortSchema, teamSlugSchema, uuidSchema } from './schemas.js';
 
 const uploadContentGroupInputSchema = z.object({
-  campaign_id: z.string().uuid().optional(),
+  campaign_id: uuidSchema.optional(),
   campaign_name: z.string().trim().min(1).optional(),
-  order_item_ids: z.array(z.string().uuid()).min(1),
+  order_item_ids: z.array(uuidSchema).min(1),
 });
 
 export function registerCampaignTools(server: McpServer, options: ServerOptions) {
@@ -40,9 +37,9 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
       title: 'Create Campaign',
       description:
         'Create a new Presscart campaign for a profile. Use only when the user explicitly wants a new campaign. If the user wants to use an existing campaign or is unsure, call list_campaigns first and let the user choose.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        profile_id: z.string().uuid(),
+        profile_id: uuidSchema,
         name: z.string().trim().min(1),
         objectives: z.string().trim().min(1),
         description: z.string().trim().nullable().optional(),
@@ -51,7 +48,8 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
         tone: z.string().trim().nullable().optional(),
         writing_samples: z.string().trim().nullable().optional(),
         file_id: z.string().trim().nullable().optional(),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.create_campaign,
       annotations: additiveWriteTool,
     },
     async (input, extra) => {
@@ -79,14 +77,15 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
       title: 'List Campaigns',
       description:
         'List campaigns for a profile in a team workspace. Use this when the user asks about campaign history/status, needs to select an existing campaign, or is adding purchased order items to a campaign. Do not call this only to recommend marketplace publication placements unless the user asks to connect the recommendations to an existing campaign.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        profile_id: z.string().uuid(),
+        profile_id: uuidSchema,
         ...paginationSchema,
         ...sortSchema,
         search: z.string().trim().min(1).optional(),
         include_archived: z.boolean().optional(),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_campaigns,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -107,10 +106,11 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
       title: 'Get Campaign',
       description:
         'Fetch one Presscart campaign by UUID. Use after list_campaigns when the user asks for details about a specific campaign, or before campaign-specific follow-up actions. Do not call this for every campaign in a list.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        campaign_id: z.string().uuid(),
-      },
+        campaign_id: uuidSchema,
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_campaign,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -127,9 +127,9 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
       title: 'Update Campaign',
       description:
         'Update an existing campaign and its questionnaire fields: name, description, objectives, keywords, target_audience, tone, writing_samples, and file_id. Provide at least one field to update; omitted fields remain unchanged, and nullable fields (description, keywords, target_audience, tone, writing_samples, file_id) can be cleared with null (objectives is not nullable). Does not edit article content or order items.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        campaign_id: z.string().uuid(),
+        campaign_id: uuidSchema,
         name: z.string().trim().min(1).optional(),
         description: z.string().nullable().optional(),
         objectives: z.string().optional(),
@@ -138,7 +138,8 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
         tone: z.string().nullable().optional(),
         writing_samples: z.string().nullable().optional(),
         file_id: z.string().nullable().optional(),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.update_campaign,
       annotations: updateTool,
     },
     async (input, extra) => {
@@ -165,20 +166,19 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
       title: 'List Campaign Articles',
       description:
         'List articles in a campaign. Use this after selecting a campaign or after add_order_items_to_campaign when the user wants to work on campaign articles. The response includes article records plus an article_queue summary with statuses, add-ons, and a recommended next article. If an article has add-ons, suggest request_article_writing instead of asking the user to upload their own article. When the user asks for an article URL, use article_page_url for the Presscart article page and live_url only when available; do not present brief or draft document links as article URLs.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        profile_id: z
-          .string()
-          .uuid()
+        profile_id: uuidSchema
           .optional()
           .describe(
             'Optional profile ID. Provide it when available so article_page_url can point directly to the campaign article page.'
           ),
-        campaign_id: z.string().uuid(),
+        campaign_id: uuidSchema,
         ...paginationSchema,
         ...sortSchema,
         include_archived: z.boolean().optional(),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_campaign_articles,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -194,6 +194,7 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
           teamSlug: team_slug,
           profileId: profile_id,
           campaignId: campaign_id,
+          runtimeEnv: options.runtimeEnv,
         })
       );
     }
@@ -205,19 +206,16 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
       title: 'Add Order Items To Campaign',
       description:
         'Assign all unassigned base placements (pending items not yet in a campaign) of a paid order to one campaign or split them across multiple new or existing campaigns in a single atomic call; add-ons attach automatically. Every pending base placement on the order must be covered exactly once across the call. Do not call this tool for unpaid, pending, draft, or checkout-created orders; if an order is not paid, tell the user it must be paid before its items can be added to a campaign. For a single campaign, pass exactly one of campaign_id or campaign_name (omit order_item_ids to assign all pending placements, or pass order_item_ids covering every pending base placement on the order). For multiple campaigns, pass groups covering every unassigned base placement across the groups (cannot be combined with top-level campaign_id, campaign_name, or order_item_ids). To assign only a partial subset of unassigned order items to an existing campaign, use assign_order_items_to_campaign instead.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        profile_id: z
-          .string()
-          .uuid()
-          .describe(
-            'The upload API takes the profile from the order; profile_id is used only as a fallback for article_page_url links if the order payload omits profile_id.'
-          ),
-        order_id: z.string().uuid(),
-        campaign_id: z.string().uuid().optional(),
+        profile_id: uuidSchema.describe(
+          'The upload API takes the profile from the order; profile_id is used only as a fallback for article_page_url links if the order payload omits profile_id.'
+        ),
+        order_id: uuidSchema,
+        campaign_id: uuidSchema.optional(),
         campaign_name: z.string().trim().min(1).optional(),
         order_item_ids: z
-          .array(z.string().uuid())
+          .array(uuidSchema)
           .min(1)
           .optional()
           .describe(
@@ -230,8 +228,8 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
           .describe(
             'Multi-campaign assignment groups. Each group must specify either campaign_id or campaign_name (not both) plus unique order_item_ids, and the union across all groups must cover every unassigned base placement on the order exactly once. To assign only a partial subset to an existing campaign, use assign_order_items_to_campaign instead. Cannot be combined with top-level campaign_id, campaign_name, or order_item_ids.'
           ),
-      },
-      outputSchema: addOrderItemsToCampaignOutputSchema,
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.add_order_items_to_campaign,
       annotations: updateTool,
     },
     async (input, extra) => {
@@ -313,6 +311,7 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
             teamSlug: input.team_slug,
             profileId: resolvedProfileId,
             campaignId,
+            runtimeEnv: options.runtimeEnv,
           }),
           campaign_ids: campaignIds,
         });
@@ -327,6 +326,7 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
         buildMultiCampaignAddOrderItemsResult(campaignIds, campaignQueues, {
           teamSlug: input.team_slug,
           profileId: resolvedProfileId,
+          runtimeEnv: options.runtimeEnv,
         })
       );
     }
@@ -338,11 +338,11 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
       title: 'Assign Order Items To Campaign',
       description:
         'Assign a subset of unassigned paid order items directly to an existing campaign without needing an order_id. Use list_profile_order_items to find unassigned order_item_ids and list_campaigns to choose campaign_id. For assigning all pending placements of a single order or splitting an order across multiple campaigns in one call, use add_order_items_to_campaign.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        campaign_id: z.string().uuid().describe('Existing campaign ID from list_campaigns.'),
+        campaign_id: uuidSchema.describe('Existing campaign ID from list_campaigns.'),
         order_item_ids: z
-          .array(z.string().uuid())
+          .array(uuidSchema)
           .min(1)
           .refine(hasUniqueCaseInsensitiveIds, {
             message: 'Order item IDs must be unique.',
@@ -350,7 +350,8 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
           .describe(
             'Unique unassigned paid order item IDs to assign directly to campaign_id. Use list_profile_order_items to find unassigned IDs.'
           ),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.assign_order_items_to_campaign,
       annotations: additiveWriteTool,
     },
     async (input, extra) => {
@@ -378,11 +379,11 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
       title: 'Move Order Items To Campaign',
       description:
         'Move 1 to 50 order items (and their articles) from their current campaign into the target campaign_id. Use list_campaigns to select the target campaign_id and list_profile_order_items or list_campaign_articles to find the order_item_ids.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        campaign_id: z.string().uuid().describe('Target campaign ID from list_campaigns.'),
+        campaign_id: uuidSchema.describe('Target campaign ID from list_campaigns.'),
         order_item_ids: z
-          .array(z.string().uuid())
+          .array(uuidSchema)
           .min(1)
           .max(50)
           .refine(hasUniqueCaseInsensitiveIds, {
@@ -391,7 +392,8 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
           .describe(
             '1 to 50 unique order item IDs (along with their articles) to move into campaign_id.'
           ),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.move_order_items_to_campaign,
       annotations: updateTool,
     },
     async (input, extra) => {
@@ -415,10 +417,11 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
       title: 'Get Campaign Article Status',
       description:
         'Get article status counts for a Presscart campaign. Use when the user asks for a campaign article/status summary. If list_campaign_articles was just called, prefer its article_queue/status information instead of making this extra request.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        campaign_id: z.string().uuid(),
-      },
+        campaign_id: uuidSchema,
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_campaign_article_status,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -437,9 +440,9 @@ type UploadContentPayloadGroup =
   | { campaign_name: string; order_item_ids: string[] };
 
 // One campaign id per request group, in request order.
-const uploadContentResponseSchema = z
-  .object({ campaign_ids: z.array(z.string().uuid()).min(1) })
-  .passthrough();
+const uploadContentResponseSchema = z.looseObject({
+  campaign_ids: z.array(uuidSchema).min(1),
+});
 
 type CampaignUpdateInput = {
   name?: string;
@@ -613,30 +616,26 @@ type AddedCampaign = {
   campaign_id: string;
 };
 
-const orderLineItemsResponseSchema = z
-  .object({
-    profile_id: z.string().nullable().optional(),
-    line_items: z
-      .array(
-        z
-          .object({
-            is_add_on: z.boolean().nullable().optional(),
-            order_items: z
-              .array(
-                orderItemRefSchema
-                  .partial()
-                  .extend({ is_add_on: z.boolean().nullable().optional() })
-                  .passthrough()
-              )
-              .nullable()
-              .optional(),
-          })
-          .passthrough()
-      )
-      .nullable()
-      .optional(),
-  })
-  .passthrough();
+const orderLineItemsResponseSchema = z.looseObject({
+  profile_id: z.string().nullable().optional(),
+  line_items: z
+    .array(
+      z.looseObject({
+        is_add_on: z.boolean().nullable().optional(),
+        order_items: z
+          .array(
+            orderItemRefSchema
+              .partial()
+              .extend({ is_add_on: z.boolean().nullable().optional() })
+              .loose()
+          )
+          .nullable()
+          .optional(),
+      })
+    )
+    .nullable()
+    .optional(),
+});
 
 type OrderLineItemsResponse = z.infer<typeof orderLineItemsResponseSchema>;
 
@@ -724,6 +723,7 @@ type CampaignArticleUrlContext = {
   teamSlug: string;
   profileId?: string;
   campaignId: string;
+  runtimeEnv?: AppUrlConfig;
 };
 
 export function buildCampaignArticlesResult(
@@ -804,7 +804,7 @@ export function buildAddOrderItemsToCampaignResult(
 function buildMultiCampaignAddOrderItemsResult(
   campaignIds: string[],
   campaignQueues: Array<{ campaignId: string; articleQueue: ArticleQueueResult }>,
-  urlContext: { teamSlug: string; profileId?: string }
+  urlContext: { teamSlug: string; profileId?: string; runtimeEnv?: AppUrlConfig }
 ) {
   const primaryCampaignId = campaignIds[0];
   const allItems: ArticleQueueItem[] = [];
@@ -825,6 +825,7 @@ function buildMultiCampaignAddOrderItemsResult(
         teamSlug: urlContext.teamSlug,
         profileId: urlContext.profileId,
         campaignId: entry.campaignId,
+        runtimeEnv: urlContext.runtimeEnv,
       })
     );
   }
@@ -877,7 +878,15 @@ function mapArticleQueueItems(
       article_id: article.id,
       ...(urlContext?.campaignId ? { campaign_id: urlContext.campaignId } : {}),
       article_page_url: urlContext
-        ? safeBuildCampaignArticlePageUrl({ ...urlContext, articleId: article.id })
+        ? safeBuildCampaignArticlePageUrl(
+            {
+              teamSlug: urlContext.teamSlug,
+              profileId: urlContext.profileId,
+              campaignId: urlContext.campaignId,
+              articleId: article.id,
+            },
+            urlContext.runtimeEnv
+          )
         : null,
       live_url: getArticleLiveUrl(article as Record<string, unknown>),
       name: article.name,
@@ -1018,7 +1027,15 @@ function withCampaignArticleUrls(
   return {
     ...omitInternalArticleUrls(article as Record<string, unknown>),
     article_page_url: urlContext
-      ? safeBuildCampaignArticlePageUrl({ ...urlContext, articleId: article.id })
+      ? safeBuildCampaignArticlePageUrl(
+          {
+            teamSlug: urlContext.teamSlug,
+            profileId: urlContext.profileId,
+            campaignId: urlContext.campaignId,
+            articleId: article.id,
+          },
+          urlContext.runtimeEnv
+        )
       : null,
     live_url: getArticleLiveUrl(article as Record<string, unknown>),
   };

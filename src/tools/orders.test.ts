@@ -675,7 +675,7 @@ test('create_order forwards Idempotency-Key header, apply_credits, and base outl
     () => jsonResponse(apiOrder()),
     async calls => {
       const tool = getTool('create_order');
-      const parsedInput = z.object(tool.config.inputSchema).parse({
+      const parsedInput = tool.config.inputSchema.parse({
         team_slug: 'raintech',
         profile_id: ids.profileId,
         idempotency_key: 'checkout-retry-001',
@@ -767,7 +767,7 @@ test('create_order rejects outlet_niche_id on add-on line items before calling f
         ],
       };
 
-      const schemaResult = z.object(tool.config.inputSchema).safeParse(invalidPayload);
+      const schemaResult = tool.config.inputSchema.safeParse(invalidPayload);
       assert.equal(schemaResult.success, false);
 
       await assert.rejects(
@@ -775,7 +775,7 @@ test('create_order rejects outlet_niche_id on add-on line items before calling f
         /outlet_niche_id cannot be set on add-on/
       );
 
-      const invalidKeyResult = z.object(tool.config.inputSchema).safeParse({
+      const invalidKeyResult = tool.config.inputSchema.safeParse({
         team_slug: 'raintech',
         profile_id: ids.profileId,
         idempotency_key: 'bad key with space',
@@ -871,7 +871,7 @@ test('get_team_credits fetches balanceSummarySchema wire shape and strips sensit
       assert.match(tool.config.description, /get_team_funding/);
 
       const result = await tool.handler(
-        z.object(tool.config.inputSchema).parse({ team_slug: 'raintech' }),
+        tool.config.inputSchema.parse({ team_slug: 'raintech' }),
         apiTokenExtra()
       );
 
@@ -898,14 +898,14 @@ test('get_order_approval fetches approval status and strips sensitive fields', a
       const tool = getTool('get_order_approval');
       assert.equal(tool.config.annotations.readOnlyHint, true);
 
-      const invalid = z.object(tool.config.inputSchema).safeParse({
+      const invalid = tool.config.inputSchema.safeParse({
         team_slug: 'raintech',
         approval_id: 'not-a-uuid',
       });
       assert.equal(invalid.success, false);
 
       const result = await tool.handler(
-        z.object(tool.config.inputSchema).parse({
+        tool.config.inputSchema.parse({
           team_slug: 'raintech',
           approval_id: ids.approvalId,
         }),
@@ -947,7 +947,7 @@ test('list_profile_order_items forwards filters, handles top-level array wire sh
       assert.equal(tool.config.annotations.readOnlyHint, true);
 
       const result = await tool.handler(
-        z.object(tool.config.inputSchema).parse({
+        tool.config.inputSchema.parse({
           team_slug: 'raintech',
           profile_id: ids.profileId,
           type: 'placement',
@@ -1028,7 +1028,7 @@ test('list_credit_transactions routes with required team_id over OAuth, maps fil
       assert.match(tool.config.description, /list_teams/);
       assert.match(tool.config.description, /created_at, amount, type/);
 
-      const schema = z.object(tool.config.inputSchema);
+      const schema = tool.config.inputSchema;
       const parsedExplicit = schema.parse({
         team_id: ids.teamId,
         limit: 20,
@@ -1093,7 +1093,7 @@ test('list_credit_transactions routes with required team_id over OAuth, maps fil
 });
 
 test('list_credit_transactions validates schema inputs and requires team_id', () => {
-  const schema = z.object(getTool('list_credit_transactions').config.inputSchema);
+  const schema = getTool('list_credit_transactions').config.inputSchema;
   assert.equal(schema.safeParse({}).success, false);
   assert.equal(schema.safeParse({ type: 'CREDIT' }).success, false);
   assert.equal(schema.safeParse({ team_id: 'not-a-uuid' }).success, false);
@@ -1156,7 +1156,7 @@ test('get_team_funding fetches team funding options over OAuth and strips sensit
       const tool = getTool('get_team_funding');
       assert.equal(tool.config.annotations.readOnlyHint, true);
 
-      const schema = z.object(tool.config.inputSchema);
+      const schema = tool.config.inputSchema;
       assert.equal(schema.safeParse({ team_slug: '' }).success, false);
       assert.equal(schema.safeParse({ team_slug: '../admin' }).success, false);
 
@@ -1215,7 +1215,7 @@ test('list_pending_swaps fetches profile pending swaps over OAuth, allowlists re
       const tool = getTool('list_pending_swaps');
       assert.equal(tool.config.annotations.readOnlyHint, true);
 
-      const schema = z.object(tool.config.inputSchema);
+      const schema = tool.config.inputSchema;
       assert.equal(
         schema.safeParse({ team_slug: 'raintech', profile_id: 'not-a-uuid' }).success,
         false

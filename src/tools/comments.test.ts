@@ -80,7 +80,7 @@ test('comments tools call the article-scoped comments API', async () => {
 });
 
 type RegisteredTool = {
-  config: { inputSchema: z.ZodRawShape };
+  config: { inputSchema: z.ZodType };
   handler: (input: Record<string, unknown>, extra: unknown) => Promise<unknown>;
 };
 
@@ -121,7 +121,7 @@ test('update_comment and archive_comment validate and percent-encode comment_id'
     for (const toolName of ['update_comment', 'archive_comment'] as const) {
       const tool = tools.get(toolName);
       assert.ok(tool);
-      const schema = z.object(tool.config.inputSchema);
+      const schema = tool.config.inputSchema;
 
       for (const badId of ['../other', 'a/b', 'a\\b', 'a?x=1', 'a#h', 'a%2Fb', '..', '.', 'a b', 'a\nb']) {
         const payload =

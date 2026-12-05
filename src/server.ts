@@ -1,4 +1,6 @@
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer, type ListToolsResult } from '@modelcontextprotocol/server';
+import type { SkillCatalog } from '@modelcontextprotocol/server/ext/skills';
+import type { McpAnalytics } from '@posthog/mcp';
 
 import {
   instrumentPresscartMcpServer,
@@ -7,10 +9,21 @@ import {
 import { DIRECTORY_SERVER_INSTRUCTIONS } from './directory/instructions.js';
 import { DIRECTORY_PROFILES, type DirectoryProfile } from './directory/policy.js';
 import { registerDirectoryTools } from './directory/tools/index.js';
-import { registerPresscartTools } from './tools/index.js';
+import { CANONICAL_SERVER_INSTRUCTIONS, getPresscartSkillsCatalog } from './skills/index.js';
+import { registerPresscartTools, resolveToolCatalogMode } from './tools/index.js';
 import { isRecord } from './utils/is-record.js';
 import type { ServerOptions } from './utils/tool-context.js';
 import { PACKAGE_VERSION } from './version.js';
+
+export type McpExchangeTracker = {
+  setAnalyticsHandle: (handle: McpAnalytics) => void;
+  trackHandler: (promise: Promise<unknown>) => void;
+};
+
+export type CreateMcpServerOptions = ServerOptions & {
+  skillsCatalog?: SkillCatalog;
+  exchangeTracker?: McpExchangeTracker;
+};
 
 type RequestHandler = (request: unknown, extra: unknown) => Promise<unknown>;
 
@@ -45,40 +58,80 @@ type CachedToolsListEntry = {
 const staticToolsListCache = new Map<string, CachedToolsListEntry>();
 
 export function createPresscartMcpServer(
-  options: ServerOptions = {},
+  options: CreateMcpServerOptions = {},
   analytics?: PostHogMcpAnalyticsClient,
-) {
-  const server = new McpServer({
-    name: 'presscart',
-    version: PACKAGE_VERSION,
-  });
-
-  registerPresscartTools(server, options);
-  // Wrap the SDK's static tools/list schema compilation before @posthog/mcp wraps tools/list,
-  // so repeated sessions reuse compiled JSON schemas while PostHog still observes every listing.
-  cacheStaticToolsList(server, 'legacy');
-
-  if (analytics) {
-    instrumentPresscartMcpServer(server, analytics, {
-      profile: 'legacy',
-      getSessionAuthInfo: options.getSessionAuthInfo,
-    });
-  }
-
-  return server;
-}
-
-export function createDirectoryMcpServer(
-  profile: DirectoryProfile,
-  options: ServerOptions = {},
-  analytics?: PostHogMcpAnalyticsClient,
-) {
+): McpServer {
+  const mode = resolveToolCatalogMode(options.hasPublisherTeam);
   const server = new McpServer(
     {
       name: 'presscart',
       version: PACKAGE_VERSION,
     },
-    { instructions: DIRECTORY_SERVER_INSTRUCTIONS },
+    {
+      instructions: CANONICAL_SERVER_INSTRUCTIONS,
+      cacheHints: {
+        'server/discover': { ttlMs: 300_000, cacheScope: 'public' },
+        'tools/list': { ttlMs: 60_000, cacheScope: 'private' },
+      },
+    },
+  );
+
+  registerPresscartTools(server, options);
+  // Attach Skills ONLY on canonical /mcp before connecting, instrumentation, and handler tracking.
+  options.skillsCatalog?.attach(server);
+  // Wrap the SDK's static tools/list schema compilation via setRequestHandler BEFORE @posthog/mcp
+  // wraps tools/list, so repeated sessions reuse compiled JSON schemas, Server._wrapHandler still
+  // attaches cacheHints on 2026-07-28 responses, and PostHog still observes every listing.
+  cacheStaticToolsList(server, `legacy:${mode}`);
+
+  if (analytics) {
+    const handle = instrumentPresscartMcpServer(server, analytics, {
+      profile: 'legacy',
+      getSessionAuthInfo: options.getSessionAuthInfo,
+    });
+    options.exchangeTracker?.setAnalyticsHandle(handle);
+  }
+
+  if (options.exchangeTracker) {
+    installExchangeTracker(server, options.exchangeTracker);
+  }
+
+  return server;
+}
+
+export async function createPresscartMcpServerWithSkills(
+  options: CreateMcpServerOptions = {},
+  analytics?: PostHogMcpAnalyticsClient,
+): Promise<McpServer> {
+  const skillsCatalog =
+    options.skillsCatalog ??
+    (await getPresscartSkillsCatalog(resolveToolCatalogMode(options.hasPublisherTeam)));
+  return createPresscartMcpServer(
+    {
+      ...options,
+      skillsCatalog,
+    },
+    analytics,
+  );
+}
+
+export function createDirectoryMcpServer(
+  profile: DirectoryProfile,
+  options: CreateMcpServerOptions = {},
+  analytics?: PostHogMcpAnalyticsClient,
+): McpServer {
+  const server = new McpServer(
+    {
+      name: 'presscart',
+      version: PACKAGE_VERSION,
+    },
+    {
+      instructions: DIRECTORY_SERVER_INSTRUCTIONS,
+      cacheHints: {
+        'server/discover': { ttlMs: 300_000, cacheScope: 'public' },
+        'tools/list': { ttlMs: 300_000, cacheScope: 'public' },
+      },
+    },
   );
 
   registerDirectoryTools(server, profile, options);
@@ -87,10 +140,15 @@ export function createDirectoryMcpServer(
   }
 
   if (analytics) {
-    instrumentPresscartMcpServer(server, analytics, {
+    const handle = instrumentPresscartMcpServer(server, analytics, {
       profile: profile.id,
       getSessionAuthInfo: options.getSessionAuthInfo,
     });
+    options.exchangeTracker?.setAnalyticsHandle(handle);
+  }
+
+  if (options.exchangeTracker) {
+    installExchangeTracker(server, options.exchangeTracker);
   }
 
   return server;
@@ -102,25 +160,25 @@ function cacheStaticToolsList(server: McpServer, cacheKey: string) {
   const baselineSnapshot = getRegisteredToolSnapshots(server);
   if (!handlers || !originalHandler || !baselineSnapshot) return;
 
-  handlers.set('tools/list', async (request, extra) => {
+  server.server.setRequestHandler('tools/list', async (request, extra) => {
     if (hasCursor(request)) {
-      return originalHandler(request, extra);
+      return (await originalHandler(request, extra)) as ListToolsResult;
     }
 
     const currentSnapshot = getRegisteredToolSnapshots(server);
     if (!currentSnapshot || !sameToolSnapshots(currentSnapshot, baselineSnapshot)) {
-      return originalHandler(request, extra);
+      return (await originalHandler(request, extra)) as ListToolsResult;
     }
 
     let cached = staticToolsListCache.get(cacheKey);
     if (cached && !sameToolMetadata(cached.toolMetadata, currentSnapshot)) {
-      return originalHandler(request, extra);
+      return (await originalHandler(request, extra)) as ListToolsResult;
     }
 
     if (!cached) {
       const result = await originalHandler(request, extra);
       if (!isCachedToolsListResult(result)) {
-        return result;
+        return result as ListToolsResult;
       }
       cached = {
         toolMetadata: currentSnapshot.map(({ name, title, description }) => ({
@@ -128,13 +186,69 @@ function cacheStaticToolsList(server: McpServer, cacheKey: string) {
           title,
           description,
         })),
-        result,
+        result: cloneToolsListResult(result),
       };
       staticToolsListCache.set(cacheKey, cached);
     }
 
-    return cloneToolsListResult(cached.result);
+    return cloneToolsListResult(cached.result) as ListToolsResult;
   });
+}
+
+function installExchangeTracker(server: McpServer, tracker: McpExchangeTracker) {
+  const handlers = getRequestHandlers(server);
+  if (!handlers) return;
+
+  for (const [method, handler] of [...handlers.entries()]) {
+    handlers.set(method, wrapTrackedHandler(handler, tracker));
+  }
+
+  const lowLevel = server.server as unknown as {
+    setRequestHandler?: (...args: unknown[]) => unknown;
+  };
+  if (typeof lowLevel.setRequestHandler === 'function') {
+    const originalSetRequestHandler = lowLevel.setRequestHandler.bind(server.server);
+    lowLevel.setRequestHandler = (...args: unknown[]) => {
+      const result = originalSetRequestHandler(...args);
+      const method = typeof args[0] === 'string' ? args[0] : undefined;
+      if (method !== undefined) {
+        const registered = handlers.get(method);
+        if (registered) {
+          handlers.set(method, wrapTrackedHandler(registered, tracker));
+        }
+      }
+      return result;
+    };
+  }
+}
+
+function wrapTrackedHandler(
+  handler: RequestHandler,
+  tracker: McpExchangeTracker,
+): RequestHandler {
+  return (request, extra) => {
+    let invocation: Promise<unknown>;
+    try {
+      invocation = Promise.resolve(handler(request, extra));
+    } catch (error) {
+      const rejected = Promise.reject(error);
+      tracker.trackHandler(
+        rejected.then(
+          () => undefined,
+          () => undefined,
+        ),
+      );
+      return rejected;
+    }
+
+    tracker.trackHandler(
+      invocation.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return invocation;
+  };
 }
 
 function getRegisteredToolSnapshots(server: McpServer): RegisteredToolSnapshot[] | undefined {
@@ -235,8 +349,10 @@ function isCachedToolsListResult(value: unknown): value is CachedToolsListResult
 }
 
 function cloneToolsListResult(result: CachedToolsListResult): CachedToolsListResult {
-  return {
-    ...result,
-    tools: result.tools.map(tool => ({ ...tool })),
-  };
+  const copy: Record<string, unknown> = {};
+  for (const key of Object.keys(result)) {
+    copy[key] = result[key];
+  }
+  copy.tools = result.tools.map(tool => ({ ...tool }));
+  return copy as CachedToolsListResult;
 }

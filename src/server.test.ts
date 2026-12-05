@@ -2,21 +2,39 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
+import {
+  createMcpHandler,
+  ProtocolError,
+  ProtocolErrorCode,
+  type AuthInfo,
+} from '@modelcontextprotocol/server';
+import type { McpAnalytics } from '@posthog/mcp';
 
 process.env.PRESSCART_API_URL = 'https://api.presscart.test';
 process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 delete process.env.PRESSCART_APP_URL;
 
 const { createPostHogMcpClient } = await import('./analytics.js');
-const { createDirectoryMcpServer, createPresscartMcpServer } = await import('./server.js');
+const {
+  createDirectoryMcpServer,
+  createPresscartMcpServer,
+  createPresscartMcpServerWithSkills,
+} = await import('./server.js');
 const { DIRECTORY_PROFILES, DIRECTORY_PROFILE_IDS, STAGE_A_TOOLS } = await import(
   './directory/policy.js'
 );
 const { DIRECTORY_SERVER_INSTRUCTIONS } = await import('./directory/instructions.js');
-const { connectInMemoryClient, readTextContent, withStubbedFetch, jsonResponse } = await import(
+const { connectInMemoryClient, withStubbedFetch, jsonResponse } = await import(
   './directory/mcp-client.fixtures.js'
 );
 const { LEGACY_TOOL_COUNT, LEGACY_TOOL_NAMES } = await import('./legacy-tools.fixtures.js');
+const {
+  CANONICAL_SERVER_INSTRUCTIONS,
+  CLIENT_SKILL_NAMES,
+  getPresscartSkillsCatalog,
+  PUBLISHER_SKILL_NAMES,
+} = await import('./skills/index.js');
+const { PUBLISHER_ONLY_TOOL_NAMES, resolveToolCatalogMode } = await import('./tools/index.js');
 
 const EXPECTED_ANNOTATIONS = {
   readOnlyHint: true,
@@ -25,8 +43,10 @@ const EXPECTED_ANNOTATIONS = {
   openWorldHint: false,
 };
 
-const oauthAuthInfo = {
+const oauthAuthInfo: AuthInfo = {
   token: 'oauth-access-token',
+  clientId: 'test-client',
+  scopes: [],
   extra: { source: 'mcp', sub: 'user-1', oauth_grant_id: 'grant-1' },
 };
 
@@ -111,9 +131,15 @@ for (const profileId of DIRECTORY_PROFILE_IDS) {
             'list_tags',
             'invented_tool',
           ]) {
-            const result = await client.callTool({ name, arguments: {} });
-            assert.equal(result.isError, true, name);
-            assert.match(readTextContent(result), new RegExp(`Tool ${name} not found`), name);
+            await assert.rejects(
+              () => client.callTool({ name, arguments: {} }),
+              error => {
+                assert.ok(error instanceof ProtocolError, `${name} should reject with ProtocolError`);
+                assert.equal(error.code, ProtocolErrorCode.InvalidParams, name);
+                assert.match(error.message, new RegExp(`Tool ${name} not found`), name);
+                return true;
+              },
+            );
           }
           assert.equal(requests.length, 0);
         } finally {
@@ -371,5 +397,920 @@ test('tools/list cache detects in-place tool updates after initial listing witho
   } finally {
     await mutated.close();
     await fresh.close();
+  }
+});
+
+// ============================================================================
+// Slice 3 / MCP 2.0 coverage: outputSchema, role filtering, Skills,
+// dual-era output validation, cacheHints, runtimeEnv, and exchangeTracker
+// ============================================================================
+
+const TEST_IDS = {
+  teamId: '0f9c2a52-1d7b-4c55-9b0e-3f4f6c1a2b3c',
+  profileId: '6b2f4eb8-46db-4ef2-9c44-46b94a7049c7',
+  productId: '9d1e2f3a-4b5c-4d6e-8f70-819203a4b5c6',
+  orderId: '0f9f6c55-4f8c-4c55-9a0a-3a7c1b2d4e5f',
+  approvalId: '5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d',
+  fileId: '7e8f9a0b-1c2d-4e3f-8a5b-6c7d8e9f0a1b',
+  campaignId: '2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e',
+  articleId: '3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f',
+};
+
+type JsonRpcResponseBody = {
+  jsonrpc: '2.0';
+  id: number | string | null;
+  result?: Record<string, unknown>;
+  error?: { code: number; message: string; data?: unknown };
+};
+
+async function postModernJsonRpc(
+  handler: ReturnType<typeof createMcpHandler>,
+  method: string,
+  params: Record<string, unknown> = {},
+  authInfo?: AuthInfo,
+): Promise<{ status: number; body: JsonRpcResponseBody }> {
+  const payload = {
+    jsonrpc: '2.0',
+    id: 1,
+    method,
+    params: {
+      ...params,
+      _meta: {
+        'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+        'io.modelcontextprotocol/clientCapabilities': {},
+        'io.modelcontextprotocol/clientInfo': { name: 'presscart-test-client', version: '1.0.0' },
+      },
+    },
+  };
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+    'mcp-protocol-version': '2026-07-28',
+    'mcp-method': method,
+  };
+  if (method === 'tools/call' && typeof params.name === 'string') {
+    headers['mcp-name'] = params.name;
+  }
+  const request = new Request('https://mcp.presscart.test/mcp', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const response = await handler.fetch(request, authInfo ? { authInfo } : undefined);
+  const body = (await response.json()) as JsonRpcResponseBody;
+  return { status: response.status, body };
+}
+
+async function postLegacyJsonRpc(
+  handler: ReturnType<typeof createMcpHandler>,
+  method: string,
+  params: Record<string, unknown> = {},
+  authInfo?: AuthInfo,
+): Promise<{ status: number; body: JsonRpcResponseBody }> {
+  const request = new Request('https://mcp.presscart.test/mcp', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      'mcp-protocol-version': '2025-11-25',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method,
+      params,
+    }),
+  });
+  const response = await handler.fetch(request, authInfo ? { authInfo } : undefined);
+  const contentType = response.headers.get('content-type') ?? '';
+  if (contentType.includes('text/event-stream')) {
+    const sseText = await response.text();
+    const dataLine = sseText
+      .split('\n')
+      .find(line => line.startsWith('data: '));
+    assert.ok(dataLine, `expected SSE data line in response: ${sseText}`);
+    return {
+      status: response.status,
+      body: JSON.parse(dataLine.slice('data: '.length)) as JsonRpcResponseBody,
+    };
+  }
+  const body = (await response.json()) as JsonRpcResponseBody;
+  return { status: response.status, body };
+}
+
+async function startPostHogCaptureServer() {
+  const capturedEvents: Array<{ event?: string; properties?: Record<string, unknown> }> = [];
+  const httpServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks);
+      const bodyText =
+        req.headers['content-encoding'] === 'gzip'
+          ? gunzipSync(raw).toString('utf8')
+          : raw.toString('utf8');
+      if (bodyText.length > 0) {
+        const parsed = JSON.parse(bodyText) as {
+          batch?: Array<{ event?: string; properties?: Record<string, unknown> }>;
+        };
+        if (Array.isArray(parsed.batch)) {
+          capturedEvents.push(...parsed.batch);
+        }
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 1, results: {} }));
+    });
+  });
+  await new Promise<void>(resolve => httpServer.listen(0, '127.0.0.1', () => resolve()));
+  const address = httpServer.address();
+  assert.ok(address && typeof address === 'object');
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_server_mcp2_key',
+    host: `http://127.0.0.1:${address.port}`,
+    serverBuild: 'test-build-mcp2',
+    edgeMode: true,
+  });
+  return {
+    capturedEvents,
+    analytics,
+    close: async () => {
+      await analytics.shutdown();
+      await new Promise<void>((resolve, reject) =>
+        httpServer.close(err => (err ? reject(err) : resolve())),
+      );
+    },
+  };
+}
+
+test('all 86 canonical tools and 10 directory tools declare object outputSchema and canonical server advertises instructions', async () => {
+  const canonical = await connectInMemoryClient(createPresscartMcpServer({}));
+  try {
+    assert.equal(canonical.client.getInstructions(), CANONICAL_SERVER_INSTRUCTIONS);
+    const { tools } = await canonical.client.listTools();
+    assert.equal(tools.length, LEGACY_TOOL_COUNT);
+    assert.equal(tools.length, 86);
+    for (const tool of tools) {
+      assert.ok(tool.outputSchema, `${tool.name} must advertise an outputSchema`);
+      assert.equal(tool.outputSchema.type, 'object', `${tool.name} outputSchema must be type object`);
+    }
+  } finally {
+    await canonical.close();
+  }
+
+  for (const profileId of DIRECTORY_PROFILE_IDS) {
+    const dir = await connectInMemoryClient(directoryServer(profileId));
+    try {
+      const { tools } = await dir.client.listTools();
+      assert.equal(tools.length, 10);
+      for (const tool of tools) {
+        assert.ok(tool.outputSchema, `${profileId}:${tool.name} must advertise an outputSchema`);
+        assert.equal(tool.outputSchema.type, 'object', `${profileId}:${tool.name} outputSchema must be type object`);
+      }
+    } finally {
+      await dir.close();
+    }
+  }
+});
+
+test('role-filtered tools/list omits the exact 23 publisher-only tools for hasPublisherTeam=false without poisoning full catalogs', async () => {
+  assert.equal(PUBLISHER_ONLY_TOOL_NAMES.size, 23);
+  for (const name of PUBLISHER_ONLY_TOOL_NAMES) {
+    assert.equal(
+      (LEGACY_TOOL_NAMES as readonly string[]).includes(name),
+      true,
+      `${name} must be a canonical tool`,
+    );
+  }
+  assert.equal(resolveToolCatalogMode(false), 'client');
+  assert.equal(resolveToolCatalogMode(true), 'all');
+  assert.equal(resolveToolCatalogMode(undefined), 'all');
+
+  const expectedClientToolNames = LEGACY_TOOL_NAMES.filter(
+    name => !PUBLISHER_ONLY_TOOL_NAMES.has(name),
+  );
+  assert.equal(expectedClientToolNames.length, 63);
+
+  const clientServer = createPresscartMcpServer({ hasPublisherTeam: false });
+  const publisherServer = createPresscartMcpServer({ hasPublisherTeam: true });
+  const defaultServer = createPresscartMcpServer({});
+
+  const registeredClientTools = Object.keys(
+    (clientServer as unknown as { _registeredTools: Record<string, unknown> })._registeredTools,
+  );
+  assert.deepEqual(registeredClientTools, expectedClientToolNames);
+
+  const clientConn = await connectInMemoryClient(clientServer);
+  const publisherConn = await connectInMemoryClient(publisherServer);
+  const defaultConn = await connectInMemoryClient(defaultServer);
+
+  try {
+    const clientList = await clientConn.client.listTools();
+    const publisherList = await publisherConn.client.listTools();
+    const defaultList = await defaultConn.client.listTools();
+
+    assert.equal(clientList.tools.length, 63);
+    assert.deepEqual(
+      clientList.tools.map(t => t.name),
+      expectedClientToolNames,
+    );
+    assert.equal(publisherList.tools.length, 86);
+    assert.deepEqual(
+      publisherList.tools.map(t => t.name),
+      LEGACY_TOOL_NAMES,
+    );
+    assert.equal(defaultList.tools.length, 86);
+    assert.deepEqual(
+      defaultList.tools.map(t => t.name),
+      LEGACY_TOOL_NAMES,
+    );
+
+    // 4 shared/crossover tools MUST remain visible in buyer-only ('client') mode.
+    const clientToolSet = new Set(clientList.tools.map(t => t.name));
+    for (const sharedTool of [
+      'list_tags',
+      'list_disclaimers',
+      'list_product_types',
+      'get_publisher_onboarding_status',
+    ]) {
+      assert.equal(clientToolSet.has(sharedTool), true, `${sharedTool} must stay in client mode`);
+    }
+
+    // Calling any omitted publisher-only tool MUST fail with Tool not found and zero API calls.
+    await withStubbedFetch(
+      () => jsonResponse({}),
+      async requests => {
+        for (const hiddenTool of [
+          'list_outlets',
+          'create_outlet',
+          'list_outlet_channels',
+          'create_product',
+          'list_order_items',
+          'list_publisher_articles',
+          'get_publisher_agreement_status',
+        ]) {
+          await assert.rejects(
+            () => clientConn.client.callTool({ name: hiddenTool, arguments: {} }),
+            error => {
+              assert.ok(error instanceof ProtocolError);
+              assert.equal(error.code, ProtocolErrorCode.InvalidParams);
+              assert.match(error.message, new RegExp(`Tool ${hiddenTool} not found`));
+              return true;
+            },
+          );
+        }
+        assert.equal(requests.length, 0);
+      },
+    );
+
+    // Second pass confirms legacy:client and legacy:all caches stay isolated.
+    const secondClientConn = await connectInMemoryClient(
+      createPresscartMcpServer({ hasPublisherTeam: false }),
+    );
+    const secondAllConn = await connectInMemoryClient(
+      createPresscartMcpServer({ hasPublisherTeam: true }),
+    );
+    try {
+      assert.equal((await secondClientConn.client.listTools()).tools.length, 63);
+      assert.equal((await secondAllConn.client.listTools()).tools.length, 86);
+    } finally {
+      await secondClientConn.close();
+      await secondAllConn.close();
+    }
+  } finally {
+    await clientConn.close();
+    await publisherConn.close();
+    await defaultConn.close();
+  }
+});
+
+test('createPresscartMcpServerWithSkills attaches persona-scoped skills (4 client / 6 all) and directory servers never attach skills', async () => {
+  const clientHandler = createMcpHandler(
+    () => createPresscartMcpServerWithSkills({ hasPublisherTeam: false }),
+    { legacy: 'stateless' },
+  );
+  const allHandler = createMcpHandler(
+    () => createPresscartMcpServerWithSkills({ hasPublisherTeam: true }),
+    { legacy: 'stateless' },
+  );
+  const catalog = await getPresscartSkillsCatalog('all');
+  const directoryHandler = createMcpHandler(
+    () =>
+      createDirectoryMcpServer(DIRECTORY_PROFILES.openai, {
+        skillsCatalog: catalog,
+        getSessionAuthInfo: () => oauthAuthInfo,
+      }),
+    { legacy: 'stateless' },
+  );
+
+  try {
+    const clientDiscover = await postModernJsonRpc(clientHandler, 'server/discover');
+    assert.equal(clientDiscover.status, 200);
+    const clientExtensions = (
+      clientDiscover.body.result?.capabilities as { extensions?: Record<string, unknown> }
+    )?.extensions;
+    assert.ok(clientExtensions?.['io.modelcontextprotocol/skills']);
+
+    const clientSkills = await postModernJsonRpc(clientHandler, 'skills/list');
+    assert.equal(clientSkills.status, 200);
+    const clientSkillEntries = clientSkills.body.result?.skills as Array<{
+      uri: string;
+      frontmatter: { name: string };
+    }>;
+    assert.equal(clientSkillEntries.length, 4);
+    assert.deepEqual(
+      clientSkillEntries.map(s => s.frontmatter.name).sort(),
+      [...CLIENT_SKILL_NAMES].sort(),
+    );
+    assert.equal(clientSkills.body.result?.ttlMs, 300_000);
+    assert.equal(clientSkills.body.result?.cacheScope, 'private');
+
+    const getSkillRes = await postModernJsonRpc(clientHandler, 'skills/get', {
+      uri: 'skill://presscart/discover-and-order-placements/SKILL.md',
+    });
+    assert.equal(getSkillRes.status, 200);
+    assert.equal(
+      (getSkillRes.body.result?.skill as { frontmatter?: { name?: string } })?.frontmatter?.name,
+      'discover-and-order-placements',
+    );
+
+    const allSkills = await postModernJsonRpc(allHandler, 'skills/list');
+    assert.equal(allSkills.status, 200);
+    const allSkillEntries = allSkills.body.result?.skills as Array<{
+      uri: string;
+      frontmatter: { name: string };
+    }>;
+    assert.equal(allSkillEntries.length, 6);
+    assert.deepEqual(
+      allSkillEntries.map(s => s.frontmatter.name).sort(),
+      [...CLIENT_SKILL_NAMES, ...PUBLISHER_SKILL_NAMES].sort(),
+    );
+
+    // Directory servers MUST NEVER attach skills even when skillsCatalog is supplied in options.
+    const dirDiscover = await postModernJsonRpc(directoryHandler, 'server/discover');
+    assert.equal(dirDiscover.status, 200);
+    const dirExtensions = (
+      dirDiscover.body.result?.capabilities as { extensions?: Record<string, unknown> } | undefined
+    )?.extensions;
+    assert.equal(dirExtensions?.['io.modelcontextprotocol/skills'], undefined);
+
+    const dirSkills = await postModernJsonRpc(directoryHandler, 'skills/list');
+    assert.ok(dirSkills.body.error, 'directory server must reject skills/list');
+  } finally {
+    await clientHandler.close();
+    await allHandler.close();
+    await directoryHandler.close();
+  }
+});
+
+test('real McpServer tools/call output validation succeeds across both 2026-07-28 and 2025-11-25 eras for checkout, PENDING_APPROVAL, array { records }, and empty/scalar { value }', async () => {
+  const mcpHandler = createMcpHandler(
+    ({ authInfo }) =>
+      createPresscartMcpServer({
+        getSessionAuthInfo: () => authInfo ?? oauthAuthInfo,
+      }),
+    { legacy: 'stateless' },
+  );
+  const inMemory = await connectInMemoryClient(
+    createPresscartMcpServer({
+      getSessionAuthInfo: () => oauthAuthInfo,
+    }),
+  );
+
+  let deleteMode: 'empty_204' | 'scalar_true' = 'empty_204';
+  let checkoutMode: 'normal' | 'pending_approval' = 'normal';
+
+  const responder = (request: { method: string; url: URL }) => {
+    if (request.url.pathname === '/teams/acme-media/orders/checkout') {
+      if (checkoutMode === 'pending_approval') {
+        return jsonResponse(
+          {
+            status: 'pending_approval',
+            approval_id: TEST_IDS.approvalId,
+            amount: 500,
+            monthly_cap: 1000,
+            spent_this_month: 600,
+            expires_at: '2026-12-08T00:00:00.000Z',
+            message: 'Awaiting owner approval.',
+          },
+          202,
+        );
+      }
+      return jsonResponse({
+        id: TEST_IDS.orderId,
+        reference_number: 'ORD12345',
+        status: 'PENDING',
+        payment_status: 'PENDING',
+        subtotal: 100,
+        discount: 0,
+        processing_fee: 3,
+        credits_applied: 0,
+        total: 103,
+        checkout_link: 'https://checkout.presscart.test/pay/ORD12345',
+      });
+    }
+    if (request.url.pathname === '/teams/acme-media/folders') {
+      return jsonResponse([{ id: 'folder-1', name: 'Press Kits' }]);
+    }
+    if (request.url.pathname === `/teams/acme-media/files/${TEST_IDS.fileId}`) {
+      if (deleteMode === 'empty_204') {
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse(true);
+    }
+    return jsonResponse({ ok: true });
+  };
+
+  const orderArgs = {
+    team_slug: 'acme-media',
+    profile_id: TEST_IDS.profileId,
+    line_items: [{ product_id: TEST_IDS.productId, quantity: 1, is_add_on: false }],
+  };
+
+  try {
+    await withStubbedFetch(responder, async () => {
+      // 1. Normal checkout across 2026-07-28, 2025-11-25 HTTP stateless, and 2025 InMemoryTransport
+      checkoutMode = 'normal';
+      const modernOrder = await postModernJsonRpc(
+        mcpHandler,
+        'tools/call',
+        { name: 'create_order', arguments: orderArgs },
+        oauthAuthInfo,
+      );
+      assert.equal(modernOrder.status, 200);
+      assert.equal(modernOrder.body.result?.isError, undefined);
+      assert.equal(
+        (modernOrder.body.result?.structuredContent as Record<string, unknown>)?.reference_number,
+        'ORD12345',
+      );
+
+      const legacyOrder = await postLegacyJsonRpc(
+        mcpHandler,
+        'tools/call',
+        { name: 'create_order', arguments: orderArgs },
+        oauthAuthInfo,
+      );
+      assert.equal(legacyOrder.status, 200);
+      assert.equal(legacyOrder.body.result?.isError, undefined);
+      assert.equal(
+        (legacyOrder.body.result?.structuredContent as Record<string, unknown>)?.total,
+        103,
+      );
+
+      const memOrder = await inMemory.client.callTool({ name: 'create_order', arguments: orderArgs });
+      assert.equal(memOrder.isError, undefined);
+      assert.equal((memOrder.structuredContent as Record<string, unknown>)?.total, 103);
+
+      // 2. PENDING_APPROVAL across both eras
+      checkoutMode = 'pending_approval';
+      const modernApproval = await postModernJsonRpc(
+        mcpHandler,
+        'tools/call',
+        { name: 'create_order', arguments: orderArgs },
+        oauthAuthInfo,
+      );
+      assert.equal(modernApproval.status, 200);
+      assert.equal(modernApproval.body.result?.isError, undefined);
+      assert.equal(
+        (modernApproval.body.result?.structuredContent as Record<string, unknown>)?.status,
+        'pending_approval',
+      );
+
+      const legacyApproval = await postLegacyJsonRpc(
+        mcpHandler,
+        'tools/call',
+        { name: 'create_order', arguments: orderArgs },
+        oauthAuthInfo,
+      );
+      assert.equal(legacyApproval.status, 200);
+      assert.equal(legacyApproval.body.result?.isError, undefined);
+      assert.equal(
+        (legacyApproval.body.result?.structuredContent as Record<string, unknown>)?.approval_id,
+        TEST_IDS.approvalId,
+      );
+
+      const memApproval = await inMemory.client.callTool({ name: 'create_order', arguments: orderArgs });
+      assert.equal(memApproval.isError, undefined);
+      assert.equal((memApproval.structuredContent as Record<string, unknown>)?.status, 'pending_approval');
+
+      // 3. Array response -> structuredContent { records: [...] } across both eras
+      const modernFolders = await postModernJsonRpc(
+        mcpHandler,
+        'tools/call',
+        { name: 'list_folders', arguments: { team_slug: 'acme-media' } },
+        oauthAuthInfo,
+      );
+      assert.equal(modernFolders.status, 200);
+      assert.equal(modernFolders.body.result?.isError, undefined);
+      assert.deepEqual(modernFolders.body.result?.structuredContent, {
+        records: [{ id: 'folder-1', name: 'Press Kits' }],
+      });
+
+      const legacyFolders = await postLegacyJsonRpc(
+        mcpHandler,
+        'tools/call',
+        { name: 'list_folders', arguments: { team_slug: 'acme-media' } },
+        oauthAuthInfo,
+      );
+      assert.equal(legacyFolders.status, 200);
+      assert.equal(legacyFolders.body.result?.isError, undefined);
+      assert.deepEqual(legacyFolders.body.result?.structuredContent, {
+        records: [{ id: 'folder-1', name: 'Press Kits' }],
+      });
+
+      // 4. Empty 204 -> { value: null } AND scalar true -> { value: true } across both eras
+      deleteMode = 'empty_204';
+      const modernEmpty = await postModernJsonRpc(
+        mcpHandler,
+        'tools/call',
+        { name: 'delete_file', arguments: { team_slug: 'acme-media', file_id: TEST_IDS.fileId } },
+        oauthAuthInfo,
+      );
+      assert.equal(modernEmpty.status, 200);
+      assert.equal(modernEmpty.body.result?.isError, undefined);
+      assert.deepEqual(modernEmpty.body.result?.structuredContent, { value: null });
+
+      const legacyEmpty = await postLegacyJsonRpc(
+        mcpHandler,
+        'tools/call',
+        { name: 'delete_file', arguments: { team_slug: 'acme-media', file_id: TEST_IDS.fileId } },
+        oauthAuthInfo,
+      );
+      assert.equal(legacyEmpty.status, 200);
+      assert.equal(legacyEmpty.body.result?.isError, undefined);
+      assert.deepEqual(legacyEmpty.body.result?.structuredContent, { value: null });
+
+      deleteMode = 'scalar_true';
+      const modernScalar = await postModernJsonRpc(
+        mcpHandler,
+        'tools/call',
+        { name: 'delete_file', arguments: { team_slug: 'acme-media', file_id: TEST_IDS.fileId } },
+        oauthAuthInfo,
+      );
+      assert.equal(modernScalar.status, 200);
+      assert.equal(modernScalar.body.result?.isError, undefined);
+      assert.deepEqual(modernScalar.body.result?.structuredContent, { value: true });
+
+      const memScalar = await inMemory.client.callTool({
+        name: 'delete_file',
+        arguments: { team_slug: 'acme-media', file_id: TEST_IDS.fileId },
+      });
+      assert.equal(memScalar.isError, undefined);
+      assert.deepEqual(memScalar.structuredContent, { value: true });
+    });
+  } finally {
+    await inMemory.close();
+    await mcpHandler.close();
+  }
+});
+
+test('cacheHints (ttlMs and cacheScope) are emitted on 2026-07-28 server/discover and tools/list across cache misses, cache hits, and PostHog instrumentation', async () => {
+  const ph = await startPostHogCaptureServer();
+  const canonicalUninstrumented = createMcpHandler(
+    () => createPresscartMcpServer({ hasPublisherTeam: true }),
+    { legacy: 'stateless' },
+  );
+  const canonicalInstrumented = createMcpHandler(
+    () => createPresscartMcpServer({ hasPublisherTeam: true }, ph.analytics),
+    { legacy: 'stateless' },
+  );
+  const directoryHandler = createMcpHandler(
+    () =>
+      createDirectoryMcpServer(
+        DIRECTORY_PROFILES.openai,
+        { getSessionAuthInfo: () => oauthAuthInfo },
+        ph.analytics,
+      ),
+    { legacy: 'stateless' },
+  );
+
+  try {
+    const discover = await postModernJsonRpc(canonicalUninstrumented, 'server/discover');
+    assert.equal(discover.status, 200);
+    assert.equal(discover.body.result?.ttlMs, 300_000);
+    assert.equal(discover.body.result?.cacheScope, 'public');
+
+    // First and second canonical calls exercise staticToolsListCache miss -> hit.
+    const list1 = await postModernJsonRpc(canonicalUninstrumented, 'tools/list');
+    const list2 = await postModernJsonRpc(canonicalUninstrumented, 'tools/list');
+    assert.equal(list1.status, 200);
+    assert.equal(list2.status, 200);
+    assert.equal(list1.body.result?.ttlMs, 60_000);
+    assert.equal(list1.body.result?.cacheScope, 'private');
+    assert.equal(list2.body.result?.ttlMs, 60_000);
+    assert.equal(list2.body.result?.cacheScope, 'private');
+
+    // Instrumented canonical server hits staticToolsListCache while preserving cacheHints and capturing analytics.
+    const instList = await postModernJsonRpc(canonicalInstrumented, 'tools/list', {}, oauthAuthInfo);
+    assert.equal(instList.status, 200);
+    assert.equal(instList.body.result?.ttlMs, 60_000);
+    assert.equal(instList.body.result?.cacheScope, 'private');
+
+    // Directory server emits public 300_000ms cacheHints on both server/discover and cached tools/list.
+    const dirDiscover = await postModernJsonRpc(directoryHandler, 'server/discover');
+    assert.equal(dirDiscover.status, 200);
+    assert.equal(dirDiscover.body.result?.ttlMs, 300_000);
+    assert.equal(dirDiscover.body.result?.cacheScope, 'public');
+
+    const dirList1 = await postModernJsonRpc(directoryHandler, 'tools/list', {}, oauthAuthInfo);
+    const dirList2 = await postModernJsonRpc(directoryHandler, 'tools/list', {}, oauthAuthInfo);
+    assert.equal(dirList1.status, 200);
+    assert.equal(dirList2.status, 200);
+    assert.equal(dirList1.body.result?.ttlMs, 300_000);
+    assert.equal(dirList1.body.result?.cacheScope, 'public');
+    assert.equal(dirList2.body.result?.ttlMs, 300_000);
+    assert.equal(dirList2.body.result?.cacheScope, 'public');
+
+    await ph.analytics.flush();
+    const listEvents = ph.capturedEvents.filter(event => event.event === '$mcp_tools_list');
+    assert.equal(listEvents.length, 3);
+  } finally {
+    await canonicalUninstrumented.close();
+    await canonicalInstrumented.close();
+    await directoryHandler.close();
+    await ph.close();
+  }
+});
+
+test('runtimeEnv app URL overrides process.env across orders, agreements, campaigns, and articles tools', async () => {
+  const customRuntimeEnv = {
+    presscartApiUrl: 'https://custom-api.presscart.test',
+    presscartAppUrl: 'https://custom-app.presscart.test',
+    presscartApiTimeoutMs: 5_000,
+    mcpInternalAuthToken: 'custom-runtime-token',
+  };
+
+  const { client, close } = await connectInMemoryClient(
+    createPresscartMcpServer({
+      getSessionAuthInfo: () => oauthAuthInfo,
+      runtimeEnv: customRuntimeEnv,
+    }),
+  );
+
+  try {
+    await withStubbedFetch(
+      request => {
+        if (request.url.pathname === `/teams/acme-media/orders/${TEST_IDS.orderId}`) {
+          return jsonResponse({
+            id: TEST_IDS.orderId,
+            reference_number: 'ORD777',
+            status: 'PENDING',
+            payment_status: 'PENDING',
+            total: 200,
+          });
+        }
+        if (request.url.pathname === '/agreements/publisher_agreement') {
+          return jsonResponse({
+            template: { name: 'Publisher Agreement' },
+            is_accepted: false,
+            acceptance: null,
+          });
+        }
+        if (request.url.pathname === `/teams/${TEST_IDS.teamId}`) {
+          return jsonResponse({ id: TEST_IDS.teamId, agreement_signed_at: null });
+        }
+        if (request.url.pathname === '/teams/slug/acme-media') {
+          return jsonResponse({
+            id: TEST_IDS.teamId,
+            slug: 'acme-media',
+            name: 'Acme Media',
+            is_publisher: false,
+            applied_at: null,
+            agreement_signed_at: null,
+          });
+        }
+        if (request.url.pathname === `/teams/acme-media/campaigns/${TEST_IDS.campaignId}/articles`) {
+          return jsonResponse({
+            records: [{ id: TEST_IDS.articleId, name: 'Story', status: [] }],
+            total_records: 1,
+          });
+        }
+        if (request.url.pathname === '/teams/acme-media/articles') {
+          return jsonResponse({
+            records: [{ id: TEST_IDS.articleId, name: 'Story' }],
+            total_records: 1,
+          });
+        }
+        if (request.url.pathname === `/teams/acme-media/articles/${TEST_IDS.articleId}`) {
+          return jsonResponse({
+            id: TEST_IDS.articleId,
+            name: 'Story',
+            audience: 'client',
+            profile_id: TEST_IDS.profileId,
+            campaign_id: TEST_IDS.campaignId,
+          });
+        }
+        return jsonResponse({});
+      },
+      async requests => {
+        const orderRes = await client.callTool({
+          name: 'get_order',
+          arguments: { team_slug: 'acme-media', order_id: TEST_IDS.orderId },
+        });
+        assert.equal(
+          (orderRes.structuredContent as Record<string, unknown>)?.checkout_link,
+          'https://custom-app.presscart.test/orders/checkout/ORD777',
+        );
+
+        const agreementRes = await client.callTool({
+          name: 'get_publisher_agreement_status',
+          arguments: { team_id: TEST_IDS.teamId },
+        });
+        assert.equal(
+          (agreementRes.structuredContent as Record<string, unknown>)?.agreement_page_url,
+          'https://custom-app.presscart.test/publisher/settings',
+        );
+
+        const onboardingRes = await client.callTool({
+          name: 'get_publisher_onboarding_status',
+          arguments: { team_slug: 'acme-media' },
+        });
+        assert.match(
+          String((onboardingRes.structuredContent as Record<string, unknown>)?.next_step),
+          /https:\/\/custom-app\.presscart\.test/,
+        );
+
+        const campaignArticlesRes = await client.callTool({
+          name: 'list_campaign_articles',
+          arguments: {
+            team_slug: 'acme-media',
+            profile_id: TEST_IDS.profileId,
+            campaign_id: TEST_IDS.campaignId,
+          },
+        });
+        const campRecords = (campaignArticlesRes.structuredContent as { records?: Array<{ article_page_url?: string }> })?.records;
+        assert.equal(
+          campRecords?.[0]?.article_page_url,
+          `https://custom-app.presscart.test/acme-media/profiles/${TEST_IDS.profileId}/campaigns/${TEST_IDS.campaignId}/articles/${TEST_IDS.articleId}`,
+        );
+
+        const pubArticlesRes = await client.callTool({
+          name: 'list_publisher_articles',
+          arguments: { team_slug: 'acme-media' },
+        });
+        const pubRecords = (pubArticlesRes.structuredContent as { records?: Array<{ article_page_url?: string }> })?.records;
+        assert.equal(
+          pubRecords?.[0]?.article_page_url,
+          `https://custom-app.presscart.test/publisher/articles/${TEST_IDS.articleId}`,
+        );
+
+        const articleDetailRes = await client.callTool({
+          name: 'get_article',
+          arguments: { team_slug: 'acme-media', article_id: TEST_IDS.articleId },
+        });
+        assert.equal(
+          (articleDetailRes.structuredContent as Record<string, unknown>)?.article_page_url,
+          `https://custom-app.presscart.test/acme-media/profiles/${TEST_IDS.profileId}/campaigns/${TEST_IDS.campaignId}/articles/${TEST_IDS.articleId}`,
+        );
+
+        for (const req of requests) {
+          assert.equal(req.url.origin, 'https://custom-api.presscart.test');
+          assert.equal(req.headers.get('authorization'), 'Bearer custom-runtime-token');
+        }
+      },
+    );
+  } finally {
+    await close();
+  }
+});
+
+test('exchangeTracker receives the strong McpAnalytics handle and awaits handler settlement for success and error paths', async () => {
+  const ph = await startPostHogCaptureServer();
+  let capturedHandle: McpAnalytics | undefined;
+  const trackedPromises: Array<Promise<unknown>> = [];
+  let unhandledCount = 0;
+  const onUnhandled = () => {
+    unhandledCount += 1;
+  };
+  process.on('unhandledRejection', onUnhandled);
+
+  const handler = createMcpHandler(
+    async ({ authInfo }) =>
+      createPresscartMcpServerWithSkills(
+        {
+          getSessionAuthInfo: () => authInfo ?? oauthAuthInfo,
+          exchangeTracker: {
+            setAnalyticsHandle(handle) {
+              capturedHandle = handle;
+            },
+            trackHandler(promise) {
+              trackedPromises.push(promise);
+            },
+          },
+        },
+        ph.analytics,
+      ),
+    { legacy: 'stateless' },
+  );
+
+  try {
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>(resolve => {
+      releaseFetch = resolve;
+    });
+    let fetchStarted!: () => void;
+    const fetchStartedPromise = new Promise<void>(resolve => {
+      fetchStarted = resolve;
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.hostname === 'api.presscart.test') {
+        fetchStarted();
+        await fetchGate;
+        return jsonResponse({ records: [{ id: TEST_IDS.teamId, name: 'Acme', slug: 'acme-media' }] });
+      }
+      return originalFetch(input, init);
+    };
+
+    try {
+      const callPromise = postModernJsonRpc(
+        handler,
+        'tools/call',
+        { name: 'list_teams', arguments: {} },
+        oauthAuthInfo,
+      );
+      await fetchStartedPromise;
+
+      assert.ok(capturedHandle, 'exchangeTracker must receive the McpAnalytics handle');
+      assert.equal(typeof capturedHandle.flush, 'function');
+      assert.equal(trackedPromises.length, 1);
+
+      let settledBeforeRelease = false;
+      void trackedPromises[0].then(() => {
+        settledBeforeRelease = true;
+      });
+      await new Promise(resolve => setTimeout(resolve, 10));
+      assert.equal(settledBeforeRelease, false, 'tracked promise must remain pending while handler runs');
+
+      releaseFetch();
+      const res = await callPromise;
+      assert.equal(res.status, 200);
+      await Promise.all(trackedPromises);
+      assert.equal(settledBeforeRelease, true, 'tracked promise must resolve after handler finishes');
+
+      await capturedHandle.flush();
+      await ph.analytics.posthog.flush();
+
+      const toolCallEvents = ph.capturedEvents.filter(event => event.event === '$mcp_tool_call');
+      assert.equal(toolCallEvents.length, 1);
+      assert.equal(toolCallEvents[0]?.properties?.$mcp_tool_name, 'list_teams');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // Also verify server/discover, skills/list, and rejecting unknown tools are tracked without unhandledRejection.
+    const countBefore = trackedPromises.length;
+    const discoverRes = await postModernJsonRpc(handler, 'server/discover');
+    assert.equal(discoverRes.status, 200);
+    const skillsRes = await postModernJsonRpc(handler, 'skills/list');
+    assert.equal(skillsRes.status, 200);
+    const missingToolRes = await postModernJsonRpc(
+      handler,
+      'tools/call',
+      { name: 'nonexistent_tool', arguments: {} },
+      oauthAuthInfo,
+    );
+    assert.ok(missingToolRes.body.error);
+    assert.equal(trackedPromises.length, countBefore + 3);
+    await Promise.all(trackedPromises);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(unhandledCount, 0);
+
+    // Also verify createDirectoryMcpServer wires exchangeTracker handle and handler tracking.
+    let dirHandle: McpAnalytics | undefined;
+    const dirTracked: Array<Promise<unknown>> = [];
+    const dirHandler = createMcpHandler(
+      () =>
+        createDirectoryMcpServer(
+          DIRECTORY_PROFILES.openai,
+          {
+            getSessionAuthInfo: () => oauthAuthInfo,
+            exchangeTracker: {
+              setAnalyticsHandle(handle) {
+                dirHandle = handle;
+              },
+              trackHandler(promise) {
+                dirTracked.push(promise);
+              },
+            },
+          },
+          ph.analytics,
+        ),
+      { legacy: 'stateless' },
+    );
+    try {
+      const dirList = await postModernJsonRpc(dirHandler, 'tools/list', {}, oauthAuthInfo);
+      assert.equal(dirList.status, 200);
+      assert.ok(dirHandle);
+      assert.equal(dirTracked.length, 1);
+      await Promise.all(dirTracked);
+    } finally {
+      await dirHandler.close();
+    }
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    await handler.close();
+    await ph.close();
   }
 });

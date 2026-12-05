@@ -71,7 +71,7 @@ for (const reason of [undefined, 'recheck', 'retry', 'submit']) {
     await withStubbedFetch(
       () => jsonResponse({ ...view, google_doc_url: docUrl, contact_email: 'author@example.com' }),
       async calls => {
-        const result = await tool.handler(z.object(tool.config.inputSchema).parse(input), extra);
+        const result = await tool.handler(tool.config.inputSchema.parse(input), extra);
         assert.equal(calls.length, 1);
         assert.equal(calls[0].method, 'POST');
         assert.equal(calls[0].url.pathname, path);
@@ -106,11 +106,11 @@ for (const name of ['get_article_compliance_check', 'start_article_compliance_ch
 
 test('compliance tools require an article UUID and restrict start reasons', () => {
   for (const name of ['get_article_compliance_check', 'start_article_compliance_check']) {
-    const schema = z.object(getTool(name).config.inputSchema);
+    const schema = getTool(name).config.inputSchema;
     assert.equal(schema.safeParse(article).success, true);
     assert.equal(schema.safeParse({ ...article, article_id: 'invalid' }).success, false);
   }
-  const startSchema = z.object(getTool('start_article_compliance_check').config.inputSchema);
+  const startSchema = getTool('start_article_compliance_check').config.inputSchema;
   assert.equal(startSchema.safeParse({ ...article, reason: 'publish' }).success, false);
 });
 
@@ -125,12 +125,12 @@ test('request_compliance_check_review posts default empty issue_ids and note, tr
   assert.match(tool.config.description, /UNKNOWN_PRESS_RELEASE_ISSUES/);
   assert.match(tool.config.description, /claims\[\]\.id/);
   assert.match(tool.config.description, /claims\[\]\.issue_id/);
-  const issueIdsDescription = tool.config.inputSchema.issue_ids?.description ?? '';
+  const issueIdsDescription = tool.config.inputSchema.shape.issue_ids?.description ?? '';
   assert.match(issueIdsDescription, /claims\[\]\.id/);
   assert.match(issueIdsDescription, /claims\[\]\.issue_id/);
   assert.match(issueIdsDescription, /422 UNKNOWN_PRESS_RELEASE_ISSUES/);
 
-  const schema = z.object(tool.config.inputSchema);
+  const schema = tool.config.inputSchema;
   const reviewPath = `${path}/review-requests`;
   const cleanView = {
     state: 'failed',
@@ -183,7 +183,7 @@ test('request_compliance_check_review posts default empty issue_ids and note, tr
 });
 
 test('request_compliance_check_review enforces issue_ids count/length and note length limits', () => {
-  const schema = z.object(getTool('request_compliance_check_review').config.inputSchema);
+  const schema = getTool('request_compliance_check_review').config.inputSchema;
 
   assert.equal(schema.safeParse(article).success, true);
   assert.equal(schema.safeParse({ ...article, issue_ids: [], note: '' }).success, true);
@@ -1929,10 +1929,10 @@ test('rename_article sends only { name }, rejects invalid names, and sanitizes t
   assert.equal(tool.config.annotations.readOnlyHint, false);
 
   // Input schema MUST NOT expose content_status_id or live_url.
-  assert.equal('content_status_id' in tool.config.inputSchema, false);
-  assert.equal('live_url' in tool.config.inputSchema, false);
+  assert.equal('content_status_id' in tool.config.inputSchema.shape, false);
+  assert.equal('live_url' in tool.config.inputSchema.shape, false);
 
-  const schema = z.object(tool.config.inputSchema);
+  const schema = tool.config.inputSchema;
   assert.equal(schema.safeParse({ ...article, name: '' }).success, false);
   assert.equal(schema.safeParse({ ...article, name: '   ' }).success, false);
   assert.equal(schema.safeParse({ ...article, name: 'a'.repeat(501) }).success, false);
