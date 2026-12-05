@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { z } from 'zod';
 
 process.env.PRESSCART_API_URL = 'https://api.presscart.test';
+delete process.env.PRESSCART_APP_URL;
 
 const { isCheckoutPaymentDue, registerOrderTools } = await import('./orders.js');
 
@@ -9,6 +11,9 @@ const ids = {
   orderId: '0f9f6c55-4f8c-4c55-9a0a-3a7c1b2d4e5f',
   profileId: '6b2f4eb8-46db-4ef2-9c44-46b94a7049c7',
   productId: '9d1e2f3a-4b5c-4d6e-8f70-819203a4b5c6',
+  addOnProductId: '1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f',
+  nicheId: '2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d',
+  approvalId: '3b4c5d6e-7f8a-4b9c-8d0e-2f3a4b5c6d7e',
 };
 
 const checkoutLink = 'https://app.presscart.com/orders/checkout/ABC123';
@@ -48,12 +53,12 @@ function apiOrder() {
   };
 }
 
-test('get_order returns order amounts without payment, Stripe, invoice or email fields', async () => {
+test('get_order strips checkout_link and sensitive payment fields when payment is settled', async () => {
   const calls: Array<{ url: string; method?: string }> = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (input, init) => {
     calls.push({ url: String(input), method: init?.method });
-    return jsonResponse(apiOrder());
+    return jsonResponse({ ...apiOrder(), payment_status: 'PAID' });
   }) as typeof fetch;
 
   try {
@@ -76,6 +81,81 @@ test('get_order returns order amounts without payment, Stripe, invoice or email 
     }
     assert.equal(order.total, 3965.5);
     assert.equal(order.reference_number, 'ABC123');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('get_order attaches checkout_link when unpaid and preserves swaps[].payment_url', async () => {
+  const originalFetch = globalThis.fetch;
+  const { checkout_link: _omitted, ...wireOrder } = apiOrder();
+  void _omitted;
+  globalThis.fetch = (async () =>
+    jsonResponse({
+      ...wireOrder,
+      swaps: [
+        {
+          id: 'swap-1',
+          status: 'pending_payment',
+          payment_url: 'https://app.presscart.test/orders/swaps/swap-1',
+          payment_intent_id: 'pi_swap_secret',
+          stripe_price_id: 'price_swap',
+        },
+      ],
+    })) as typeof fetch;
+
+  try {
+    const result = await registerTools()
+      .get('get_order')
+      ?.handler({ team_slug: 'raintech', order_id: ids.orderId }, apiTokenExtra());
+
+    const order = toolOutput(result);
+    assert.equal(order.checkout_link, 'https://app.presscart.test/orders/checkout/ABC123');
+    for (const key of [
+      'payment_intent_id',
+      'stripe_price_id',
+      'guest_email',
+      'customer_invoice_url',
+      'client_secret',
+    ]) {
+      assert.equal(collectKeys(order).has(key), false, `${key} should not reach the AI client`);
+    }
+    assert.deepEqual(order.swaps, [
+      {
+        id: 'swap-1',
+        status: 'pending_payment',
+        payment_url: 'https://app.presscart.test/orders/swaps/swap-1',
+      },
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('get_order does not attach checkout_link for refunded, cancelled, zero-total, or unsafe reference numbers', async () => {
+  const originalFetch = globalThis.fetch;
+  const { checkout_link: _omitted, ...wireOrder } = apiOrder();
+  void _omitted;
+
+  const cases = [
+    { ...wireOrder, payment_status: 'REFUNDED' },
+    { ...wireOrder, payment_status: 'CANCELLED' },
+    { ...wireOrder, total: 0 },
+    { ...wireOrder, total: '0.00' },
+    { ...wireOrder, reference_number: '' },
+    { ...wireOrder, reference_number: '..' },
+    { ...wireOrder, reference_number: '../admin' },
+  ];
+
+  try {
+    for (const payload of cases) {
+      globalThis.fetch = (async () => jsonResponse(payload)) as typeof fetch;
+      const result = await registerTools()
+        .get('get_order')
+        ?.handler({ team_slug: 'raintech', order_id: ids.orderId }, apiTokenExtra());
+      const order = toolOutput(result);
+      assert.equal(collectKeys(order).has('checkout_link'), false);
+    }
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -460,12 +540,371 @@ test('list_order_items keeps publisher cost fields but drops guest emails, vendo
   }
 });
 
+test('create_order forwards Idempotency-Key header, apply_credits, and base outlet_niche_id', async () => {
+  const calls: Array<{
+    url: string;
+    method?: string;
+    body?: string;
+    headers?: Record<string, string>;
+  }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    calls.push({
+      url: String(input),
+      method: init?.method,
+      body: typeof init?.body === 'string' ? init.body : undefined,
+      headers: (init?.headers ?? {}) as Record<string, string>,
+    });
+    return jsonResponse(apiOrder());
+  }) as typeof fetch;
+
+  try {
+    const tool = registerTools().get('create_order');
+    assert.ok(tool);
+    const parsedInput = z.object(tool.config.inputSchema).parse({
+      team_slug: 'raintech',
+      profile_id: ids.profileId,
+      idempotency_key: 'checkout-retry-001',
+      apply_credits: false,
+      line_items: [
+        {
+          product_id: ids.productId,
+          quantity: 1,
+          is_add_on: false,
+          outlet_niche_id: ids.nicheId,
+        },
+        {
+          product_id: ids.addOnProductId,
+          quantity: 1,
+          is_add_on: true,
+        },
+      ],
+    });
+
+    await tool.handler(parsedInput, apiTokenExtra());
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.method, 'POST');
+    assert.equal(calls[0]?.headers?.['Idempotency-Key'], 'checkout-retry-001');
+    const sentBody = JSON.parse(calls[0]?.body ?? '{}') as Record<string, unknown>;
+    assert.equal('idempotency_key' in sentBody, false);
+    assert.equal(sentBody.apply_credits, false);
+    assert.deepEqual(sentBody.line_items, [
+      {
+        product_id: ids.productId,
+        quantity: 1,
+        is_add_on: false,
+        outlet_niche_id: ids.nicheId,
+      },
+      {
+        product_id: ids.addOnProductId,
+        quantity: 1,
+        is_add_on: true,
+      },
+    ]);
+    assert.equal('outlet_niche_id' in (sentBody.line_items as Array<Record<string, unknown>>)[1], false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('create_order omits apply_credits and Idempotency-Key header when not provided', async () => {
+  const calls: Array<{ body?: string; headers?: Record<string, string> }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_input, init) => {
+    calls.push({
+      body: typeof init?.body === 'string' ? init.body : undefined,
+      headers: (init?.headers ?? {}) as Record<string, string>,
+    });
+    return jsonResponse(apiOrder());
+  }) as typeof fetch;
+
+  try {
+    await registerTools()
+      .get('create_order')
+      ?.handler(
+        {
+          team_slug: 'raintech',
+          profile_id: ids.profileId,
+          line_items: [{ product_id: ids.productId, quantity: 1, is_add_on: false }],
+        },
+        apiTokenExtra()
+      );
+
+    assert.equal(calls.length, 1);
+    assert.equal('Idempotency-Key' in (calls[0]?.headers ?? {}), false);
+    const sentBody = JSON.parse(calls[0]?.body ?? '{}') as Record<string, unknown>;
+    assert.equal('apply_credits' in sentBody, false);
+    assert.equal('outlet_niche_id' in (sentBody.line_items as Array<Record<string, unknown>>)[0], false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('create_order rejects outlet_niche_id on add-on line items before calling fetch', async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalled = false;
+  globalThis.fetch = (() => {
+    fetchCalled = true;
+    return Promise.resolve(jsonResponse(apiOrder()));
+  }) as typeof fetch;
+
+  try {
+    const tool = registerTools().get('create_order');
+    assert.ok(tool);
+    const invalidPayload = {
+      team_slug: 'raintech',
+      profile_id: ids.profileId,
+      line_items: [
+        {
+          product_id: ids.addOnProductId,
+          quantity: 1,
+          is_add_on: true,
+          outlet_niche_id: ids.nicheId,
+        },
+      ],
+    };
+
+    const schemaResult = z.object(tool.config.inputSchema).safeParse(invalidPayload);
+    assert.equal(schemaResult.success, false);
+
+    await assert.rejects(
+      () => tool.handler(invalidPayload, apiTokenExtra()),
+      /outlet_niche_id cannot be set on add-on/
+    );
+
+    const invalidKeyResult = z.object(tool.config.inputSchema).safeParse({
+      team_slug: 'raintech',
+      profile_id: ids.profileId,
+      idempotency_key: 'bad key with space',
+      line_items: [{ product_id: ids.productId, quantity: 1, is_add_on: false }],
+    });
+    assert.equal(invalidKeyResult.success, false);
+
+    assert.equal(fetchCalled, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('create_order handles 202 pending_approval response and strips sensitive fields', async () => {
+  const originalFetch = globalThis.fetch;
+  const pendingApproval = {
+    status: 'pending_approval',
+    approval_id: ids.approvalId,
+    amount: 1500,
+    monthly_cap: 1000,
+    spent_this_month: 200,
+    expires_at: '2026-12-06T00:00:00.000Z',
+    message: 'Order exceeds monthly cap and requires owner approval.',
+  };
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        ...pendingApproval,
+        approver_email: 'owner@example.com',
+        checkout_link: checkoutLink,
+        client_secret: 'pi_secret_should_strip',
+      }),
+      { status: 202, statusText: 'Accepted', headers: { 'content-type': 'application/json' } }
+    )) as typeof fetch;
+
+  try {
+    const tool = registerTools().get('create_order');
+    assert.ok(tool);
+    assert.match(tool.config.description, /get_order_approval/);
+    assert.match(tool.config.description, /pending_approval/);
+
+    const result = await tool.handler(
+      {
+        team_slug: 'raintech',
+        profile_id: ids.profileId,
+        line_items: [{ product_id: ids.productId, quantity: 1, is_add_on: false }],
+      },
+      apiTokenExtra()
+    );
+
+    const output = toolOutput(result);
+    assert.deepEqual(output, pendingApproval);
+    assert.equal(collectKeys(output).has('approver_email'), false);
+    assert.equal(collectKeys(output).has('checkout_link'), false);
+    assert.equal(collectKeys(output).has('client_secret'), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('get_team_credits fetches credit balance and strips sensitive fields', async () => {
+  const calls: Array<{ url: string; method?: string }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    calls.push({ url: String(input), method: init?.method });
+    return jsonResponse({
+      available_credits: 2500,
+      held_credits: 500,
+      promotional_credits: 250,
+      promotional_expires_at: '2026-12-31T23:59:59.000Z',
+      net_balance: 2000,
+      billing_email: 'billing@example.com',
+      stripe_customer_id: 'cus_secret',
+    });
+  }) as typeof fetch;
+
+  try {
+    const tool = registerTools().get('get_team_credits');
+    assert.ok(tool);
+    assert.equal(tool.config.annotations.readOnlyHint, true);
+
+    const result = await tool.handler(
+      z.object(tool.config.inputSchema).parse({ team_slug: 'raintech' }),
+      apiTokenExtra()
+    );
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.method, 'GET');
+    assert.equal(new URL(calls[0].url).pathname, '/teams/raintech/credits/total');
+
+    const output = toolOutput(result);
+    assert.deepEqual(output, {
+      available_credits: 2500,
+      held_credits: 500,
+      promotional_credits: 250,
+      promotional_expires_at: '2026-12-31T23:59:59.000Z',
+      net_balance: 2000,
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('get_order_approval fetches approval status and strips sensitive fields', async () => {
+  const calls: Array<{ url: string; method?: string }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    calls.push({ url: String(input), method: init?.method });
+    return jsonResponse({
+      approval_id: ids.approvalId,
+      status: 'APPROVED',
+      order_reference: 'NXT0D6VV',
+      reviewer_email: 'owner@example.com',
+    });
+  }) as typeof fetch;
+
+  try {
+    const tool = registerTools().get('get_order_approval');
+    assert.ok(tool);
+    assert.equal(tool.config.annotations.readOnlyHint, true);
+
+    const invalid = z.object(tool.config.inputSchema).safeParse({
+      team_slug: 'raintech',
+      approval_id: 'not-a-uuid',
+    });
+    assert.equal(invalid.success, false);
+
+    const result = await tool.handler(
+      z.object(tool.config.inputSchema).parse({
+        team_slug: 'raintech',
+        approval_id: ids.approvalId,
+      }),
+      apiTokenExtra()
+    );
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.method, 'GET');
+    assert.equal(
+      new URL(calls[0].url).pathname,
+      `/teams/raintech/orders/approvals/${ids.approvalId}`
+    );
+
+    const output = toolOutput(result);
+    assert.deepEqual(output, {
+      approval_id: ids.approvalId,
+      status: 'APPROVED',
+      order_reference: 'NXT0D6VV',
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('list_profile_order_items forwards filters, normalizes prices, and strips sensitive fields', async () => {
+  const calls: Array<{ url: string; method?: string }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    calls.push({ url: String(input), method: init?.method });
+    return jsonResponse({
+      records: [
+        {
+          id: 'order-item-unassigned-1',
+          campaign_id: null,
+          is_add_on: false,
+          product: {
+            id: ids.productId,
+            prices: [{ pricing_tier: 'basic', unit_amount: 1200, currency: 'usd' }],
+          },
+          stripe_price_id: 'price_secret',
+          guest_email: 'guest@example.com',
+        },
+      ],
+    });
+  }) as typeof fetch;
+
+  try {
+    const tool = registerTools().get('list_profile_order_items');
+    assert.ok(tool);
+    assert.equal(tool.config.annotations.readOnlyHint, true);
+
+    const result = await tool.handler(
+      z.object(tool.config.inputSchema).parse({
+        team_slug: 'raintech',
+        profile_id: ids.profileId,
+        type: 'placement',
+        is_add_on: false,
+        search: 'tech',
+        aggregate_add_ons: true,
+      }),
+      apiTokenExtra()
+    );
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.method, 'GET');
+    const url = new URL(calls[0].url);
+    assert.equal(url.pathname, `/teams/raintech/profiles/${ids.profileId}/order-items`);
+    assert.equal(url.searchParams.get('type'), 'placement');
+    assert.equal(url.searchParams.get('is_add_on'), 'false');
+    assert.equal(url.searchParams.get('search'), 'tech');
+    assert.equal(url.searchParams.get('aggregate_add_ons'), 'true');
+
+    const output = toolOutput(result);
+    assert.equal(collectKeys(output).has('stripe_price_id'), false);
+    assert.equal(collectKeys(output).has('guest_email'), false);
+    const records = output.records as Array<Record<string, unknown>>;
+    const product = records[0]?.product as Record<string, unknown>;
+    assert.deepEqual(product.default_price, {
+      pricing_tier: 'basic',
+      price: 1200,
+      display_price: '$1,200.00',
+      currency: 'USD',
+      is_default_price: true,
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 type ToolResult = {
   content: Array<{ type: string; text: string }>;
   structuredContent?: Record<string, unknown>;
 };
 
+type ToolConfig = {
+  description: string;
+  annotations: { readOnlyHint?: boolean; destructiveHint?: boolean };
+  inputSchema: z.ZodRawShape;
+};
+
 type RegisteredTool = {
+  config: ToolConfig;
   handler: (input: Record<string, unknown>, extra: unknown) => Promise<ToolResult>;
 };
 
@@ -474,8 +913,12 @@ function registerTools() {
 
   registerOrderTools(
     {
-      registerTool(name: string, _config: unknown, handler: RegisteredTool['handler']) {
-        tools.set(name, { handler });
+      registerTool(
+        name: string,
+        config: ToolConfig,
+        handler: RegisteredTool['handler']
+      ) {
+        tools.set(name, { config, handler });
       },
     } as never,
     {}
