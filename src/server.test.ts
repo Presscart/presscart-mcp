@@ -16,90 +16,7 @@ const { DIRECTORY_SERVER_INSTRUCTIONS } = await import('./directory/instructions
 const { connectInMemoryClient, readTextContent, withStubbedFetch, jsonResponse } = await import(
   './directory/mcp-client.fixtures.js'
 );
-
-// Snapshot of every tool the legacy /mcp server registers today (src/tools/*.ts),
-// in registration order. Directory work must not change this list.
-const LEGACY_TOOL_NAMES = [
-  'get_user',
-  'list_teams',
-  'get_team',
-  'list_profiles',
-  'get_profile',
-  'update_profile',
-  'list_folders',
-  'create_folder',
-  'rename_folder',
-  'archive_folder',
-  'upload_files',
-  'list_files',
-  'get_file',
-  'delete_file',
-  'move_files',
-  'delete_attachment',
-  'list_outlets',
-  'get_outlet',
-  'create_outlet',
-  'update_outlet',
-  'update_outlet_niche',
-  'get_outlet_statistics',
-  'start_outlet_domain_verification',
-  'verify_outlet_domain',
-  'get_outlet_authorization',
-  'submit_outlet_authorization',
-  'list_outlet_channels',
-  'create_outlet_channel',
-  'update_outlet_channel',
-  'delete_outlet_channel',
-  'list_product_types',
-  'list_product_listings',
-  'list_add_ons',
-  'list_countries',
-  'list_states',
-  'list_cities',
-  'get_product_listing',
-  'list_products',
-  'get_product',
-  'create_product',
-  'update_product',
-  'set_product_active',
-  'create_order',
-  'get_order',
-  'list_order_items',
-  'list_profile_orders',
-  'get_team_credits',
-  'get_order_approval',
-  'list_profile_order_items',
-  'create_campaign',
-  'list_campaigns',
-  'get_campaign',
-  'update_campaign',
-  'list_campaign_articles',
-  'add_order_items_to_campaign',
-  'assign_order_items_to_campaign',
-  'move_order_items_to_campaign',
-  'get_campaign_article_status',
-  'list_comments',
-  'create_comment',
-  'update_comment',
-  'archive_comment',
-  'get_comment_mention_suggestions',
-  'list_comment_mentions',
-  'mark_comment_mentions_read',
-  'list_questionnaire_templates',
-  'upload_campaign_questionnaire',
-  'list_publisher_articles',
-  'get_article',
-  'get_article_order_line_items',
-  'rename_article',
-  'upload_article',
-  'replace_article_file',
-  'get_article_compliance_check',
-  'start_article_compliance_check',
-  'submit_article',
-  'request_article_writing',
-  'get_publisher_agreement_status',
-  'get_publisher_onboarding_status',
-];
+const { LEGACY_TOOL_COUNT, LEGACY_TOOL_NAMES } = await import('./legacy-tools.fixtures.js');
 
 const EXPECTED_ANNOTATIONS = {
   readOnlyHint: true,
@@ -119,11 +36,11 @@ function directoryServer(profileId: (typeof DIRECTORY_PROFILE_IDS)[number]) {
   });
 }
 
-test('legacy server still lists exactly the current 79 tools', async () => {
-  assert.equal(LEGACY_TOOL_NAMES.length, 79);
+test(`legacy server still lists exactly the current ${LEGACY_TOOL_COUNT} tools`, async () => {
   const { client, close } = await connectInMemoryClient(createPresscartMcpServer({}));
   try {
     const { tools } = await client.listTools();
+    assert.equal(tools.length, LEGACY_TOOL_COUNT);
     assert.deepEqual(
       tools.map(tool => tool.name),
       LEGACY_TOOL_NAMES,
@@ -188,6 +105,10 @@ for (const profileId of DIRECTORY_PROFILE_IDS) {
             'list_order_items',
             'submit_article',
             'update_campaign',
+            'request_compliance_check_review',
+            'list_credit_transactions',
+            'get_publisher_scoreboard',
+            'list_tags',
             'invented_tool',
           ]) {
             const result = await client.callTool({ name, arguments: {} });
