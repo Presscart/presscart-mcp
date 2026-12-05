@@ -1,5 +1,6 @@
 import { SUPPORTED_PROTOCOL_VERSIONS } from '@modelcontextprotocol/server';
 
+import { SERVER_CARD_WELL_KNOWN_PATH } from './http-path.js';
 import { utf8ByteLength } from './utils/base64.js';
 import { sha256Base64Url } from './utils/crypto.js';
 import { PACKAGE_VERSION } from './version.js';
@@ -9,7 +10,7 @@ import { PACKAGE_VERSION } from './version.js';
 // It names the server, its endpoint and the protocol versions it speaks, and nothing else: tools
 // are listed at runtime per user, never here.
 export const SERVER_CARD_PATH_SUFFIX = '/server-card';
-export const SERVER_CARD_WELL_KNOWN_PATH = '/.well-known/mcp/server-card.json';
+export { SERVER_CARD_WELL_KNOWN_PATH };
 export const SERVER_CARD_MEDIA_TYPE = 'application/mcp-server-card+json';
 export const MODERN_PROTOCOL_VERSION = '2026-07-28';
 export const SERVER_CARD_PROTOCOL_VERSIONS: readonly string[] = Object.freeze(

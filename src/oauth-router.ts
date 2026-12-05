@@ -1,16 +1,14 @@
 import { z } from 'zod';
 
 import {
-  OAUTH_AUTHORIZATION_SERVER_PATH,
   OAUTH_AUTHORIZE_PATH,
-  OAUTH_PROTECTED_RESOURCE_PATH,
   OAUTH_REGISTER_PATH,
   OAUTH_TOKEN_PATH,
-  OPENID_CONFIGURATION_PATH,
   extractRawPathname,
   extractRawRequestTarget,
-  matchCanonicalPath,
+  matchOAuthDiscoveryRoute,
 } from './http-path.js';
+import { isLoopbackIpAddress } from './node-proxy.js';
 import {
   OAuthProtocolError,
   createAuthorizationServerMetadata,
@@ -23,9 +21,12 @@ import {
   translateTokenResponse,
   validateUpstreamIssuer,
 } from './oauth-protocol.js';
-import { concatBytes, decodeStrictBase64, encodeBase64, utf8ByteLength } from './utils/base64.js';
+import { decodeStrictBase64, encodeBase64, utf8ByteLength } from './utils/base64.js';
 import { pruneExpiredEntries, setBoundedTtlEntry } from './utils/bounded-cache.js';
-import { isIpv4, isLoopbackHostname } from './utils/network.js';
+import { HttpBodyError, decodeStrictUtf8, readBoundedBytes } from './utils/http-body.js';
+import { isLoopbackHostname } from './utils/network.js';
+
+export { isLoopbackIpAddress };
 
 export type OAuthRateLimiterEndpoint = 'authorize' | 'register' | 'token';
 
@@ -35,7 +36,11 @@ export type OAuthRateLimitResult = {
 };
 
 export type OAuthRateLimiter = {
-  limit(endpoint: OAuthRateLimiterEndpoint, key: string): Promise<OAuthRateLimitResult>;
+  limit(
+    endpoint: OAuthRateLimiterEndpoint,
+    key: string,
+    request?: Request,
+  ): Promise<OAuthRateLimitResult>;
 };
 
 export type OAuthRouterOptions = {
@@ -239,12 +244,14 @@ export function createInMemoryOAuthRateLimiter(
   };
 }
 
-export function isLoopbackIpAddress(address: string | undefined): boolean {
-  if (address === undefined) return false;
-  const normalized = address.trim().toLowerCase();
-  if (normalized === '::1') return true;
-  const ipv4 = normalized.startsWith('::ffff:') ? normalized.slice('::ffff:'.length) : normalized;
-  return isIpv4(ipv4) && ipv4.startsWith('127.');
+export function isHttpsOrLoopbackUrl(requestUrl: string): boolean {
+  try {
+    const parsed = new URL(requestUrl);
+    if (parsed.protocol === 'https:') return true;
+    return parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
 }
 
 export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
@@ -289,7 +296,7 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
     const suffix = directoryMetadataSuffixes[index];
     if (suffix !== undefined) {
       directoryProtectedResourceBodies.set(
-        `${OAUTH_PROTECTED_RESOURCE_PATH}${suffix}`,
+        suffix,
         JSON.stringify(
           createProtectedResourceMetadata({
             resource,
@@ -305,43 +312,22 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
     ? JSON.stringify(createAuthorizationServerMetadata(authorizationServer))
     : undefined;
 
-  const directoryAuthorizationServerPaths = new Set<string>();
-  if (options.translatorEnabled) {
-    for (const suffix of directoryMetadataSuffixes) {
-      directoryAuthorizationServerPaths.add(`${OAUTH_AUTHORIZATION_SERVER_PATH}${suffix}`);
-      directoryAuthorizationServerPaths.add(`${OPENID_CONFIGURATION_PATH}${suffix}`);
-    }
-  }
-
   function matchDiscoveryDocument(rawPathname: string): string | undefined {
-    const directoryProtectedResource = directoryProtectedResourceBodies.get(rawPathname);
-    if (directoryProtectedResource !== undefined) {
-      return directoryProtectedResource;
+    const match = matchOAuthDiscoveryRoute(rawPathname, {
+      directorySuffixes: directoryMetadataSuffixes,
+      translatorEnabled: options.translatorEnabled,
+    });
+    if (match === undefined) {
+      return undefined;
     }
 
-    if (
-      matchCanonicalPath(rawPathname, OAUTH_PROTECTED_RESOURCE_PATH) ||
-      matchCanonicalPath(rawPathname, `${OAUTH_PROTECTED_RESOURCE_PATH}/mcp`)
-    ) {
-      return canonicalProtectedResourceBody;
+    if (match.kind === 'oauth-protected-resource') {
+      return match.suffix === undefined
+        ? canonicalProtectedResourceBody
+        : directoryProtectedResourceBodies.get(match.suffix);
     }
 
-    if (authorizationServerMetadataBody !== undefined) {
-      if (directoryAuthorizationServerPaths.has(rawPathname)) {
-        return authorizationServerMetadataBody;
-      }
-
-      if (
-        matchCanonicalPath(rawPathname, OAUTH_AUTHORIZATION_SERVER_PATH) ||
-        matchCanonicalPath(rawPathname, `${OAUTH_AUTHORIZATION_SERVER_PATH}/mcp`) ||
-        matchCanonicalPath(rawPathname, OPENID_CONFIGURATION_PATH) ||
-        matchCanonicalPath(rawPathname, `${OPENID_CONFIGURATION_PATH}/mcp`)
-      ) {
-        return authorizationServerMetadataBody;
-      }
-    }
-
-    return undefined;
+    return authorizationServerMetadataBody;
   }
 
   async function enforceRateLimit(
@@ -354,7 +340,7 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
 
     let result: OAuthRateLimitResult;
     try {
-      result = await rateLimiter.limit(endpoint, key);
+      result = await rateLimiter.limit(endpoint, key, request);
     } catch (error) {
       logOAuthEvent('error', 'OAuth rate limiter failed.', {
         endpoint,
@@ -388,6 +374,65 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
     }
 
     return undefined;
+  }
+
+  type TranslatorPostGuardResult =
+    | { kind: 'proceed' }
+    | { kind: 'response'; response: Response }
+    | { kind: 'unmatched' };
+
+  async function guardTranslatorPostEndpoint(
+    endpoint: 'register' | 'token',
+    method: string,
+    request: Request,
+    rawTarget: string,
+  ): Promise<TranslatorPostGuardResult> {
+    if (method === 'OPTIONS') {
+      if (rawTarget.length > REQUEST_URL_LIMIT) {
+        return {
+          kind: 'response',
+          response: createOAuthErrorResponse('invalid_request', 'request URL is too long', 414, {
+            extraHeaders: TRANSLATOR_CORS_RESPONSE_HEADERS,
+          }),
+        };
+      }
+      return {
+        kind: 'response',
+        response: new Response(null, {
+          status: 204,
+          headers: buildHeaders(TRANSLATOR_CORS_PREFLIGHT_HEADERS),
+        }),
+      };
+    }
+
+    if (method !== 'POST') {
+      return { kind: 'unmatched' };
+    }
+
+    if (!isSecureRequest(request)) {
+      return {
+        kind: 'response',
+        response: createOAuthErrorResponse('invalid_request', 'HTTPS is required', 400, {
+          extraHeaders: TRANSLATOR_CORS_RESPONSE_HEADERS,
+        }),
+      };
+    }
+
+    if (rawTarget.length > REQUEST_URL_LIMIT) {
+      return {
+        kind: 'response',
+        response: createOAuthErrorResponse('invalid_request', 'request URL is too long', 414, {
+          extraHeaders: TRANSLATOR_CORS_RESPONSE_HEADERS,
+        }),
+      };
+    }
+
+    const limited = await enforceRateLimit(endpoint, request, TRANSLATOR_CORS_RESPONSE_HEADERS);
+    if (limited !== undefined) {
+      return { kind: 'response', response: limited };
+    }
+
+    return { kind: 'proceed' };
   }
 
   async function handle(
@@ -477,32 +522,9 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
     }
 
     if (rawPathname === OAUTH_REGISTER_PATH) {
-      if (method === 'OPTIONS') {
-        if (rawTarget.length > REQUEST_URL_LIMIT) {
-          return createOAuthErrorResponse('invalid_request', 'request URL is too long', 414, {
-            extraHeaders: TRANSLATOR_CORS_RESPONSE_HEADERS,
-          });
-        }
-        return new Response(null, {
-          status: 204,
-          headers: buildHeaders(TRANSLATOR_CORS_PREFLIGHT_HEADERS),
-        });
-      }
-
-      if (method !== 'POST') return undefined;
-
-      if (!isSecureRequest(request)) {
-        return createOAuthErrorResponse('invalid_request', 'HTTPS is required', 400, {
-          extraHeaders: TRANSLATOR_CORS_RESPONSE_HEADERS,
-        });
-      }
-      if (rawTarget.length > REQUEST_URL_LIMIT) {
-        return createOAuthErrorResponse('invalid_request', 'request URL is too long', 414, {
-          extraHeaders: TRANSLATOR_CORS_RESPONSE_HEADERS,
-        });
-      }
-      const limited = await enforceRateLimit('register', request, TRANSLATOR_CORS_RESPONSE_HEADERS);
-      if (limited !== undefined) return limited;
+      const guard = await guardTranslatorPostEndpoint('register', method, request, rawTarget);
+      if (guard.kind === 'unmatched') return undefined;
+      if (guard.kind === 'response') return guard.response;
 
       try {
         const rawBody = await readRegisterJsonBody(request);
@@ -535,32 +557,9 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
     }
 
     if (rawPathname === OAUTH_TOKEN_PATH) {
-      if (method === 'OPTIONS') {
-        if (rawTarget.length > REQUEST_URL_LIMIT) {
-          return createOAuthErrorResponse('invalid_request', 'request URL is too long', 414, {
-            extraHeaders: TRANSLATOR_CORS_RESPONSE_HEADERS,
-          });
-        }
-        return new Response(null, {
-          status: 204,
-          headers: buildHeaders(TRANSLATOR_CORS_PREFLIGHT_HEADERS),
-        });
-      }
-
-      if (method !== 'POST') return undefined;
-
-      if (!isSecureRequest(request)) {
-        return createOAuthErrorResponse('invalid_request', 'HTTPS is required', 400, {
-          extraHeaders: TRANSLATOR_CORS_RESPONSE_HEADERS,
-        });
-      }
-      if (rawTarget.length > REQUEST_URL_LIMIT) {
-        return createOAuthErrorResponse('invalid_request', 'request URL is too long', 414, {
-          extraHeaders: TRANSLATOR_CORS_RESPONSE_HEADERS,
-        });
-      }
-      const limited = await enforceRateLimit('token', request, TRANSLATOR_CORS_RESPONSE_HEADERS);
-      if (limited !== undefined) return limited;
+      const guard = await guardTranslatorPostEndpoint('token', method, request, rawTarget);
+      if (guard.kind === 'unmatched') return undefined;
+      if (guard.kind === 'response') return guard.response;
 
       const basicClientAuthAttempted = isBasicClientAuthAttempt(request);
       try {
@@ -571,7 +570,7 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
         const headers = new Headers({
           'content-type': 'application/x-www-form-urlencoded',
         });
-        if (authorization !== undefined) headers.set('authorization', authorization);
+        if (authorization !== undefined) headers.set('authorization', authorization.header);
 
         const upstream = await fetchUpstreamJson({
           fetchImpl,
@@ -616,13 +615,7 @@ function defaultResolveClientIp(request: Request): string | undefined {
 }
 
 function defaultIsSecureRequest(request: Request): boolean {
-  try {
-    const parsed = new URL(request.url);
-    if (parsed.protocol === 'https:') return true;
-    return parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname);
-  } catch {
-    return false;
-  }
+  return isHttpsOrLoopbackUrl(request.url);
 }
 
 function getMediaTypeEssence(contentType: string | null): string | undefined {
@@ -635,39 +628,13 @@ function getMediaTypeEssence(contentType: string | null): string | undefined {
 }
 
 async function readLimitedRequestBytes(request: Request, maxBytes: number): Promise<Uint8Array> {
-  const contentLength = request.headers.get('content-length');
-  if (contentLength !== null) {
-    const parsedLength = Number(contentLength);
-    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+  try {
+    return await readBoundedBytes(request, { maxBytes });
+  } catch (error) {
+    if (error instanceof HttpBodyError && error.code === 'too_large') {
       throw new RequestBodyError(413);
     }
-  }
-
-  if (request.body === null) {
-    return new Uint8Array(0);
-  }
-
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-
-  try {
-    while (true) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      length += chunk.value.byteLength;
-      if (length > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new RequestBodyError(413);
-      }
-      chunks.push(chunk.value);
-    }
-    return concatBytes(chunks, length);
-  } catch (error) {
-    if (error instanceof RequestBodyError) throw error;
     throw new RequestBodyError(400);
-  } finally {
-    reader.releaseLock();
   }
 }
 
@@ -683,7 +650,7 @@ async function readRegisterJsonBody(request: Request): Promise<unknown> {
 
   let parsed: unknown;
   try {
-    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
+    const text = decodeStrictUtf8(bytes);
     parsed = JSON.parse(text) as unknown;
   } catch {
     throw new RequestBodyError(400);
@@ -708,7 +675,7 @@ async function readTokenFormBody(request: Request): Promise<unknown> {
   const bytes = await readLimitedRequestBytes(request, FORM_BODY_LIMIT_BYTES);
   let text: string;
   try {
-    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
+    text = decodeStrictUtf8(bytes);
   } catch {
     throw new RequestBodyError(400);
   }
@@ -806,7 +773,21 @@ function optionalParameter(searchParams: URLSearchParams, name: string) {
   return values[0];
 }
 
-function parseBasicAuthorization(request: Request): string | undefined {
+type ParsedBasicAuthorization = {
+  header: string;
+  rawClientId: string;
+  decodedClientId: string | undefined;
+};
+
+function decodeFormUrlComponent(value: string): string | undefined {
+  try {
+    return decodeURIComponent(value.replace(/\+/g, ' '));
+  } catch {
+    return undefined;
+  }
+}
+
+function parseBasicAuthorization(request: Request): ParsedBasicAuthorization | undefined {
   const authorization = request.headers.get('authorization');
   if (authorization === null) return undefined;
   const match = /^Basic ([A-Za-z0-9+/]+={0,2})$/i.exec(authorization);
@@ -830,10 +811,23 @@ function parseBasicAuthorization(request: Request): string | undefined {
   }
 
   const canonical = encodeBase64(decoded).replace(/=+$/, '');
-  if (canonical !== unpadded || decoded.indexOf(0x3a) <= 0) {
+  const colonIndex = decoded.indexOf(0x3a);
+  if (canonical !== unpadded || colonIndex <= 0) {
     throw new FacadeOAuthError('invalid_client', 'client authentication is invalid', 401);
   }
-  return `Basic ${encoded}`;
+
+  let rawClientId: string;
+  try {
+    rawClientId = decodeStrictUtf8(decoded.subarray(0, colonIndex));
+  } catch {
+    throw new FacadeOAuthError('invalid_client', 'client authentication is invalid', 401);
+  }
+
+  return {
+    header: `Basic ${encoded}`,
+    rawClientId,
+    decodedClientId: decodeFormUrlComponent(rawClientId),
+  };
 }
 
 function isBasicClientAuthAttempt(request: Request): boolean {
@@ -842,7 +836,7 @@ function isBasicClientAuthAttempt(request: Request): boolean {
 
 function parseTokenRequest(
   body: unknown,
-  authorization: string | undefined,
+  authorization: ParsedBasicAuthorization | undefined,
   resources: readonly URL[],
 ): TokenRequest {
   const parsed = tokenRequestSchema.safeParse(body);
@@ -850,6 +844,14 @@ function parseTokenRequest(
 
   if (authorization !== undefined && parsed.data.client_secret !== undefined) {
     throw invalidRequest('multiple client authentication methods are not allowed');
+  }
+  if (
+    authorization !== undefined &&
+    parsed.data.client_id !== undefined &&
+    parsed.data.client_id !== authorization.rawClientId &&
+    parsed.data.client_id !== authorization.decodedClientId
+  ) {
+    throw invalidRequest('client_id does not match Authorization header');
   }
   if (authorization === undefined && parsed.data.client_id === undefined) {
     throw new FacadeOAuthError('invalid_client', 'client authentication is required', 401);
@@ -996,38 +998,25 @@ async function readLimitedJson(response: globalThis.Response): Promise<unknown> 
   if (contentType === null || !/^application\/(?:[A-Za-z0-9.+-]+\+)?json(?:\s*;|\s*$)/i.test(contentType)) {
     throw upstreamServerError();
   }
-  const contentLength = response.headers.get('content-length');
-  if (contentLength !== null) {
-    const parsedLength = Number(contentLength);
-    if (!Number.isSafeInteger(parsedLength) || parsedLength < 0 || parsedLength > UPSTREAM_RESPONSE_LIMIT) {
-      throw upstreamServerError();
-    }
-  }
   if (response.body === null) throw upstreamServerError();
 
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let length = 0;
   try {
-    while (true) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      length += chunk.value.byteLength;
-      if (length > UPSTREAM_RESPONSE_LIMIT) {
-        await reader.cancel();
-        throw upstreamServerError();
-      }
-      chunks.push(chunk.value);
-    }
-    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
-    const text = decoder.decode(concatBytes(chunks, length));
+    const bytes = await readBoundedBytes(response, {
+      maxBytes: UPSTREAM_RESPONSE_LIMIT,
+      strictContentLength: true,
+    });
+    const text = decodeStrictUtf8(bytes);
     return JSON.parse(text) as unknown;
   } catch (error) {
     if (error instanceof OAuthProtocolError || error instanceof FacadeOAuthError) throw error;
-    if (isAbortOrTimeoutError(error)) throw upstreamUnavailableError();
+    if (
+      error instanceof HttpBodyError &&
+      error.code === 'stream_error' &&
+      isAbortOrTimeoutError(error.cause)
+    ) {
+      throw upstreamUnavailableError();
+    }
     throw upstreamServerError();
-  } finally {
-    reader.releaseLock();
   }
 }
 

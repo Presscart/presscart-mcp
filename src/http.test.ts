@@ -163,6 +163,21 @@ test('the entrypoint rejects whitespace/comma-only MCP_ALLOWED_ORIGINS instead o
   }
 });
 
+test('the entrypoint rejects invalid MCP_TRUST_PROXY values at startup', { timeout: STARTUP_TIMEOUT_MS + STOP_TIMEOUT_MS }, async () => {
+  const port = await findFreePort();
+  const entrypoint = spawnEntrypoint(port, {
+    MCP_TRUST_PROXY: 'true',
+  });
+  try {
+    const { code, output } = await waitForExit(entrypoint);
+    assert.notEqual(code, 0, output);
+    assert.doesNotMatch(output, /listening on/);
+    assert.match(output, /MCP_TRUST_PROXY/);
+  } finally {
+    await stopChild(entrypoint);
+  }
+});
+
 test('the entrypoint serves both server-card paths and rejects encoded, double-slash, and dot-segment directory aliases', REQUEST_TEST, async () => {
   const mcpCard = await fetch(`${base}/mcp/server-card`);
   assert.equal(mcpCard.status, 200);

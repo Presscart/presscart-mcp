@@ -93,6 +93,53 @@ export function matchCanonicalPath(rawPathname: string, canonicalPath: string): 
   return lower === canonicalPath || lower === `${canonicalPath}/`;
 }
 
+export type OAuthDiscoveryMatch =
+  | { kind: 'oauth-protected-resource'; suffix: string | undefined }
+  | { kind: 'oauth-authorization-server'; suffix: string | undefined };
+
+export function matchOAuthDiscoveryRoute(
+  rawPathname: string,
+  options: {
+    directorySuffixes: readonly string[];
+    translatorEnabled: boolean;
+  },
+): OAuthDiscoveryMatch | undefined {
+  for (const suffix of options.directorySuffixes) {
+    if (rawPathname === `${OAUTH_PROTECTED_RESOURCE_PATH}${suffix}`) {
+      return { kind: 'oauth-protected-resource', suffix };
+    }
+  }
+
+  if (
+    matchCanonicalPath(rawPathname, OAUTH_PROTECTED_RESOURCE_PATH) ||
+    matchCanonicalPath(rawPathname, `${OAUTH_PROTECTED_RESOURCE_PATH}${CANONICAL_MCP_PATH}`)
+  ) {
+    return { kind: 'oauth-protected-resource', suffix: undefined };
+  }
+
+  if (options.translatorEnabled) {
+    for (const suffix of options.directorySuffixes) {
+      if (
+        rawPathname === `${OAUTH_AUTHORIZATION_SERVER_PATH}${suffix}` ||
+        rawPathname === `${OPENID_CONFIGURATION_PATH}${suffix}`
+      ) {
+        return { kind: 'oauth-authorization-server', suffix };
+      }
+    }
+
+    if (
+      matchCanonicalPath(rawPathname, OAUTH_AUTHORIZATION_SERVER_PATH) ||
+      matchCanonicalPath(rawPathname, `${OAUTH_AUTHORIZATION_SERVER_PATH}${CANONICAL_MCP_PATH}`) ||
+      matchCanonicalPath(rawPathname, OPENID_CONFIGURATION_PATH) ||
+      matchCanonicalPath(rawPathname, `${OPENID_CONFIGURATION_PATH}${CANONICAL_MCP_PATH}`)
+    ) {
+      return { kind: 'oauth-authorization-server', suffix: undefined };
+    }
+  }
+
+  return undefined;
+}
+
 export function classifyRequestPath(
   rawPathname: string,
   options: ClassifyRequestPathOptions,
@@ -123,46 +170,27 @@ export function classifyRequestPath(
   }
 
   if (options.oauthEnabled) {
-    for (const profile of options.directoryProfiles) {
-      if (rawPathname === `${OAUTH_PROTECTED_RESOURCE_PATH}${profile.path}`) {
+    const discoveryMatch = matchOAuthDiscoveryRoute(rawPathname, {
+      directorySuffixes: options.directoryProfiles.map(profile => profile.path),
+      translatorEnabled: options.translatorEnabled,
+    });
+    if (discoveryMatch !== undefined) {
+      if (discoveryMatch.suffix === undefined) {
+        return { kind: discoveryMatch.kind, profile: 'legacy' };
+      }
+      const directoryProfile = options.directoryProfiles.find(
+        profile => profile.path === discoveryMatch.suffix,
+      );
+      if (directoryProfile !== undefined) {
         return {
-          kind: 'oauth-protected-resource',
-          profile: profile.id,
-          directoryProfile: profile,
+          kind: discoveryMatch.kind,
+          profile: directoryProfile.id,
+          directoryProfile,
         };
       }
     }
 
-    if (
-      matchCanonicalPath(rawPathname, OAUTH_PROTECTED_RESOURCE_PATH) ||
-      matchCanonicalPath(rawPathname, `${OAUTH_PROTECTED_RESOURCE_PATH}${CANONICAL_MCP_PATH}`)
-    ) {
-      return { kind: 'oauth-protected-resource', profile: 'legacy' };
-    }
-
     if (options.translatorEnabled) {
-      for (const profile of options.directoryProfiles) {
-        if (
-          rawPathname === `${OAUTH_AUTHORIZATION_SERVER_PATH}${profile.path}` ||
-          rawPathname === `${OPENID_CONFIGURATION_PATH}${profile.path}`
-        ) {
-          return {
-            kind: 'oauth-authorization-server',
-            profile: profile.id,
-            directoryProfile: profile,
-          };
-        }
-      }
-
-      if (
-        matchCanonicalPath(rawPathname, OAUTH_AUTHORIZATION_SERVER_PATH) ||
-        matchCanonicalPath(rawPathname, `${OAUTH_AUTHORIZATION_SERVER_PATH}${CANONICAL_MCP_PATH}`) ||
-        matchCanonicalPath(rawPathname, OPENID_CONFIGURATION_PATH) ||
-        matchCanonicalPath(rawPathname, `${OPENID_CONFIGURATION_PATH}${CANONICAL_MCP_PATH}`)
-      ) {
-        return { kind: 'oauth-authorization-server', profile: 'legacy' };
-      }
-
       if (rawPathname === OAUTH_AUTHORIZE_PATH) {
         return { kind: 'oauth-authorize' };
       }

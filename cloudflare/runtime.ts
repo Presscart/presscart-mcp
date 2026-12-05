@@ -1,11 +1,13 @@
 import type { ExecutionContext as HonoExecutionContext } from 'hono';
 
-import type { PostHogMcpAnalyticsClient } from '../src/analytics.js';
 import { parseEnv } from '../src/env.js';
 import { createHttpApp, type HttpApp } from '../src/http-app.js';
-import type { OAuthRateLimiter, OAuthRateLimiterEndpoint } from '../src/oauth-router.js';
-import { resolveRuntimeConfig } from '../src/runtime-config.js';
-import { isLoopbackHostname } from '../src/utils/network.js';
+import {
+  isHttpsOrLoopbackUrl,
+  type OAuthRateLimiter,
+  type OAuthRateLimiterEndpoint,
+} from '../src/oauth-router.js';
+import { resolveRuntimeConfig, toHttpAppConfig } from '../src/runtime-config.js';
 
 export const WORKERS_OAUTH_RATE_LIMIT_PERIOD_SECONDS = 60;
 
@@ -47,9 +49,8 @@ type RequiredRateLimitBindings = Record<OAuthRateLimiterEndpoint, WorkerRateLimi
 type CachedWorkerRuntime = {
   fingerprint: string;
   requiresRateLimiters: boolean;
-  bindingsBox: { current: RequiredRateLimitBindings | undefined };
+  bindingsByRequest: WeakMap<Request, RequiredRateLimitBindings>;
   httpApp: HttpApp;
-  analytics: PostHogMcpAnalyticsClient | undefined;
 };
 
 export function extractWorkerEnvStrings(environment: object): Record<string, string> {
@@ -75,15 +76,7 @@ export function resolveWorkerClientIp(request: Request): string | undefined {
 }
 
 export function isWorkerRequestSecure(request: Request): boolean {
-  try {
-    const url = new URL(request.url);
-    return (
-      url.protocol === 'https:' ||
-      (url.protocol === 'http:' && isLoopbackHostname(url.hostname))
-    );
-  } catch {
-    return false;
-  }
+  return isHttpsOrLoopbackUrl(request.url);
 }
 
 export function createWorkerRuntime(options: WorkerRuntimeOptions = {}): WorkerRuntimeHandler {
@@ -95,63 +88,53 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions = {}): WorkerR
     const fingerprint = computeEnvFingerprint(envStrings);
 
     if (cached !== undefined && cached.fingerprint === fingerprint) {
-      if (cached.requiresRateLimiters) {
-        cached.bindingsBox.current = requireWorkersRateLimitBindings(environment);
-      }
       return cached;
     }
 
     const appEnv = parseEnv(envStrings);
     const requiresRateLimiters =
       appEnv.MCP_OAUTH_ENABLED && appEnv.MCP_OAUTH_TRANSLATOR_ENABLED;
-    const initialBindings = requiresRateLimiters
-      ? requireWorkersRateLimitBindings(environment)
-      : undefined;
+    if (requiresRateLimiters) {
+      requireWorkersRateLimitBindings(environment);
+    }
 
     const runtime = resolveRuntimeConfig(appEnv, { edgeMode: true });
-    const bindingsBox: { current: RequiredRateLimitBindings | undefined } = {
-      current: initialBindings,
-    };
+    const bindingsByRequest = new WeakMap<Request, RequiredRateLimitBindings>();
     const rateLimiter = requiresRateLimiters
-      ? createWorkersOAuthRateLimiter(() => {
-          if (bindingsBox.current === undefined) {
-            throw new Error('Workers OAuth rate-limit bindings are unavailable.');
-          }
-          return bindingsBox.current;
-        })
+      ? createWorkersOAuthRateLimiter(bindingsByRequest)
       : undefined;
 
-    const httpApp = createApp({
-      host: runtime.host,
-      mcpServerUrl: runtime.mcpServerUrl,
-      allowedHosts: runtime.allowedHosts,
-      allowedOrigins: runtime.allowedOrigins,
-      sessionIdleTtlMs: appEnv.MCP_SESSION_IDLE_TTL_MS,
-      presscartApiUrl: runtime.runtimeEnv.presscartApiUrl,
-      presscartApiTimeoutMs: runtime.runtimeEnv.presscartApiTimeoutMs,
-      runtimeEnv: runtime.runtimeEnv,
-      directoryProfiles: runtime.directoryProfiles,
-      oauth: runtime.oauth,
-      openaiAppsChallengeToken: runtime.openaiAppsChallengeToken,
-      analytics: runtime.analytics,
-      rateLimiter,
-      resolveClientIp: resolveWorkerClientIp,
-      isSecureRequest: isWorkerRequestSecure,
-    });
+    const httpApp = createApp(
+      toHttpAppConfig(runtime, {
+        rateLimiter,
+        resolveClientIp: resolveWorkerClientIp,
+        isSecureRequest: isWorkerRequestSecure,
+      }),
+    );
 
+    const previous = cached;
     cached = {
       fingerprint,
       requiresRateLimiters,
-      bindingsBox,
+      bindingsByRequest,
       httpApp,
-      analytics: runtime.analytics,
     };
+    if (previous !== undefined) {
+      void previous.httpApp.close();
+    }
     return cached;
   }
 
   return {
     async fetch(request, environment, context) {
       const runtime = getOrBuildRuntime(environment);
+      const requestBindings = runtime.requiresRateLimiters
+        ? requireWorkersRateLimitBindings(environment)
+        : undefined;
+      if (requestBindings !== undefined) {
+        runtime.bindingsByRequest.set(request, requestBindings);
+      }
+
       const executionCtx: HonoExecutionContext = {
         waitUntil(promise) {
           context.waitUntil(promise);
@@ -161,7 +144,14 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions = {}): WorkerR
         },
         props: context.props ?? {},
       };
-      return runtime.httpApp.app.fetch(request, environment, executionCtx);
+
+      try {
+        return await runtime.httpApp.app.fetch(request, environment, executionCtx);
+      } finally {
+        if (requestBindings !== undefined) {
+          runtime.bindingsByRequest.delete(request);
+        }
+      }
     },
     scheduled(_controller, _environment, _context) {
       // Stage 1 rollback safety: no-op handler absorbs any in-flight cron ticks while
@@ -207,12 +197,15 @@ function requireWorkersRateLimitBindings(
 }
 
 function createWorkersOAuthRateLimiter(
-  getBindings: () => RequiredRateLimitBindings,
+  bindingsByRequest: WeakMap<Request, RequiredRateLimitBindings>,
 ): OAuthRateLimiter {
   return {
-    async limit(endpoint, key) {
-      const binding = getBindings()[endpoint];
-      const outcome = await binding.limit({ key });
+    async limit(endpoint, key, request) {
+      const bindings = request === undefined ? undefined : bindingsByRequest.get(request);
+      if (bindings === undefined) {
+        throw new Error('Workers OAuth rate-limit bindings are unavailable.');
+      }
+      const outcome = await bindings[endpoint].limit({ key });
       return {
         success: outcome.success,
         retryAfterSeconds: WORKERS_OAUTH_RATE_LIMIT_PERIOD_SECONDS,

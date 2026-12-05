@@ -4,6 +4,7 @@ import {
   isJsonContentType,
   type AuthInfo,
   type McpHttpHandler,
+  type McpServer,
   type OAuthTokenVerifier,
 } from '@modelcontextprotocol/server';
 import {
@@ -17,6 +18,7 @@ import { Hono, type Context } from 'hono';
 import type { PostHogMcpAnalyticsClient } from './analytics.js';
 import { PresscartApiClient, PresscartApiError, type TokenSessionResponse } from './api.js';
 import type { DirectoryProfile, DirectoryProfileId } from './directory/policy.js';
+import { getProcessEnv } from './env.js';
 import { classifyRequestPath, extractRawPathname } from './http-path.js';
 import {
   HttpError,
@@ -37,9 +39,10 @@ import {
   type McpExchangeTracker,
 } from './server.js';
 import { createSupabaseJwkSet, type SupabaseJwkSet } from './supabase-oauth.js';
-import { concatBytes, utf8ByteLength } from './utils/base64.js';
+import { utf8ByteLength } from './utils/base64.js';
 import { pruneExpiredEntries, setBoundedTtlEntry } from './utils/bounded-cache.js';
 import { sha256Base64Url } from './utils/crypto.js';
+import { HttpBodyError, decodeStrictUtf8, readBoundedBytes } from './utils/http-body.js';
 import { isRecord } from './utils/is-record.js';
 import { formatHostForOrigin, isLoopbackHostname } from './utils/network.js';
 import type { RuntimeApiConfig } from './utils/tool-context.js';
@@ -64,7 +67,6 @@ export type HttpAppConfig = {
   mcpServerUrl: URL;
   allowedHosts?: string[];
   allowedOrigins: string[];
-  sessionIdleTtlMs?: number;
   maxTokenCacheEntries?: number;
   presscartApiUrl: string;
   presscartApiTimeoutMs: number;
@@ -108,6 +110,8 @@ const MCP_CORS_DEFAULT_ALLOWED_HEADERS = [
   'accept',
   'authorization',
   'content-type',
+  'mcp-method',
+  'mcp-name',
   'mcp-protocol-version',
   'mcp-session-id',
 ].join(', ');
@@ -130,6 +134,7 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
   const now = config.now ?? Date.now;
   const oauthEnabled = config.oauth !== undefined;
   const directoryProfiles = config.directoryProfiles ?? [];
+  const runtimeEnv = resolveFallbackRuntimeEnv(config);
   const openaiAppsChallengeToken = config.openaiAppsChallengeToken?.length
     ? config.openaiAppsChallengeToken
     : undefined;
@@ -191,60 +196,59 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
 
   const endpointsByProfile = new Map<SessionProfile, McpEndpoint>();
 
-  const legacyGuard = guards.get('legacy');
-  if (oauthEnabled && legacyGuard === undefined) {
-    throw new Error('Missing OAuth bearer guard for MCP endpoint "/mcp".');
-  }
-  endpointsByProfile.set('legacy', {
-    path: '/mcp',
-    profile: 'legacy',
-    guard: legacyGuard,
-    handler: createMcpHandler(
-      ctx => {
-        const tracker = ctx.requestInfo ? exchangeTrackers.get(ctx.requestInfo) : undefined;
-        const serverOptions = buildServerOptions(ctx.authInfo, config.runtimeEnv, tracker);
-        return createPresscartMcpServerWithSkills(serverOptions, config.analytics);
-      },
-      {
-        legacy: 'stateless',
-        maxRequestBodySize: MCP_JSON_BODY_LIMIT_BYTES,
-        onerror: error => {
-          logServerEvent('warn', 'MCP handler reported an error.', {
-            path: '/mcp',
-            error: readErrorMessage(error),
-          });
-        },
-      },
-    ),
-  });
-
-  for (const profile of directoryProfiles) {
-    const guard = guards.get(profile.id);
-    if (oauthEnabled && guard === undefined) {
-      throw new Error(`Missing OAuth bearer guard for MCP endpoint "${profile.path}".`);
+  function createMcpEndpoint(args: {
+    path: string;
+    profile: SessionProfile;
+    guard: OAuthResourceGuard | undefined;
+    createServer: (serverOptions: CreateMcpServerOptions) => McpServer | Promise<McpServer>;
+  }): McpEndpoint {
+    if (oauthEnabled && args.guard === undefined) {
+      throw new Error(`Missing OAuth bearer guard for MCP endpoint "${args.path}".`);
     }
-    endpointsByProfile.set(profile.id, {
-      path: profile.path,
-      profile: profile.id,
-      guard,
+    return {
+      path: args.path,
+      profile: args.profile,
+      guard: args.guard,
       handler: createMcpHandler(
         ctx => {
           const tracker = ctx.requestInfo ? exchangeTrackers.get(ctx.requestInfo) : undefined;
-          const serverOptions = buildServerOptions(ctx.authInfo, config.runtimeEnv, tracker);
-          return createDirectoryMcpServer(profile, serverOptions, config.analytics);
+          const serverOptions = buildServerOptions(ctx.authInfo, runtimeEnv, tracker);
+          return args.createServer(serverOptions);
         },
         {
           legacy: 'stateless',
           maxRequestBodySize: MCP_JSON_BODY_LIMIT_BYTES,
           onerror: error => {
             logServerEvent('warn', 'MCP handler reported an error.', {
-              path: profile.path,
+              path: args.path,
               error: readErrorMessage(error),
             });
           },
         },
       ),
-    });
+    };
+  }
+
+  endpointsByProfile.set(
+    'legacy',
+    createMcpEndpoint({
+      path: '/mcp',
+      profile: 'legacy',
+      guard: guards.get('legacy'),
+      createServer: serverOptions => createPresscartMcpServerWithSkills(serverOptions, config.analytics),
+    }),
+  );
+
+  for (const profile of directoryProfiles) {
+    endpointsByProfile.set(
+      profile.id,
+      createMcpEndpoint({
+        path: profile.path,
+        profile: profile.id,
+        guard: guards.get(profile.id),
+        createServer: serverOptions => createDirectoryMcpServer(profile, serverOptions, config.analytics),
+      }),
+    );
   }
 
   const serverCardHandler = createServerCardHandler(config.mcpServerUrl);
@@ -355,7 +359,7 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
 
     if (method !== 'POST' && method !== 'GET' && method !== 'DELETE') {
       return applyMcpCors(
-        createJsonRpcErrorResponse(405, -32000, 'Method not allowed'),
+        createJsonRpcErrorResponse(405, -32000, 'Method not allowed', { Allow: 'POST, OPTIONS' }),
         corsOrigin,
       );
     }
@@ -413,45 +417,28 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
         signal: request.signal,
       });
 
-      let requestHandle: McpAnalytics | undefined;
-      const handlerPromises: Promise<unknown>[] = [];
-      let flushScheduled = false;
-      const scheduleAnalyticsFlush = (streamDone: Promise<void>) => {
-        if (config.analytics === undefined || flushScheduled) return;
-        flushScheduled = true;
-        const flushWork = Promise.allSettled([streamDone, ...handlerPromises])
-          .then(async () => {
-            if (requestHandle !== undefined) {
-              await requestHandle.flush();
-            }
-          })
-          .catch(() => undefined);
-        scheduleBackgroundWork?.(flushWork);
-      };
+      const shouldFlushPerRequest =
+        config.analytics !== undefined && scheduleBackgroundWork !== undefined;
+      const flushBarrier = shouldFlushPerRequest
+        ? createAnalyticsFlushBarrier(scheduleBackgroundWork)
+        : undefined;
 
-      if (config.analytics !== undefined) {
-        exchangeTrackers.set(forwardRequest, {
-          setAnalyticsHandle(handle) {
-            requestHandle = handle;
-          },
-          trackHandler(promise) {
-            handlerPromises.push(promise);
-          },
-        });
+      if (flushBarrier !== undefined) {
+        exchangeTrackers.set(forwardRequest, flushBarrier.tracker);
       }
 
       let response: Response;
       try {
         response = await endpoint.handler.fetch(forwardRequest, { authInfo, parsedBody });
       } catch (error) {
-        scheduleAnalyticsFlush(Promise.resolve());
+        flushBarrier?.scheduleFlush(Promise.resolve());
         throw error;
       }
 
-      if (config.analytics !== undefined) {
+      if (flushBarrier !== undefined) {
         const { wrappedResponse, streamDone } = monitorSseCompletion(response);
         response = wrappedResponse;
-        scheduleAnalyticsFlush(streamDone);
+        flushBarrier.scheduleFlush(streamDone);
       }
 
       return finalizeMcpResponse(response, {
@@ -499,9 +486,9 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
     }
 
     const api = new PresscartApiClient(
-      config.runtimeEnv?.presscartApiUrl ?? config.presscartApiUrl,
+      runtimeEnv.presscartApiUrl,
       token,
-      config.runtimeEnv?.presscartApiTimeoutMs ?? config.presscartApiTimeoutMs,
+      runtimeEnv.presscartApiTimeoutMs,
     );
     const session = await api.get<TokenSessionResponse>('/auth/token');
 
@@ -564,6 +551,80 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
     validateHostHeader,
     close,
     cleanupExpiredState,
+  };
+}
+
+export type AnalyticsFlushBarrier = {
+  tracker: McpExchangeTracker;
+  scheduleFlush: (streamDone: Promise<void>) => void;
+};
+
+/**
+ * Coordinates per-request PostHog flushing in Workers (or any runtime providing background work):
+ * waits for SSE stream completion, then dynamically drains all tracked MCP handler promises
+ * (including any registered after `endpoint.handler.fetch` resolved) before flushing analytics.
+ */
+export function createAnalyticsFlushBarrier(
+  scheduleBackgroundWork: (promise: Promise<void>) => void,
+): AnalyticsFlushBarrier {
+  let requestHandle: McpAnalytics | undefined;
+  const handlerPromises: Promise<unknown>[] = [];
+  let flushScheduled = false;
+
+  const drainHandlers = async () => {
+    while (handlerPromises.length > 0) {
+      const batch = handlerPromises.splice(0, handlerPromises.length);
+      await Promise.allSettled(batch);
+    }
+  };
+
+  return {
+    tracker: {
+      setAnalyticsHandle(handle) {
+        requestHandle = handle;
+      },
+      trackHandler(promise) {
+        handlerPromises.push(promise);
+      },
+    },
+    scheduleFlush(streamDone: Promise<void>) {
+      if (flushScheduled) return;
+      flushScheduled = true;
+      const flushWork = streamDone
+        .catch(() => undefined)
+        .then(() => drainHandlers())
+        .then(async () => {
+          if (requestHandle !== undefined) {
+            await requestHandle.flush();
+          }
+        })
+        .catch(() => undefined);
+      scheduleBackgroundWork(flushWork);
+    },
+  };
+}
+
+function resolveFallbackRuntimeEnv(config: HttpAppConfig): RuntimeApiConfig {
+  if (config.runtimeEnv !== undefined) {
+    return config.runtimeEnv;
+  }
+
+  let processEnv: ReturnType<typeof getProcessEnv> | undefined;
+  try {
+    processEnv = getProcessEnv();
+  } catch {
+    // Programmatic/Workers callers without process.env still use explicit config API settings.
+  }
+
+  return {
+    presscartApiUrl: config.presscartApiUrl,
+    presscartApiTimeoutMs: config.presscartApiTimeoutMs,
+    ...(processEnv?.PRESSCART_APP_URL !== undefined
+      ? { presscartAppUrl: processEnv.PRESSCART_APP_URL }
+      : {}),
+    ...(processEnv?.MCP_INTERNAL_AUTH_TOKEN !== undefined
+      ? { mcpInternalAuthToken: processEnv.MCP_INTERNAL_AUTH_TOKEN }
+      : {}),
   };
 }
 
@@ -695,44 +756,15 @@ function mintLegacyPostHogSessionToken(parsedBody: unknown): string {
 }
 
 async function readBoundedMcpJsonBody(request: Request): Promise<unknown> {
-  const contentLength = request.headers.get('content-length');
-  if (contentLength !== null) {
-    const parsedLength = Number(contentLength);
-    if (Number.isFinite(parsedLength) && parsedLength > MCP_JSON_BODY_LIMIT_BYTES) {
-      throw createBodyTooLargeError();
-    }
-  }
-
-  if (request.body === null) {
-    throw createInvalidJsonError();
-  }
-
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-
   try {
-    while (true) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      length += chunk.value.byteLength;
-      if (length > MCP_JSON_BODY_LIMIT_BYTES) {
-        await reader.cancel().catch(() => undefined);
-        throw createBodyTooLargeError();
-      }
-      chunks.push(chunk.value);
-    }
-
-    const bytes = concatBytes(chunks, length);
-    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
+    const bytes = await readBoundedBytes(request, { maxBytes: MCP_JSON_BODY_LIMIT_BYTES });
+    const text = decodeStrictUtf8(bytes);
     return JSON.parse(text) as unknown;
   } catch (error) {
-    if (isRecord(error) && error.type === 'entity.too.large') {
-      throw error;
+    if (error instanceof HttpBodyError && error.code === 'too_large') {
+      throw createBodyTooLargeError();
     }
     throw createInvalidJsonError();
-  } finally {
-    reader.releaseLock();
   }
 }
 

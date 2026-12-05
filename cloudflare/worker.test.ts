@@ -420,3 +420,113 @@ test('binds context.waitUntil per request even when reusing the cached isolate a
     globalThis.fetch = originalFetch;
   }
 });
+
+test('binds OAuth rate-limit bindings per Request via WeakMap without cross-request overwrite races', async () => {
+  let resolveReq1Paused!: () => void;
+  const req1Paused = new Promise<void>(resolve => {
+    resolveReq1Paused = resolve;
+  });
+  let releaseReq1!: () => void;
+  const req1Gate = new Promise<void>(resolve => {
+    releaseReq1 = resolve;
+  });
+
+  let fetchNumber = 0;
+  const runtime = createWorkerRuntime({
+    createApp(config) {
+      const inner = createHttpApp(config);
+      const originalAppFetch = inner.app.fetch.bind(inner.app);
+      inner.app.fetch = (async (request, env, executionCtx) => {
+        fetchNumber += 1;
+        if (fetchNumber === 1) {
+          resolveReq1Paused();
+          await req1Gate;
+        }
+        return originalAppFetch(request, env, executionCtx);
+      }) as typeof inner.app.fetch;
+      return inner;
+    },
+  });
+
+  const limiter1Keys: string[] = [];
+  const limiter2Keys: string[] = [];
+  const env1 = createBaseOAuthEnv({
+    OAUTH_TOKEN_LIMITER: {
+      async limit(options: { key: string }) {
+        limiter1Keys.push(options.key);
+        return { success: false };
+      },
+    },
+  });
+  const env2 = createBaseOAuthEnv({
+    OAUTH_TOKEN_LIMITER: {
+      async limit(options: { key: string }) {
+        limiter2Keys.push(options.key);
+        return { success: false };
+      },
+    },
+  });
+
+  const makeTokenReq = (ip: string) =>
+    new Request('https://mcp.presscart.com/oauth/token', {
+      method: 'POST',
+      headers: {
+        host: 'mcp.presscart.com',
+        'content-type': 'application/x-www-form-urlencoded',
+        'cf-connecting-ip': ip,
+      },
+      body: 'grant_type=refresh_token&refresh_token=rt_123',
+    });
+
+  const req1Promise = runtime.fetch(makeTokenReq('203.0.113.1'), env1, createExecutionContext().context);
+  await req1Paused;
+
+  const res2 = await runtime.fetch(makeTokenReq('203.0.113.2'), env2, createExecutionContext().context);
+  assert.equal(res2.status, 429);
+
+  releaseReq1();
+  const res1 = await req1Promise;
+  assert.equal(res1.status, 429);
+
+  assert.deepEqual(limiter1Keys, ['203.0.113.1']);
+  assert.deepEqual(limiter2Keys, ['203.0.113.2']);
+});
+
+test('closes the previous cached HttpApp when env fingerprint changes and runtime rebuilds', async () => {
+  const closedApps: number[] = [];
+  let appIndex = 0;
+  const runtime = createWorkerRuntime({
+    createApp(config) {
+      appIndex += 1;
+      const id = appIndex;
+      const inner = createHttpApp(config);
+      const originalClose = inner.close.bind(inner);
+      return {
+        ...inner,
+        async close() {
+          closedApps.push(id);
+          return originalClose();
+        },
+      };
+    },
+  });
+
+  const envA = createBaseOAuthEnv();
+  const envB = createBaseOAuthEnv({ OPENAI_APPS_CHALLENGE_TOKEN: 'challenge-rebuild' });
+
+  const res1 = await runtime.fetch(
+    new Request('https://mcp.presscart.com/health', { headers: { host: 'mcp.presscart.com' } }),
+    envA,
+    createExecutionContext().context,
+  );
+  assert.equal(res1.status, 200);
+  assert.deepEqual(closedApps, []);
+
+  const res2 = await runtime.fetch(
+    new Request('https://mcp.presscart.com/health', { headers: { host: 'mcp.presscart.com' } }),
+    envB,
+    createExecutionContext().context,
+  );
+  assert.equal(res2.status, 200);
+  assert.deepEqual(closedApps, [1]);
+});

@@ -7,6 +7,7 @@ import { Hono } from 'hono';
 
 import {
   createOAuthRouter,
+  isHttpsOrLoopbackUrl,
   isLoopbackIpAddress,
   type OAuthRateLimiter,
 } from './oauth-router.js';
@@ -1661,4 +1662,86 @@ test('rejects strict non-object JSON primitives on /oauth/register', async () =>
       error_description: 'request body is invalid',
     });
   }
+});
+
+test('rejects mismatched Basic Authorization and form-body client_id on /oauth/token with 400 invalid_request', async () => {
+  let upstreamCalls = 0;
+  const fetchImpl: typeof fetch = async () => {
+    upstreamCalls += 1;
+    return jsonResponse(tokenResponse());
+  };
+  const base = await startRouter({ fetchImpl });
+
+  const mismatch = await fetch(`${base}/oauth/token`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      authorization: `Basic ${Buffer.from('client-1:client-secret').toString('base64')}`,
+    },
+    body: new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: 'refresh-current',
+      client_id: 'client-2',
+    }),
+  });
+  assert.equal(mismatch.status, 400);
+  assert.equal(mismatch.headers.get('cache-control'), 'no-store');
+  assert.equal(mismatch.headers.get('pragma'), 'no-cache');
+  assert.deepEqual(await mismatch.json(), {
+    error: 'invalid_request',
+    error_description: 'client_id does not match Authorization header',
+  });
+  assert.equal(upstreamCalls, 0);
+
+  // Matching client_id (exact and RFC 6749 form-urlencoded) is allowed through to upstream.
+  for (const [basicUser, bodyClientId] of [
+    ['client-1', 'client-1'],
+    ['client+one%2F1', 'client one/1'],
+  ] as const) {
+    const matched = await fetch(`${base}/oauth/token`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        authorization: `Basic ${Buffer.from(`${basicUser}:client-secret`).toString('base64')}`,
+      },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: 'refresh-current',
+        client_id: bodyClientId,
+      }),
+    });
+    assert.equal(matched.status, 200, basicUser);
+  }
+  assert.equal(upstreamCalls, 2);
+});
+
+test('passes the incoming Request as the 3rd argument to OAuthRateLimiter.limit and classifies HTTPS/loopback URLs', async () => {
+  const seenRequests: Array<Request | undefined> = [];
+  const rateLimiter: OAuthRateLimiter = {
+    async limit(_endpoint, _key, request) {
+      seenRequests.push(request);
+      return { success: true, retryAfterSeconds: 0 };
+    },
+  };
+  const base = await startRouter({
+    rateLimiter,
+    fetchImpl: async () => jsonResponse(tokenResponse()),
+  });
+
+  const response = await fetch(`${base}/oauth/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: refreshTokenForm(),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(seenRequests.length, 1);
+  assert.ok(seenRequests[0] instanceof Request);
+  assert.equal(new URL(seenRequests[0].url).pathname, '/oauth/token');
+
+  assert.equal(isHttpsOrLoopbackUrl('https://mcp.presscart.com/oauth/token'), true);
+  assert.equal(isHttpsOrLoopbackUrl('http://127.0.0.1:8787/oauth/token'), true);
+  assert.equal(isHttpsOrLoopbackUrl('http://localhost:8787/oauth/token'), true);
+  assert.equal(isHttpsOrLoopbackUrl('http://[::1]:8787/oauth/token'), true);
+  assert.equal(isHttpsOrLoopbackUrl('http://mcp.presscart.com/oauth/token'), false);
+  assert.equal(isHttpsOrLoopbackUrl('not-a-url'), false);
 });

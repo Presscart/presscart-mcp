@@ -6,6 +6,7 @@ import {
   classifyRequestPath,
   extractRawPathname,
   extractRawRequestTarget,
+  matchOAuthDiscoveryRoute,
   type ClassifyRequestPathOptions,
 } from './http-path.js';
 
@@ -264,5 +265,41 @@ test('health, server card, openai challenge, and oauth translator endpoints enfo
   assert.deepEqual(
     classifyRequestPath('/.well-known/oauth-protected-resource/mcp/claude-directory', onlyOpenAi),
     { kind: 'not-found' },
+  );
+});
+
+test('matchOAuthDiscoveryRoute provides single discovery matching across canonical and directory suffixes', () => {
+  const options = { directorySuffixes: ['/mcp/openai'], translatorEnabled: true };
+
+  assert.deepEqual(matchOAuthDiscoveryRoute('/.well-known/oauth-protected-resource', options), {
+    kind: 'oauth-protected-resource',
+    suffix: undefined,
+  });
+  assert.deepEqual(matchOAuthDiscoveryRoute('/.well-known/oauth-protected-resource/MCP/', options), {
+    kind: 'oauth-protected-resource',
+    suffix: undefined,
+  });
+  assert.deepEqual(
+    matchOAuthDiscoveryRoute('/.well-known/oauth-protected-resource/mcp/openai', options),
+    { kind: 'oauth-protected-resource', suffix: '/mcp/openai' },
+  );
+  assert.deepEqual(matchOAuthDiscoveryRoute('/.well-known/openid-configuration/mcp', options), {
+    kind: 'oauth-authorization-server',
+    suffix: undefined,
+  });
+  assert.deepEqual(
+    matchOAuthDiscoveryRoute('/.well-known/openid-configuration/mcp/openai', options),
+    { kind: 'oauth-authorization-server', suffix: '/mcp/openai' },
+  );
+  assert.equal(
+    matchOAuthDiscoveryRoute('/.well-known/oauth-protected-resource/mcp/open%61i', options),
+    undefined,
+  );
+  assert.equal(
+    matchOAuthDiscoveryRoute('/.well-known/oauth-authorization-server/mcp/openai', {
+      directorySuffixes: ['/mcp/openai'],
+      translatorEnabled: false,
+    }),
+    undefined,
   );
 });

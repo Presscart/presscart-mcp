@@ -65,7 +65,34 @@ test('parseEnv parses pure configuration sources without reading process.env', (
   assert.equal(fallbackPort.MCP_PORT, 7070);
   assert.equal(fallbackPort.MCP_OAUTH_ENABLED, false);
   assert.equal(fallbackPort.MCP_DIRECTORY_PROFILES, '');
+  assert.equal(fallbackPort.MCP_TRUST_PROXY, 'false');
   assert.equal(fallbackPort.POSTHOG_PROJECT_TOKEN, undefined);
+});
+
+test('MCP_TRUST_PROXY defaults to false, accepts false/0/loopback/private/IP list, and rejects invalid values', () => {
+  assert.equal(
+    parseEnv({ PRESSCART_API_URL: 'https://api.example.com' }).MCP_TRUST_PROXY,
+    'false',
+  );
+  assert.equal(
+    parseEnv({ PRESSCART_API_URL: 'https://api.example.com', MCP_TRUST_PROXY: '  ' })
+      .MCP_TRUST_PROXY,
+    'false',
+  );
+  for (const valid of ['false', '0', 'loopback', 'private', '10.0.0.5, ::ffff:127.0.0.1']) {
+    assert.equal(
+      parseEnv({ PRESSCART_API_URL: 'https://api.example.com', MCP_TRUST_PROXY: ` ${valid} ` })
+        .MCP_TRUST_PROXY,
+      valid,
+      valid,
+    );
+  }
+  for (const invalid of ['true', '1', '*', 'not-an-ip', '10.0.0.0/8']) {
+    assert.throws(
+      () => parseEnv({ PRESSCART_API_URL: 'https://api.example.com', MCP_TRUST_PROXY: invalid }),
+      `expected reject: ${invalid}`,
+    );
+  }
 });
 
 test('parses explicit true environment values', () => {

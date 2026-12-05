@@ -5,8 +5,8 @@ import { getRequestListener } from '@hono/node-server';
 
 import { getProcessEnv } from './env.js';
 import { createHttpApp } from './http-app.js';
-import { isLoopbackIpAddress } from './oauth-router.js';
-import { resolveRuntimeConfig } from './runtime-config.js';
+import { isNodeRequestSecure, resolveNodeClientIp } from './node-proxy.js';
+import { resolveRuntimeConfig, toHttpAppConfig } from './runtime-config.js';
 
 const TOKEN_CACHE_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const SHUTDOWN_TIMEOUT_MS = 10_000;
@@ -16,22 +16,25 @@ const runtime = resolveRuntimeConfig(appEnv);
 
 const incomingByRequest = new WeakMap<Request, IncomingMessage>();
 
-const httpApp = createHttpApp({
-  host: runtime.host,
-  mcpServerUrl: runtime.mcpServerUrl,
-  allowedHosts: runtime.allowedHosts,
-  allowedOrigins: runtime.allowedOrigins,
-  sessionIdleTtlMs: appEnv.MCP_SESSION_IDLE_TTL_MS,
-  presscartApiUrl: runtime.runtimeEnv.presscartApiUrl,
-  presscartApiTimeoutMs: runtime.runtimeEnv.presscartApiTimeoutMs,
-  runtimeEnv: runtime.runtimeEnv,
-  directoryProfiles: runtime.directoryProfiles,
-  oauth: runtime.oauth,
-  openaiAppsChallengeToken: runtime.openaiAppsChallengeToken,
-  analytics: runtime.analytics,
-  resolveClientIp: request => resolveNodeClientIp(request, incomingByRequest.get(request)),
-  isSecureRequest: request => isNodeRequestSecure(request, incomingByRequest.get(request)),
-});
+const httpApp = createHttpApp(
+  toHttpAppConfig(runtime, {
+    resolveClientIp: request =>
+      resolveNodeClientIp(
+        request,
+        incomingByRequest.get(request)?.socket.remoteAddress,
+        runtime.trustProxy,
+      ),
+    isSecureRequest: request => {
+      const incoming = incomingByRequest.get(request);
+      return isNodeRequestSecure(
+        request,
+        (incoming?.socket as TLSSocket | undefined)?.encrypted === true,
+        incoming?.socket.remoteAddress,
+        runtime.trustProxy,
+      );
+    },
+  }),
+);
 
 const requestListener = getRequestListener(
   (request, bindings) => {
@@ -108,37 +111,6 @@ async function shutdown() {
   await serverClosed;
   clearTimeout(forceExitTimer);
   process.exit(0);
-}
-
-function resolveNodeClientIp(
-  request: Request,
-  incoming: IncomingMessage | undefined,
-): string | undefined {
-  // Trust 1 proxy hop (matching the previous Express `trust proxy: 1` behavior).
-  const forwardedFor = request.headers.get('x-forwarded-for');
-  if (forwardedFor) {
-    const rightmostHop = forwardedFor.split(',').at(-1)?.trim();
-    if (rightmostHop) return rightmostHop;
-  }
-  return incoming?.socket.remoteAddress;
-}
-
-function isNodeRequestSecure(
-  request: Request,
-  incoming: IncomingMessage | undefined,
-): boolean {
-  if ((incoming?.socket as TLSSocket | undefined)?.encrypted === true) {
-    return true;
-  }
-  const forwardedProto = request.headers
-    .get('x-forwarded-proto')
-    ?.split(',')[0]
-    ?.trim()
-    .toLowerCase();
-  if (forwardedProto === 'https') {
-    return true;
-  }
-  return isLoopbackIpAddress(incoming?.socket.remoteAddress);
 }
 
 async function writeWebResponse(response: Response, outgoing: ServerResponse): Promise<void> {

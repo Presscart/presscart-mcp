@@ -14,8 +14,9 @@ process.env.PRESSCART_API_URL = 'https://api.presscart.test';
 process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 
 const { createPostHogMcpClient } = await import('./analytics.js');
-const { createHttpApp } = await import('./http-app.js');
+const { createAnalyticsFlushBarrier, createHttpApp } = await import('./http-app.js');
 const { LEGACY_TOOL_COUNT } = await import('./legacy-tools.fixtures.js');
+const { startPostHogCaptureServer } = await import('./posthog.fixtures.js');
 const { MODERN_PROTOCOL_VERSION, SERVER_CARD_WELL_KNOWN_PATH } = await import('./server-card.js');
 const { pruneAndEvictCache, setBoundedTtlEntry } = await import('./utils/bounded-cache.js');
 const {
@@ -267,11 +268,20 @@ test('canonical /mcp keeps its request validation errors and health/404 response
 
   const put = await sendMcp(base, '/mcp', { method: 'PUT', body: {} });
   assert.equal(put.status, 405);
+  assert.equal(put.headers.get('allow'), 'POST, OPTIONS');
   assert.deepEqual(put.body, {
     jsonrpc: '2.0',
     error: { code: -32000, message: 'Method not allowed' },
     id: null,
   });
+
+  const patch = await sendMcp(base, '/mcp', { method: 'PATCH', body: {} });
+  assert.equal(patch.status, 405);
+  assert.equal(patch.headers.get('allow'), 'POST, OPTIONS');
+
+  const head = await fetch(`${base}/mcp`, { method: 'HEAD' });
+  assert.equal(head.status, 405);
+  assert.equal(head.headers.get('allow'), 'POST, OPTIONS');
 
   const health = await fetch(`${base}/health`);
   assert.equal(health.status, 200);
@@ -669,7 +679,7 @@ test('CORS preflight intersects requested headers with an explicit allowlist inc
   assert.equal(onlyDisallowed.status, 204);
   assert.equal(
     onlyDisallowed.headers.get('access-control-allow-headers'),
-    'accept, authorization, content-type, mcp-protocol-version, mcp-session-id',
+    'accept, authorization, content-type, mcp-method, mcp-name, mcp-protocol-version, mcp-session-id',
   );
 
   const oauthApp = await start(baseConfig({ oauth: oauthConfig() }));
@@ -868,41 +878,14 @@ test('host header validation brackets bare IPv6 addresses without miswrapping ho
 });
 
 test('PostHog analytics stamps stateless Mcp-Session-Id ONLY on canonical 2025 initialize, never on 2026-07-28 or directory routes, and flushes via onBackgroundWork', async () => {
-  const { createServer } = await import('node:http');
-  const { gunzipSync } = await import('node:zlib');
   const { DIRECTORY_PROFILES } = await import('./directory/policy.js');
-  const { closeServer, listenOnLoopbackPort } = await import('./http-app.fixtures.js');
 
-  const posthogBatches: Array<Array<{ event: string; properties?: Record<string, unknown> }>> = [];
-  const posthogServer = createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on('data', chunk => {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    });
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks);
-      const bodyText =
-        req.headers['content-encoding'] === 'gzip'
-          ? gunzipSync(raw).toString('utf8')
-          : raw.toString('utf8');
-      if (bodyText.length > 0) {
-        const parsed = JSON.parse(bodyText) as {
-          batch?: Array<{ event: string; properties?: Record<string, unknown> }>;
-        };
-        if (Array.isArray(parsed.batch)) {
-          posthogBatches.push(parsed.batch);
-        }
-      }
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ status: 1, results: {} }));
-    });
-  });
-  const posthogPort = await listenOnLoopbackPort(posthogServer);
-  cleanups.push(() => closeServer(posthogServer));
+  const posthogServer = await startPostHogCaptureServer();
+  cleanups.push(() => posthogServer.close());
 
   const analytics = createPostHogMcpClient({
     apiKey: 'phc_test_placeholder',
-    host: `http://127.0.0.1:${posthogPort}`,
+    host: posthogServer.url,
     edgeMode: true,
   });
   cleanups.push(() => analytics.shutdown(1_000));
@@ -941,6 +924,242 @@ test('PostHog analytics stamps stateless Mcp-Session-Id ONLY on canonical 2025 i
   // 4. All scheduled background flush promises settle cleanly and deliver PostHog events.
   assert.ok(backgroundPromises.length >= 3);
   await Promise.all(backgroundPromises);
-  const allEvents = posthogBatches.flat();
-  assert.ok(allEvents.length >= 1, 'expected at least one PostHog event flushed via onBackgroundWork');
+  assert.ok(
+    posthogServer.events.length >= 1,
+    'expected at least one PostHog event flushed via onBackgroundWork',
+  );
+});
+
+test('createHttpApp derives fallback RuntimeApiConfig from presscartApiUrl/presscartApiTimeoutMs when runtimeEnv is omitted', async () => {
+  const customOrigin = 'https://custom-fallback-api.presscart.test';
+  const originalFetch = globalThis.fetch;
+  const seenUrls: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin === customOrigin) {
+      seenUrls.push(url.href);
+      if (url.pathname === '/auth/token') {
+        return apiJson({
+          source: 'api_token',
+          team_id: TEAM_ID,
+          token_type: 'api_token',
+          scopes: ['teams.lists'],
+          pro_pricing_enabled: false,
+        });
+      }
+      if (url.pathname === '/teams') {
+        return apiJson({ records: [], total_records: 0 });
+      }
+    }
+    return originalFetch(input, init);
+  };
+  cleanups.push(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const { base } = await start(
+    baseConfig({
+      presscartApiUrl: customOrigin,
+      presscartApiTimeoutMs: 4_000,
+      runtimeEnv: undefined,
+    }),
+  );
+
+  const call = await sendMcp(base, '/mcp', {
+    body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_teams', arguments: {} } },
+    headers: legacyProtocolHeaders({ 'x-presscart-api-token': API_TOKEN }),
+  });
+  assert.equal(call.status, 200);
+  assert.deepEqual(seenUrls, [`${customOrigin}/auth/token`, `${customOrigin}/teams`]);
+});
+
+test('Node mode without onBackgroundWork preserves PostHog batching instead of flushing eagerly per request', async () => {
+  stubApi();
+  const posthogServer = await startPostHogCaptureServer();
+  cleanups.push(() => posthogServer.close());
+
+  // Default edgeMode=false mirrors Node.js batching (flushAt=20, flushInterval=10_000ms).
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_node_batch_test',
+    host: posthogServer.url,
+    edgeMode: false,
+  });
+  cleanups.push(() => analytics.shutdown(1_000));
+
+  const { base } = await start(
+    baseConfig({
+      analytics,
+      // Explicitly omit onBackgroundWork (Node mode).
+    }),
+  );
+
+  const response = await sendMcp(base, '/mcp', {
+    body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_teams', arguments: {} } },
+    headers: legacyProtocolHeaders({ 'x-presscart-api-token': API_TOKEN }),
+  });
+  assert.equal(response.status, 200);
+
+  // Give microtasks/timers a brief tick — Node mode must NOT flush eagerly after 1 request.
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(posthogServer.requests.length, 0, 'Node mode must not eagerly flush PostHog per request');
+
+  // Explicit flush still delivers the queued event cleanly.
+  await analytics.flush();
+  assert.ok(posthogServer.requests.length >= 1);
+  assert.ok(posthogServer.events.some(event => event.event === '$mcp_tool_call'));
+});
+
+test('Worker mode with onBackgroundWork drains late-tracked handler promises after SSE cancellation before flushing PostHog', async () => {
+  let resolveTeamsEntered!: () => void;
+  const teamsEntered = new Promise<void>(resolve => {
+    resolveTeamsEntered = resolve;
+  });
+  let releaseTeamsApi!: () => void;
+  const teamsGate = new Promise<void>(resolve => {
+    releaseTeamsApi = resolve;
+  });
+
+  const api = stubPresscartApi(async call => {
+    if (call.url.pathname === '/auth/token') {
+      return apiJson({
+        source: 'api_token',
+        team_id: TEAM_ID,
+        token_type: 'api_token',
+        scopes: ['teams.lists'],
+        pro_pricing_enabled: false,
+      });
+    }
+    if (call.url.pathname === '/teams') {
+      resolveTeamsEntered();
+      await teamsGate;
+      return apiJson({ records: [{ id: TEAM_ID, slug: 'acme', name: 'Acme' }], total_records: 1 });
+    }
+    return apiJson({ error: 'unexpected' }, 404);
+  });
+  cleanups.push(api.restore);
+
+  const posthogServer = await startPostHogCaptureServer();
+  cleanups.push(() => posthogServer.close());
+
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_worker_race_test',
+    host: posthogServer.url,
+    edgeMode: true,
+  });
+  cleanups.push(() => analytics.shutdown(1_000));
+
+  const backgroundPromises: Promise<void>[] = [];
+  let flushSettled = false;
+  const httpApp = createHttpApp(
+    baseConfig({
+      analytics,
+      onBackgroundWork: promise => {
+        backgroundPromises.push(
+          promise.finally(() => {
+            flushSettled = true;
+          }),
+        );
+      },
+    }),
+  );
+  cleanups.push(() => httpApp.close());
+
+  // Invoke httpApp.fetch directly (just like Workers) with a 2025-11-25 SSE request so the
+  // Response resolves BEFORE the async tool handler finishes.
+  const response = await httpApp.fetch(
+    new Request('https://mcp.presscart.test/mcp', {
+      method: 'POST',
+      headers: {
+        host: '127.0.0.1',
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+        'mcp-protocol-version': '2025-11-25',
+        'x-presscart-api-token': API_TOKEN,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'list_teams', arguments: {} },
+      }),
+    }),
+  );
+
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type') ?? '', /text\/event-stream/i);
+  assert.equal(backgroundPromises.length, 1);
+
+  // Wait until the handler has actually entered the backend fetch, then cancel the SSE stream early.
+  await teamsEntered;
+  await response.body?.cancel();
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  // Flush MUST still be pending while the tool handler awaits the backend API!
+  assert.equal(flushSettled, false, 'PostHog flush must wait for tracked handler completion');
+
+  // Release the backend response and verify flush drains handlers then delivers $mcp_tool_call.
+  releaseTeamsApi();
+  await Promise.all(backgroundPromises);
+  assert.equal(flushSettled, true);
+  assert.ok(
+    posthogServer.events.some(
+      event => event.event === '$mcp_tool_call' && event.properties.$mcp_tool_name === 'list_teams',
+    ),
+    'expected $mcp_tool_call event to be delivered after handler drained',
+  );
+});
+
+test('createAnalyticsFlushBarrier dynamically drains handler promises tracked after scheduleFlush is called', async () => {
+  const scheduled: Promise<void>[] = [];
+  const barrier = createAnalyticsFlushBarrier(promise => {
+    scheduled.push(promise);
+  });
+
+  const events: string[] = [];
+  barrier.tracker.setAnalyticsHandle({
+    async flush() {
+      events.push('flush');
+    },
+  } as Parameters<typeof barrier.tracker.setAnalyticsHandle>[0]);
+
+  let resolveStream!: () => void;
+  const streamDone = new Promise<void>(resolve => {
+    resolveStream = resolve;
+  });
+
+  // Schedule flush BEFORE handler promises are pushed (simulating handler starting async after fetch resolves).
+  barrier.scheduleFlush(streamDone);
+  assert.equal(scheduled.length, 1);
+
+  let resolveLateHandler!: () => void;
+  const lateHandler = new Promise<void>(resolve => {
+    resolveLateHandler = () => {
+      events.push('late-handler-done');
+      resolve();
+    };
+  });
+  barrier.tracker.trackHandler(lateHandler);
+
+  // Stream finishes first; flush must wait for lateHandler!
+  resolveStream();
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.deepEqual([...events], []);
+
+  // A second handler registered while lateHandler is running must also be drained before flush.
+  let resolveChainedHandler!: () => void;
+  const chainedHandler = new Promise<void>(resolve => {
+    resolveChainedHandler = () => {
+      events.push('chained-handler-done');
+      resolve();
+    };
+  });
+  barrier.tracker.trackHandler(chainedHandler);
+
+  resolveLateHandler();
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.deepEqual([...events], ['late-handler-done']);
+
+  resolveChainedHandler();
+  await Promise.all(scheduled);
+  assert.deepEqual([...events], ['late-handler-done', 'chained-handler-done', 'flush']);
 });

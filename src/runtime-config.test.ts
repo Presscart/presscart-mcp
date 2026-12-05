@@ -10,6 +10,7 @@ import {
   resolveMcpServerUrl,
   resolveOAuthRuntimeConfig,
   resolveRuntimeConfig,
+  toHttpAppConfig,
 } from './runtime-config.js';
 import { SupabaseOAuthVerifier } from './supabase-oauth.js';
 
@@ -236,11 +237,37 @@ test('resolveRuntimeConfig assembles full config, directory profiles, runtimeEnv
     assert.equal(resolved.openaiAppsChallengeToken, 'challenge-123');
     assert.equal(resolved.host, '0.0.0.0');
     assert.equal(resolved.port, 8080);
+    assert.deepEqual(resolved.trustProxy, { mode: 'disabled' });
     assert.ok(resolved.analytics);
     assert.equal(resolved.analytics.serverBuild, 'sha-worker-1');
+
+    const resolveClientIp = () => '198.51.100.1';
+    const appConfig = toHttpAppConfig(resolved, { resolveClientIp });
+    assert.equal(appConfig.host, '0.0.0.0');
+    assert.equal(appConfig.mcpServerUrl, resolved.mcpServerUrl);
+    assert.equal(appConfig.allowedHosts, resolved.allowedHosts);
+    assert.equal(appConfig.allowedOrigins, resolved.allowedOrigins);
+    assert.equal(appConfig.presscartApiUrl, 'https://api.presscart.com');
+    assert.equal(appConfig.presscartApiTimeoutMs, 12_000);
+    assert.equal(appConfig.runtimeEnv, resolved.runtimeEnv);
+    assert.equal(appConfig.directoryProfiles, resolved.directoryProfiles);
+    assert.equal(appConfig.oauth, resolved.oauth);
+    assert.equal(appConfig.openaiAppsChallengeToken, 'challenge-123');
+    assert.equal(appConfig.analytics, resolved.analytics);
+    assert.equal(appConfig.resolveClientIp, resolveClientIp);
+    assert.equal('sessionIdleTtlMs' in appConfig, false);
   } finally {
     await resolved.analytics?.shutdown(0);
   }
+
+  const privateProxyRuntime = resolveRuntimeConfig(makeEnv({ MCP_TRUST_PROXY: 'private' }));
+  assert.deepEqual(privateProxyRuntime.trustProxy, { mode: 'private' });
+
+  const allowlistProxyRuntime = resolveRuntimeConfig(
+    makeEnv({ MCP_TRUST_PROXY: '10.0.0.10, ::ffff:127.0.0.1' }),
+  );
+  assert.equal(allowlistProxyRuntime.trustProxy.mode, 'allowlist');
+  assert.deepEqual([...allowlistProxyRuntime.trustProxy.ips], ['10.0.0.10', '127.0.0.1']);
 
   assert.throws(
     () =>

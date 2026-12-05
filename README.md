@@ -46,6 +46,9 @@ Optional hosted mode settings:
 export MCP_HOST="0.0.0.0"
 export MCP_PORT="8787"
 export MCP_SERVER_URL="https://mcp.presscart.com/mcp"
+# Node.js reverse-proxy trust policy (default "false"): "false", "0", "loopback", "private", or comma-separated proxy IPs
+export MCP_TRUST_PROXY="false"
+# Retained for backward-compatible env parsing only (no-op in stateless mode):
 export MCP_SESSION_IDLE_TTL_MS="43200000"
 ```
 
@@ -57,6 +60,15 @@ export MCP_ALLOWED_ORIGINS="https://mcp.presscart.com,https://claude.ai,https://
 ```
 
 When `MCP_ALLOWED_ORIGINS` is not set, hosted mode allows the configured MCP server origin plus Claude's remote connector origins (`https://claude.ai`, `https://claude.com`).
+
+When running the Node.js launcher (`src/http.ts`) behind a reverse proxy, set `MCP_TRUST_PROXY` explicitly:
+- `false` or `0` *(default)*: never trusts `X-Forwarded-For` or `X-Forwarded-Proto`; uses the real socket peer (`remoteAddress`) and TLS socket status (`encrypted`) only (direct loopback sockets are treated as secure for local development).
+- `loopback`: trusts forwarding headers only when the real socket peer is a loopback IP (`127.0.0.0/8`, `::1`, or IPv4-mapped `::ffff:127.0.0.1`).
+- `private`: trusts forwarding headers only from loopback, RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local (`169.254.0.0/16`, `fe80::/10`), and ULA (`fc00::/7`) peers.
+- Comma-separated IP allowlist (for example `10.0.0.10, 192.0.2.5`): trusts forwarding headers only from those exact normalized proxy IPs (IPv4-mapped IPv6 addresses like `::ffff:10.0.0.10` match their IPv4 equivalent).
+- When a peer is trusted, only the **rightmost** non-empty hop of `X-Forwarded-For` and `X-Forwarded-Proto` is honored so client-injected prefix values cannot spoof IP or HTTPS. Cloudflare Workers ignores `MCP_TRUST_PROXY` and relies solely on edge TLS (`https:`) and `CF-Connecting-IP`.
+
+`MCP_SESSION_IDLE_TTL_MS` is retained in env parsing for backward compatibility with existing configs and is a no-op in the stateless MCP runtime.
 
 Optional OAuth settings:
 
@@ -237,27 +249,38 @@ Because Cloudflare blocks `wrangler rollback` across a Durable Object lifecycle 
 
 #### 1. Pre-Cutover Cloudflare Zone WAF Gate (Mandatory Before Stage 1 Deploy)
 
-Cloudflare's default URL Normalization decodes unreserved percent-encoded ASCII characters (for example `/mcp/open%61i`), collapses repeated slashes (`//mcp/openai`, `/mcp//openai`), and resolves dot segments (`/mcp/./openai`, `/mcp/x/../openai`) before `request.url` reaches the Worker.
+Cloudflare's default URL Normalization decodes unreserved percent-encoded ASCII characters (for example `/%6dcp`, `/mcp/open%61i`, `/oauth/tok%65n`), collapses repeated slashes (`//mcp`, `//mcp/openai`, `/mcp//openai`, `/oauth//register`), and resolves dot segments (`/mcp/.`, `/x/../mcp`, `/mcp/./openai`, `/mcp/x/../openai`) before `request.url` reaches the Worker.
 
-Because `workers_dev` is disabled (`"workers_dev": false`), all production traffic enters solely through `mcp.presscart.com`. Before deploying Stage 1, enable a Cloudflare **Zone WAF Custom Rule** on `presscart.com`:
+Because `workers_dev` is disabled (`"workers_dev": false`), all production traffic enters solely through `mcp.presscart.com`. Since `mcp.presscart.com` has **zero** legitimate percent-encoded or dot-segment URL paths, enable a Cloudflare **Zone WAF Custom Rule** on `presscart.com` covering all paths on `mcp.presscart.com` (bare `/mcp`, `/mcp/*`, `/oauth/*`, and `/.well-known/*`) before deploying Stage 1:
 
 - **Rule expression:**
   ```text
-  (http.host eq "mcp.presscart.com" and raw.http.request.uri.path ne http.request.uri.path and (starts_with(http.request.uri.path, "/mcp/") or starts_with(http.request.uri.path, "/.well-known/")))
+  (http.host eq "mcp.presscart.com" and raw.http.request.uri.path ne http.request.uri.path)
   ```
-- **Action:** `Block` (returns **`403`** standard WAF block, or **`404`** if configured with a Custom Response for Blocked Requests on an eligible plan).
+- **Action:** `Block`
+  - **Default WAF `Block` action (recommended):** returns HTTP **`403`** (unambiguously distinct from a Worker `404`). Confirm every alias returns **`403`** AND verify the rule fired in Cloudflare Dashboard **Security → Events** before cutover.
+  - **Custom Block Response (`404` on an eligible plan):** configure a distinct custom header or response body marker (so you do not mistake a Worker `404` for a WAF block!) AND confirm the WAF rule match in Cloudflare Dashboard **Security → Events** before cutover.
 
 Verify the WAF rule BEFORE and AFTER deploying Stage 1 using `curl --path-as-is` (so `curl` does not pre-normalize dot segments or repeated slashes):
 
 ```bash
-# Non-canonical aliases MUST be rejected at the edge (403 standard WAF block or 404 custom block response):
+# Non-canonical aliases across bare /mcp, /oauth/*, /mcp/openai, and /.well-known/* MUST trigger
+# an unambiguous Cloudflare WAF block (HTTP 403 for default Block, or HTTP 404 + your custom WAF
+# marker header/body) — NEVER treat a bare 404 without checking Security -> Events as proof!
 for alias in \
+  "/%6dcp" \
+  "//mcp" \
+  "/mcp/." \
+  "/x/../mcp" \
+  "/oauth/tok%65n" \
+  "/oauth//register" \
   "/mcp/open%61i" \
-  "/.well-known/oauth-protected-resource/mcp/open%61i" \
   "//mcp/openai" \
   "/mcp//openai" \
   "/mcp/./openai" \
-  "/mcp/x/../openai"; do
+  "/mcp/x/../openai" \
+  "/.well-known/oauth-protected-resource/mcp/open%61i" \
+  "/.well-known/oauth-protected-resource/%6dcp"; do
   code=$(curl --path-as-is -s -o /dev/null -w '%{http_code}' "https://mcp.presscart.com${alias}")
   echo "${alias} -> HTTP ${code}"
 done
@@ -266,6 +289,8 @@ done
 curl -s -o /dev/null -w 'canonical control -> HTTP %{http_code}\n' \
   https://mcp.presscart.com/.well-known/oauth-protected-resource/mcp/openai
 ```
+
+Before deploying Stage 1, open Cloudflare Dashboard **Security → Events**, filter by `Host: mcp.presscart.com`, and verify the exact WAF Custom Rule matched the test requests above.
 
 #### 2. Deploy & Verify Stage 1
 

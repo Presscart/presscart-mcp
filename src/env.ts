@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { parseTrustProxyPolicy } from './node-proxy.js';
+
 export const booleanEnvSchema = z.preprocess(value => {
   if (value === true || value === 'true' || value === '1') return true;
   if (value === false || value === 'false' || value === '0') return false;
@@ -38,6 +40,27 @@ export const optionalTrimmedUrlEnvSchema = z.preprocess(
     .optional(),
 );
 
+export const trustProxyEnvSchema = z.preprocess(
+  value => (typeof value === 'string' ? value.trim() || undefined : value),
+  z
+    .string()
+    .refine(
+      value => {
+        try {
+          parseTrustProxyPolicy(value);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      {
+        message:
+          'MCP_TRUST_PROXY must be "false", "0", "loopback", "private", or a comma-separated list of IP addresses',
+      },
+    )
+    .default('false'),
+);
+
 const envSchema = z.object({
   PRESSCART_API_URL: z.url(),
   PRESSCART_APP_URL: z.url().optional(),
@@ -46,6 +69,7 @@ const envSchema = z.object({
   MCP_SERVER_URL: z.url().optional(),
   MCP_ALLOWED_HOSTS: z.string().min(1).optional(),
   MCP_ALLOWED_ORIGINS: z.string().min(1).optional(),
+  MCP_TRUST_PROXY: trustProxyEnvSchema,
   MCP_OAUTH_ENABLED: booleanEnvSchema.default(false),
   MCP_OAUTH_TRANSLATOR_ENABLED: booleanEnvSchema.default(false),
   MCP_OAUTH_ISSUER_URL: z.url().optional(),
@@ -74,6 +98,7 @@ export function parseEnv(source: Record<string, unknown>): AppEnv {
     MCP_SERVER_URL: source.MCP_SERVER_URL,
     MCP_ALLOWED_HOSTS: source.MCP_ALLOWED_HOSTS,
     MCP_ALLOWED_ORIGINS: source.MCP_ALLOWED_ORIGINS,
+    MCP_TRUST_PROXY: source.MCP_TRUST_PROXY,
     MCP_OAUTH_ENABLED: source.MCP_OAUTH_ENABLED,
     MCP_OAUTH_TRANSLATOR_ENABLED: source.MCP_OAUTH_TRANSLATOR_ENABLED,
     MCP_OAUTH_ISSUER_URL: source.MCP_OAUTH_ISSUER_URL,

@@ -1,36 +1,28 @@
-import type { OAuthTokenVerifier } from '@modelcontextprotocol/server';
-
 import { createPostHogMcpClient, type PostHogMcpAnalyticsClient } from './analytics.js';
 import { parseEnabledDirectoryProfiles, type DirectoryProfile } from './directory/policy.js';
 import type { AppEnv } from './env.js';
+import type {
+  HttpAppConfig,
+  HttpAppOAuthConfig,
+  OAuthVerifierFactory,
+} from './http-app.js';
+import { parseTrustProxyPolicy, type TrustProxyPolicy } from './node-proxy.js';
 import {
   resolveOAuthAudiences,
   validatePublicOAuthUrl,
   validateUpstreamIssuer,
 } from './oauth-protocol.js';
-import { SupabaseOAuthVerifier, type SupabaseJwkSet } from './supabase-oauth.js';
+import { SupabaseOAuthVerifier } from './supabase-oauth.js';
 import { formatHostForOrigin, isLoopbackHostname } from './utils/network.js';
 import type { RuntimeApiConfig } from './utils/tool-context.js';
+
+export type { HttpAppOAuthConfig, OAuthVerifierFactory };
+export type ResolvedOAuthRuntimeConfig = HttpAppOAuthConfig;
 
 export const KNOWN_REMOTE_MCP_CLIENT_ORIGINS = Object.freeze([
   'https://claude.ai',
   'https://claude.com',
 ] as const);
-
-export type OAuthVerifierFactory = (args: {
-  resource: URL;
-  audiences: readonly [URL, ...URL[]];
-  jwks?: SupabaseJwkSet;
-}) => OAuthTokenVerifier;
-
-export type ResolvedOAuthRuntimeConfig = {
-  issuer: URL;
-  resource: URL;
-  audiences: readonly [URL, ...URL[]];
-  translatorEnabled: boolean;
-  upstreamTimeoutMs: number;
-  createVerifier: OAuthVerifierFactory;
-};
 
 export type ResolveRuntimeConfigOptions = {
   edgeMode?: boolean;
@@ -45,9 +37,20 @@ export type ResolvedRuntimeConfig = {
   runtimeEnv: RuntimeApiConfig;
   analytics: PostHogMcpAnalyticsClient | undefined;
   openaiAppsChallengeToken: string | undefined;
+  trustProxy: TrustProxyPolicy;
   host: string;
   port: number;
 };
+
+export type HttpAppRuntimeHooks = Pick<
+  HttpAppConfig,
+  | 'rateLimiter'
+  | 'resolveClientIp'
+  | 'isSecureRequest'
+  | 'onBackgroundWork'
+  | 'now'
+  | 'maxTokenCacheEntries'
+>;
 
 export function resolveMcpServerUrl(appEnv: AppEnv): URL {
   if (appEnv.MCP_SERVER_URL) return new URL(appEnv.MCP_SERVER_URL);
@@ -157,6 +160,7 @@ export function resolveRuntimeConfig(
   const oauth = resolveOAuthRuntimeConfig(appEnv, mcpServerUrl);
   const allowedHosts = resolveAllowedHostnames(appEnv, mcpServerUrl);
   const allowedOrigins = resolveAllowedOrigins(appEnv, mcpServerUrl);
+  const trustProxy = parseTrustProxyPolicy(appEnv.MCP_TRUST_PROXY);
   const runtimeEnv: RuntimeApiConfig = {
     presscartApiUrl: appEnv.PRESSCART_API_URL,
     presscartAppUrl: appEnv.PRESSCART_APP_URL,
@@ -181,8 +185,29 @@ export function resolveRuntimeConfig(
     runtimeEnv,
     analytics,
     openaiAppsChallengeToken: appEnv.OPENAI_APPS_CHALLENGE_TOKEN,
+    trustProxy,
     host: appEnv.MCP_HOST,
     port: appEnv.MCP_PORT,
+  };
+}
+
+export function toHttpAppConfig(
+  runtime: ResolvedRuntimeConfig,
+  hooks: HttpAppRuntimeHooks = {},
+): HttpAppConfig {
+  return {
+    host: runtime.host,
+    mcpServerUrl: runtime.mcpServerUrl,
+    allowedHosts: runtime.allowedHosts,
+    allowedOrigins: runtime.allowedOrigins,
+    presscartApiUrl: runtime.runtimeEnv.presscartApiUrl,
+    presscartApiTimeoutMs: runtime.runtimeEnv.presscartApiTimeoutMs,
+    runtimeEnv: runtime.runtimeEnv,
+    directoryProfiles: runtime.directoryProfiles,
+    oauth: runtime.oauth,
+    openaiAppsChallengeToken: runtime.openaiAppsChallengeToken,
+    analytics: runtime.analytics,
+    ...hooks,
   };
 }
 
