@@ -283,6 +283,70 @@ test('omitInternalArticleUrls sanitizes top-level and nested live_url values inc
   });
 });
 
+test('omitInternalArticleUrls scrubs Google Docs URLs from original_text and live_article_check outletMismatchIssue payloads', () => {
+  const outletMismatchCheck = {
+    id: 'check-1',
+    status: 'failed',
+    live_url: 'https://docs.google.com/document/d/secret-doc/edit',
+    audience_messages: { publisher: 'Submitted link does not match.' },
+    issues: [
+      {
+        issue_type: 'published_url_outlet_mismatch',
+        severity: 'critical',
+        title: 'Published URL does not match outlet website',
+        description: 'Submitted https://docs.google.com/document/d/secret-doc/edit instead of outlet domain.',
+        location: null,
+        suggestion: 'Submit a live URL that starts with https://example.com.',
+        original_text: 'https://docs.google.com/document/d/secret-doc/edit',
+        char_position: null,
+        metadata: {
+          outlet_website_url: 'https://example.com',
+          live_url: 'https://docs.google.com/document/d/secret-doc/edit',
+        },
+      },
+    ],
+  };
+
+  const sanitized = omitInternalArticleUrls({
+    id: 'article-1',
+    live_article_check: outletMismatchCheck,
+  });
+
+  const serialized = JSON.stringify(sanitized);
+  assert.equal(serialized.includes('docs.google.com'), false, 'must strip all docs.google.com URLs');
+  assert.equal(serialized.includes('secret-doc'), false, 'must strip secret-doc id everywhere');
+
+  const liveCheck = sanitized.live_article_check as Record<string, unknown>;
+  assert.equal(liveCheck.live_url, null);
+  const [issue] = liveCheck.issues as Array<Record<string, unknown>>;
+  assert.ok(issue);
+  assert.equal(issue.issue_type, 'published_url_outlet_mismatch');
+  assert.equal(issue.severity, 'critical');
+  assert.equal(issue.title, 'Published URL does not match outlet website');
+  assert.equal(issue.description, 'Submitted [redacted] instead of outlet domain.');
+  assert.equal(issue.suggestion, 'Submit a live URL that starts with https://example.com.');
+  assert.equal(issue.original_text, null);
+  const metadata = issue.metadata as Record<string, unknown>;
+  assert.equal(metadata.live_url, null);
+  assert.equal(metadata.outlet_website_url, 'https://example.com');
+
+  // Standalone original_text defense-in-depth across Google Docs URL variants
+  for (const leakedText of [
+    'https://docs.google.com/document/d/secret-doc/edit',
+    'http://sub.docs.google.com:443/document/d/secret-doc/edit',
+    '//docs.google.com/document/d/secret-doc/edit',
+    'docs.google.com/document/d/secret-doc/edit',
+    'Draft link: https://DOCS.GOOGLE.COM/document/d/secret-doc/edit?usp=sharing',
+  ]) {
+    const cleaned = omitInternalArticleUrls({ original_text: leakedText });
+    assert.equal(cleaned.original_text, null, `should nullify original_text: ${leakedText}`);
+  }
+
+  // Non-Google-Docs original_text is preserved
+  const preserved = omitInternalArticleUrls({ original_text: 'Ascend Agency' });
+  assert.equal(preserved.original_text, 'Ascend Agency');
+});
+
 test('jsonResult produces compact JSON text while preserving structuredContent', () => {
   const payload = { id: 'a1', nested: { ok: true, count: 2 } };
   const result = jsonResult(payload);

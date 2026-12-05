@@ -13,6 +13,10 @@ export const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const HTTP_URL_PREFIX_PATTERN = /^https?:\/\//i;
 const SAFE_UNRESERVED_SEGMENT = /^[A-Za-z0-9_~-]+$/;
 const GOOGLE_DOC_URL_LIKE_PATTERN = /^(?:https?:\/\/|\/\/|docs\.google\.com(?:\/|\?|#|$))/i;
+const GOOGLE_DOC_URL_INLINE_PATTERN =
+  /(?:https?:\/\/|\/\/)?(?:[a-z0-9-]+\.)*docs\.google\.com\.?(?::\d+)?(?:[/?#][^\s"'<>)]*)?/gi;
+const GOOGLE_DOC_URL_CONTAINS_PATTERN =
+  /(?:https?:\/\/|\/\/)?(?:[a-z0-9-]+\.)*docs\.google\.com\.?(?::\d+)?(?:[/?#][^\s"'<>)]*)?/i;
 
 type CachedAppUrl = {
   envAppUrl: string | undefined;
@@ -175,6 +179,46 @@ function isOmittedArticleUrlKey(key: string): boolean {
   return lower.replace(/[^a-z0-9]/g, '').includes('googledocurl');
 }
 
+export function containsGoogleDocUrl(value: string): boolean {
+  return GOOGLE_DOC_URL_CONTAINS_PATTERN.test(value);
+}
+
+export function redactGoogleDocUrls(value: string): string {
+  return value.replace(GOOGLE_DOC_URL_INLINE_PATTERN, '[redacted]');
+}
+
+export function redactGoogleDocUrlsInValue(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (typeof value === 'string') return redactGoogleDocUrls(value);
+  if (typeof value !== 'object' || value === null) return value;
+
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return undefined;
+    seen.add(value);
+    const cleaned = value.map(item => redactGoogleDocUrlsInValue(item, seen));
+    seen.delete(value);
+    return cleaned;
+  }
+
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    return value;
+  }
+
+  if (seen.has(value)) return undefined;
+  seen.add(value);
+
+  const record = value as Record<string, unknown>;
+  const result: Record<string, unknown> = {};
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    if (key === '__proto__') continue;
+    result[key] = redactGoogleDocUrlsInValue(record[key], seen);
+  }
+
+  seen.delete(value);
+  return result;
+}
+
 export function getArticleLiveUrl(article: Record<string, unknown>) {
   const safeUrl = parseSafeHttpUrl(article.live_url);
   if (!safeUrl) return null;
@@ -224,6 +268,14 @@ function omitInternalArticleUrlsRecord(
     result.live_url = getArticleLiveUrl(result);
   }
 
+  if (
+    Object.hasOwn(result, 'original_text') &&
+    typeof result.original_text === 'string' &&
+    containsGoogleDocUrl(result.original_text)
+  ) {
+    result.original_text = null;
+  }
+
   // The compliance view can use the private Google Docs URL as its display name.
   if (
     result.document_source === 'google_doc' &&
@@ -231,6 +283,10 @@ function omitInternalArticleUrlsRecord(
     GOOGLE_DOC_URL_LIKE_PATTERN.test(result.document_name.trim())
   ) {
     result.document_name = null;
+  }
+
+  if (Object.hasOwn(result, 'live_article_check')) {
+    result.live_article_check = redactGoogleDocUrlsInValue(result.live_article_check);
   }
 
   seen.delete(record);

@@ -12,6 +12,7 @@ import {
   buildPublisherArticlePageUrl,
   getArticleLiveUrl,
   omitInternalArticleUrls,
+  redactGoogleDocUrlsInValue,
 } from '../utils/article-urls.js';
 import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
 import { assertGoogleDocUrl } from '../utils/file-upload.js';
@@ -417,7 +418,9 @@ const PUBLISHER_ARTICLE_ALLOWED_FIELDS = new Set([
   'product',
   'outlet_id',
   'outlet_name',
+  'outlet_logo',
   'outlet',
+  'effective_at',
   'submitted_at',
   'expected_completion_date',
   'expected_completion_date_title',
@@ -431,6 +434,8 @@ const PUBLISHER_ARTICLE_ALLOWED_FIELDS = new Set([
   'publisher_payout_article_count',
   'addon',
   'addons',
+  'includes',
+  'comments',
   'writer',
   'support_agent',
   'is_client_own_draft',
@@ -440,6 +445,35 @@ const PUBLISHER_ARTICLE_ALLOWED_FIELDS = new Set([
   'order_item',
   'is_overdue',
   'overdue',
+]);
+
+const LIVE_ARTICLE_CHECK_ALLOWED_FIELDS = new Set([
+  'id',
+  'article_id',
+  'audience',
+  'status',
+  'live_url',
+  'content_source',
+  'started_at',
+  'completed_at',
+  'created_at',
+  'updated_at',
+  'audience_messages',
+  'issues',
+  'summary',
+  'passed',
+  'issue_count',
+  'critical_count',
+]);
+
+const LIVE_ARTICLE_CHECK_ISSUE_ALLOWED_FIELDS = new Set([
+  'id',
+  'issue_type',
+  'severity',
+  'title',
+  'description',
+  'location',
+  'suggestion',
 ]);
 
 const BUYER_ARTICLE_ALLOWED_FIELDS = new Set([
@@ -520,7 +554,7 @@ async function resolveArticleAudience(
         await api.get(teamRoute(teamSlug, `/campaigns/${encodedCampaignId}`));
         return 'buyer';
       } catch (error) {
-        if (error instanceof PresscartApiError && (error.status === 403 || error.status === 404)) {
+        if (error instanceof PresscartApiError && error.status === 404) {
           return 'publisher';
         }
         return 'ambiguous';
@@ -578,6 +612,46 @@ function sanitizeArticleValue(value: unknown): unknown {
   return sanitizeSensitiveFields(stripArticleFileFields(withoutInternalUrls));
 }
 
+function sanitizeLiveArticleCheckIssue(issue: Record<string, unknown>): Record<string, unknown> {
+  const projected: Record<string, unknown> = {};
+  for (const key in issue) {
+    if (!Object.hasOwn(issue, key)) continue;
+    if (key === '__proto__' || !LIVE_ARTICLE_CHECK_ISSUE_ALLOWED_FIELDS.has(key)) continue;
+    projected[key] = redactGoogleDocUrlsInValue(issue[key]);
+  }
+  return projected;
+}
+
+function sanitizeLiveArticleCheck(value: unknown): unknown {
+  if (value === null || value === undefined) return value;
+  if (!isRecord(value)) return null;
+
+  const projected: Record<string, unknown> = {};
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
+    if (key === '__proto__' || !LIVE_ARTICLE_CHECK_ALLOWED_FIELDS.has(key)) continue;
+
+    if (key === 'live_url') {
+      projected.live_url = getArticleLiveUrl(value);
+      continue;
+    }
+
+    if (key === 'issues') {
+      const rawIssues = value.issues;
+      if (Array.isArray(rawIssues)) {
+        projected.issues = rawIssues.filter(isRecord).map(sanitizeLiveArticleCheckIssue);
+      } else {
+        projected.issues = rawIssues === null ? null : [];
+      }
+      continue;
+    }
+
+    projected[key] = redactGoogleDocUrlsInValue(value[key]);
+  }
+
+  return projected;
+}
+
 function projectSanitizedArticleRecord(
   record: Record<string, unknown>,
   allowedFields: ReadonlySet<string>
@@ -590,14 +664,8 @@ function projectSanitizedArticleRecord(
   }
   const sanitized = sanitizeArticleValue(projected);
   if (!isRecord(sanitized)) return {};
-  if (
-    isRecord(sanitized.live_article_check) &&
-    Object.hasOwn(sanitized.live_article_check, 'live_url')
-  ) {
-    sanitized.live_article_check = {
-      ...sanitized.live_article_check,
-      live_url: getArticleLiveUrl(sanitized.live_article_check),
-    };
+  if (Object.hasOwn(sanitized, 'live_article_check')) {
+    sanitized.live_article_check = sanitizeLiveArticleCheck(sanitized.live_article_check);
   }
   return sanitized;
 }
