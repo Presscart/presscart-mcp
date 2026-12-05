@@ -474,7 +474,104 @@ test('get_article strips brief_file, files, campaign/profile IDs, unknown fields
   }
 });
 
-test('get_article in publisher workspace without publisher_payout or live_article_check probes campaign ownership and resolves publisher view only on 404', async () => {
+test('get_article honors explicit backend audience=publisher and audience=client with zero campaign probes', async () => {
+  const tool = getTool('get_article');
+
+  // Explicit audience: 'publisher' short-circuits without probing /campaigns even when campaign_id is present.
+  await withStubbedFetch(
+    call => {
+      if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+        return jsonResponse({ id: 'team-dual', slug: article.team_slug, is_publisher: true });
+      }
+      if (call.url.pathname.includes('/campaigns/')) {
+        throw new Error(`Unexpected campaign probe: ${call.url.pathname}`);
+      }
+      return jsonResponse({
+        id: article.article_id,
+        audience: 'publisher',
+        name: 'Explicit Publisher Audience Story',
+        campaign_id: CAMPAIGN_ID,
+        profile_id: PROFILE_ID,
+        brief_file: { id: 'brief-1' },
+        files: [{ id: 'file-1' }],
+        draft_google_doc_url: docUrl,
+        unknown_field: 'secret',
+        live_url: 'https://outlet.example/publisher-story',
+      });
+    },
+    async calls => {
+      const result = await tool.handler(article, extra);
+      assert.equal(calls.length, 2);
+      assert.equal(
+        calls.some(call => call.url.pathname.includes('/campaigns/')),
+        false
+      );
+      const data = result.structuredContent;
+      assert.equal(
+        data.article_page_url,
+        `https://app.presscart.test/publisher/articles/${article.article_id}`
+      );
+      assert.equal(data.live_url, 'https://outlet.example/publisher-story');
+      assert.equal('campaign_id' in data, false);
+      assert.equal('profile_id' in data, false);
+      assert.equal('audience' in data, false);
+      assert.equal('brief_file' in data, false);
+      assert.equal('files' in data, false);
+      assert.equal('draft_google_doc_url' in data, false);
+      assert.equal('unknown_field' in data, false);
+    }
+  );
+
+  // Explicit audience: 'client' short-circuits to buyer view with zero campaign probes even on a publisher team.
+  await withStubbedFetch(
+    call => {
+      if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+        return jsonResponse({ id: 'team-dual', slug: article.team_slug, is_publisher: true });
+      }
+      if (call.url.pathname.includes('/campaigns/')) {
+        throw new Error(`Unexpected campaign probe: ${call.url.pathname}`);
+      }
+      return jsonResponse({
+        id: article.article_id,
+        audience: 'client',
+        name: 'Explicit Client Audience Story',
+        campaign_id: CAMPAIGN_ID,
+        profile_id: PROFILE_ID,
+        brief_file: { id: 'brief-1' },
+        files: [{ id: 'file-1' }],
+        draft_google_doc_url: docUrl,
+        unknown_field: 'secret',
+        live_url: 'https://outlet.example/client-story',
+      });
+    },
+    async calls => {
+      const result = await tool.handler(article, extra);
+      assert.equal(calls.length, 2);
+      assert.equal(
+        calls.some(call => call.url.pathname.includes('/campaigns/')),
+        false
+      );
+      const data = result.structuredContent;
+      assert.equal(
+        data.article_page_url,
+        `https://app.presscart.test/${article.team_slug}/profiles/${PROFILE_ID}/campaigns/${CAMPAIGN_ID}/articles/${article.article_id}`
+      );
+      assert.equal(data.campaign_id, CAMPAIGN_ID);
+      assert.equal(data.profile_id, PROFILE_ID);
+      assert.equal(data.live_url, 'https://outlet.example/client-story');
+      assert.equal('audience' in data, false);
+      assert.equal('brief_file' in data, false);
+      assert.equal('files' in data, false);
+      assert.equal('draft_google_doc_url' in data, false);
+      assert.equal('unknown_field' in data, false);
+    }
+  );
+});
+
+// Fallback when backend has not yet returned explicit `audience`: 404 resolves publisher view,
+// while 403 from assertTeamProfileAccess (or missing campaigns.read) fails closed to 'ambiguous'
+// (article_page_url: null) until the backend returns `audience`.
+test('get_article in publisher workspace without audience, publisher_payout, or live_article_check probes campaign ownership and resolves publisher view only on 404 (403 fails closed to ambiguous)', async () => {
   const tool = getTool('get_article');
   await withStubbedFetch(
     call => {
@@ -540,7 +637,7 @@ test('get_article in publisher workspace without publisher_payout or live_articl
   );
 });
 
-test('get_article fails closed with publisher allowlist and null article_page_url when campaign ownership probe returns 403 (e.g. missing campaigns.read scope)', async () => {
+test('get_article fails closed to ambiguous (publisher allowlist and null article_page_url) when campaign ownership probe returns 403 (from assertTeamProfileAccess or missing campaigns.read) until backend returns audience', async () => {
   const tool = getTool('get_article');
   await withStubbedFetch(
     call => {
@@ -993,6 +1090,150 @@ test('get_article, list_publisher_articles, and rename_article project live_arti
           suggestion: 'Do not use [redacted] as live URL',
         },
       ]);
+    }
+  );
+});
+
+test('get_article (publisher, ambiguous, buyer), list_publisher_articles, and rename_article redact Google Docs URLs embedded in description, name, and addon.description', async () => {
+  const embeddedPayload = {
+    id: article.article_id,
+    name: 'Headline with https://docs.google.com/document/d/secret-name-doc/edit inside',
+    title: 'Title referencing docs.google.com/document/d/secret-title-doc/view',
+    description:
+      'Draft notes at https://docs.google.com/document/d/secret-desc-doc/edit and //sub.docs.google.com/document/d/secret-sub-doc/edit for review.',
+    addon: {
+      id: 'addon-1',
+      name: 'Editorial Add-on',
+      description: 'Review brief at https://docs.google.com/document/d/secret-addon-doc/edit first.',
+    },
+    addons: [
+      {
+        id: 'addon-2',
+        description: 'Extra link http://docs.google.com/document/d/secret-addons-doc/edit here.',
+      },
+    ],
+    campaign_id: CAMPAIGN_ID,
+    profile_id: PROFILE_ID,
+    live_url: 'https://outlet.example/published-story',
+  };
+
+  function assertScrubbedArticleFields(
+    result: unknown,
+    record: Record<string, unknown>,
+    label: string
+  ) {
+    const serialized = JSON.stringify(result);
+    assert.equal(serialized.includes('docs.google.com'), false, `${label}: leaked docs.google.com`);
+    assert.equal(serialized.includes('secret-'), false, `${label}: leaked secret doc id`);
+    assert.equal(record.name, 'Headline with [redacted] inside', label);
+    assert.equal(record.title, 'Title referencing [redacted]', label);
+    assert.equal(record.description, 'Draft notes at [redacted] and [redacted] for review.', label);
+    assert.deepEqual(
+      record.addon,
+      {
+        id: 'addon-1',
+        name: 'Editorial Add-on',
+        description: 'Review brief at [redacted] first.',
+      },
+      label
+    );
+    assert.deepEqual(
+      record.addons,
+      [{ id: 'addon-2', description: 'Extra link [redacted] here.' }],
+      label
+    );
+    assert.equal(record.live_url, 'https://outlet.example/published-story', label);
+  }
+
+  const getToolRef = getTool('get_article');
+
+  // get_article — publisher view
+  await withStubbedFetch(
+    call => {
+      if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+        return jsonResponse({ id: 'team-pub', slug: article.team_slug, is_publisher: true });
+      }
+      return jsonResponse({ ...embeddedPayload, audience: 'publisher' });
+    },
+    async () => {
+      const result = await getToolRef.handler(article, extra);
+      const data = result.structuredContent;
+      assertScrubbedArticleFields(result, data, 'get_article publisher');
+      assert.equal(
+        data.article_page_url,
+        `https://app.presscart.test/publisher/articles/${article.article_id}`
+      );
+      assert.equal('campaign_id' in data, false);
+      assert.equal('profile_id' in data, false);
+    }
+  );
+
+  // get_article — ambiguous view (campaign probe returns 403 without explicit audience)
+  await withStubbedFetch(
+    call => {
+      if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+        return jsonResponse({ id: 'team-dual', slug: article.team_slug, is_publisher: true });
+      }
+      if (call.url.pathname === `/teams/${article.team_slug}/campaigns/${CAMPAIGN_ID}`) {
+        return jsonResponse({ message: 'Forbidden' }, 403);
+      }
+      return jsonResponse(embeddedPayload);
+    },
+    async () => {
+      const result = await getToolRef.handler(article, extra);
+      const data = result.structuredContent;
+      assertScrubbedArticleFields(result, data, 'get_article ambiguous');
+      assert.equal(data.article_page_url, null);
+      assert.equal('campaign_id' in data, false);
+      assert.equal('profile_id' in data, false);
+    }
+  );
+
+  // get_article — buyer view
+  await withStubbedFetch(
+    call => {
+      if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+        return jsonResponse({ id: 'team-buyer', slug: article.team_slug, is_publisher: false });
+      }
+      return jsonResponse(embeddedPayload);
+    },
+    async () => {
+      const result = await getToolRef.handler(article, extra);
+      const data = result.structuredContent;
+      assertScrubbedArticleFields(result, data, 'get_article buyer');
+      assert.equal(
+        data.article_page_url,
+        `https://app.presscart.test/${article.team_slug}/profiles/${PROFILE_ID}/campaigns/${CAMPAIGN_ID}/articles/${article.article_id}`
+      );
+      assert.equal(data.campaign_id, CAMPAIGN_ID);
+      assert.equal(data.profile_id, PROFILE_ID);
+    }
+  );
+
+  // list_publisher_articles
+  const listTool = getTool('list_publisher_articles');
+  await withStubbedFetch(
+    () => jsonResponse({ total_records: 1, records: [embeddedPayload] }),
+    async () => {
+      const result = await listTool.handler({ team_slug: article.team_slug }, extra);
+      const records = result.structuredContent.records as Array<Record<string, unknown>>;
+      const row = records[0];
+      assert.ok(row);
+      assertScrubbedArticleFields(result, row, 'list_publisher_articles');
+      assert.equal(
+        row.article_page_url,
+        `https://app.presscart.test/publisher/articles/${article.article_id}`
+      );
+    }
+  );
+
+  // rename_article
+  const renameTool = getTool('rename_article');
+  await withStubbedFetch(
+    () => jsonResponse(embeddedPayload),
+    async () => {
+      const result = await renameTool.handler({ ...article, name: 'Clean Title' }, extra);
+      assertScrubbedArticleFields(result, result.structuredContent, 'rename_article');
     }
   );
 });

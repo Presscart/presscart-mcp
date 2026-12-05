@@ -529,6 +529,12 @@ async function resolveArticleAudience(
   record: Record<string, unknown>,
   teamIsPublisher: boolean | null
 ): Promise<ArticleAudience> {
+  if (record.audience === 'publisher') {
+    return 'publisher';
+  }
+  if (record.audience === 'client') {
+    return 'buyer';
+  }
   if (isPublisherArticleView(record)) {
     return 'publisher';
   }
@@ -609,7 +615,9 @@ function sanitizeArticleValue(value: unknown): unknown {
     : Array.isArray(value)
       ? omitInternalArticleUrls({ items: value }).items
       : value;
-  return sanitizeSensitiveFields(stripArticleFileFields(withoutInternalUrls));
+  return redactGoogleDocUrlsInValue(
+    sanitizeSensitiveFields(stripArticleFileFields(withoutInternalUrls))
+  );
 }
 
 function sanitizeLiveArticleCheckIssue(issue: Record<string, unknown>): Record<string, unknown> {
