@@ -220,6 +220,10 @@ function omitInternalArticleUrlsRecord(
     result[key] = omitInternalArticleUrlsValue(record[key], seen);
   }
 
+  if (Object.hasOwn(result, 'live_url') && typeof result.live_url === 'string') {
+    result.live_url = getArticleLiveUrl(result);
+  }
+
   // The compliance view can use the private Google Docs URL as its display name.
   if (
     result.document_source === 'google_doc' &&

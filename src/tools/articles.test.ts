@@ -474,8 +474,179 @@ test('get_article strips brief_file, files, campaign/profile IDs, unknown fields
   }
 });
 
-test('get_article in publisher workspace without publisher_payout or live_article_check fails closed to publisher view', async () => {
+test('get_article in publisher workspace without publisher_payout or live_article_check probes campaign ownership and falls back to publisher view on 403/404', async () => {
   const tool = getTool('get_article');
+  for (const probeStatus of [403, 404]) {
+    await withStubbedFetch(
+      call => {
+        if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+          return jsonResponse({ id: 'team-pub', slug: article.team_slug, is_publisher: true });
+        }
+        if (call.url.pathname === `/teams/${article.team_slug}/campaigns/${CAMPAIGN_ID}`) {
+          return jsonResponse({ message: 'Not owned by this team' }, probeStatus);
+        }
+        return jsonResponse({
+          id: article.article_id,
+          name: 'Staff Publisher Workspace Story',
+          status: { name: 'Pending Publishing', prefix: 'pending-publishing' },
+          campaign_id: CAMPAIGN_ID,
+          profile_id: PROFILE_ID,
+          brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
+          files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
+          file_attachments: [{ id: 'att-1', file_url: 'https://files.example/att.docx' }],
+          staged_brief_google_doc_url: docUrl,
+          staged_draft_google_doc_url: docUrl,
+          internal_editorial_blob: 'https://docs.google.com/document/d/leak/edit',
+          order_item: {
+            id: 'oi-1',
+            brief_file: { id: 'nested-brief' },
+            files: [{ id: 'nested-file' }],
+            draft_google_doc_url: docUrl,
+            document_source: 'google_doc',
+            document_name: docUrl,
+          },
+          live_url: 'https://docs.google.com/document/d/abc/edit',
+        });
+      },
+      async calls => {
+        const result = await tool.handler(article, extra);
+        assert.equal(calls.length, 3, `probeStatus=${probeStatus}`);
+        assert.equal(
+          calls.some(
+            call => call.url.pathname === `/teams/${article.team_slug}/campaigns/${CAMPAIGN_ID}`
+          ),
+          true,
+          `probeStatus=${probeStatus}`
+        );
+        const data = result.structuredContent;
+        assert.equal(
+          data.article_page_url,
+          `https://app.presscart.test/publisher/articles/${article.article_id}`,
+          `probeStatus=${probeStatus}`
+        );
+        assert.equal(data.live_url, null, `probeStatus=${probeStatus}`);
+        assert.equal(data.name, 'Staff Publisher Workspace Story', `probeStatus=${probeStatus}`);
+        assert.equal('campaign_id' in data, false, `probeStatus=${probeStatus}`);
+        assert.equal('profile_id' in data, false, `probeStatus=${probeStatus}`);
+        assert.equal('brief_file' in data, false, `probeStatus=${probeStatus}`);
+        assert.equal('files' in data, false, `probeStatus=${probeStatus}`);
+        assert.equal('file_attachments' in data, false, `probeStatus=${probeStatus}`);
+        assert.equal('staged_brief_google_doc_url' in data, false, `probeStatus=${probeStatus}`);
+        assert.equal('staged_draft_google_doc_url' in data, false, `probeStatus=${probeStatus}`);
+        assert.equal('internal_editorial_blob' in data, false, `probeStatus=${probeStatus}`);
+        assert.deepEqual(data.order_item, {
+          id: 'oi-1',
+          document_source: 'google_doc',
+          document_name: null,
+        });
+      }
+    );
+  }
+});
+
+test('get_article resolves buyer view for dual-role publisher team that owns the campaign and strips files and Google Docs', async () => {
+  const tool = getTool('get_article');
+  await withStubbedFetch(
+    call => {
+      if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+        return jsonResponse({ id: 'team-dual', slug: article.team_slug, is_publisher: true });
+      }
+      if (call.url.pathname === `/teams/${article.team_slug}/campaigns/${CAMPAIGN_ID}`) {
+        return jsonResponse({ id: CAMPAIGN_ID, name: 'Own Campaign' });
+      }
+      return jsonResponse({
+        id: article.article_id,
+        name: 'Dual-Role Buyer Story',
+        campaign_id: CAMPAIGN_ID,
+        profile_id: PROFILE_ID,
+        brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
+        files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
+        file_attachments: [{ id: 'att-1', file_url: 'https://files.example/att.docx' }],
+        draft_google_doc_url: docUrl,
+        staged_draft_google_doc_url: docUrl,
+        live_url: 'https://example.com/article',
+      });
+    },
+    async calls => {
+      const result = await tool.handler(article, extra);
+      assert.equal(calls.length, 3);
+      assert.equal(
+        calls.some(
+          call => call.url.pathname === `/teams/${article.team_slug}/campaigns/${CAMPAIGN_ID}`
+        ),
+        true
+      );
+      const data = result.structuredContent;
+      assert.equal(
+        data.article_page_url,
+        `https://app.presscart.test/${article.team_slug}/profiles/${PROFILE_ID}/campaigns/${CAMPAIGN_ID}/articles/${article.article_id}`
+      );
+      assert.equal(data.campaign_id, CAMPAIGN_ID);
+      assert.equal(data.profile_id, PROFILE_ID);
+      assert.equal(data.live_url, 'https://example.com/article');
+      assert.equal('brief_file' in data, false);
+      assert.equal('files' in data, false);
+      assert.equal('file_attachments' in data, false);
+      assert.equal('draft_google_doc_url' in data, false);
+      assert.equal('staged_draft_google_doc_url' in data, false);
+    }
+  );
+});
+
+test('get_article fails closed with publisher allowlist and null article_page_url when campaign ownership probe returns 500', async () => {
+  const tool = getTool('get_article');
+  await withStubbedFetch(
+    call => {
+      if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+        return jsonResponse({ id: 'team-pub', slug: article.team_slug, is_publisher: true });
+      }
+      if (call.url.pathname === `/teams/${article.team_slug}/campaigns/${CAMPAIGN_ID}`) {
+        return jsonResponse({ message: 'internal campaign lookup failure' }, 500);
+      }
+      return jsonResponse({
+        id: article.article_id,
+        name: 'Probe Failure Story',
+        campaign_id: CAMPAIGN_ID,
+        profile_id: PROFILE_ID,
+        brief_file: { id: 'brief-1' },
+        files: [{ id: 'file-1' }],
+        staged_draft_google_doc_url: docUrl,
+        unknown_field: 'secret',
+        live_url: 'https://example.com/article',
+      });
+    },
+    async calls => {
+      const result = await tool.handler(article, extra);
+      assert.equal(calls.length, 3);
+      const data = result.structuredContent;
+      assert.equal(data.article_page_url, null);
+      assert.equal(data.live_url, 'https://example.com/article');
+      assert.equal('campaign_id' in data, false);
+      assert.equal('profile_id' in data, false);
+      assert.equal('brief_file' in data, false);
+      assert.equal('files' in data, false);
+      assert.equal('staged_draft_google_doc_url' in data, false);
+      assert.equal('unknown_field' in data, false);
+    }
+  );
+});
+
+test('get_article, list_publisher_articles, and rename_article sanitize nested live_article_check.live_url while preserving legitimate URLs', async () => {
+  const failedLiveCheck = {
+    status: 'failed',
+    live_url: 'https://docs.google.com/document/d/secret-doc-id/edit',
+    audience_messages: { publisher: 'Submitted link is not on the outlet domain.' },
+    issues: [{ code: 'OUTLET_MISMATCH', message: 'Wrong domain.' }],
+  };
+  const passedLiveCheck = {
+    status: 'passed',
+    live_url: 'https://example.com/article',
+    audience_messages: { publisher: 'Live link verified.' },
+    issues: [],
+  };
+
+  // get_article with failed Google Doc live_article_check.live_url
+  const getToolRef = getTool('get_article');
   await withStubbedFetch(
     call => {
       if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
@@ -483,49 +654,96 @@ test('get_article in publisher workspace without publisher_payout or live_articl
       }
       return jsonResponse({
         id: article.article_id,
-        name: 'Staff Publisher Workspace Story',
-        status: { name: 'Pending Publishing', prefix: 'pending-publishing' },
-        campaign_id: CAMPAIGN_ID,
-        profile_id: PROFILE_ID,
-        brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
-        files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
-        file_attachments: [{ id: 'att-1', file_url: 'https://files.example/att.docx' }],
-        staged_brief_google_doc_url: docUrl,
-        staged_draft_google_doc_url: docUrl,
-        internal_editorial_blob: 'https://docs.google.com/document/d/leak/edit',
-        order_item: {
-          id: 'oi-1',
-          brief_file: { id: 'nested-brief' },
-          files: [{ id: 'nested-file' }],
-          draft_google_doc_url: docUrl,
-          document_source: 'google_doc',
-          document_name: docUrl,
-        },
-        live_url: 'https://docs.google.com/document/d/abc/edit',
+        name: 'Failed Live Check Story',
+        live_url: null,
+        live_article_check: failedLiveCheck,
       });
     },
     async () => {
-      const result = await tool.handler(article, extra);
-      const data = result.structuredContent;
-      assert.equal(
-        data.article_page_url,
-        `https://app.presscart.test/publisher/articles/${article.article_id}`
-      );
-      assert.equal(data.live_url, null);
-      assert.equal(data.name, 'Staff Publisher Workspace Story');
-      assert.equal('campaign_id' in data, false);
-      assert.equal('profile_id' in data, false);
-      assert.equal('brief_file' in data, false);
-      assert.equal('files' in data, false);
-      assert.equal('file_attachments' in data, false);
-      assert.equal('staged_brief_google_doc_url' in data, false);
-      assert.equal('staged_draft_google_doc_url' in data, false);
-      assert.equal('internal_editorial_blob' in data, false);
-      assert.deepEqual(data.order_item, {
-        id: 'oi-1',
-        document_source: 'google_doc',
-        document_name: null,
+      const result = await getToolRef.handler(article, extra);
+      const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
+      assert.equal(liveCheck.live_url, null);
+      assert.equal(liveCheck.status, 'failed');
+      assert.deepEqual(liveCheck.issues, [{ code: 'OUTLET_MISMATCH', message: 'Wrong domain.' }]);
+    }
+  );
+
+  // get_article with legitimate live_article_check.live_url
+  await withStubbedFetch(
+    call => {
+      if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+        return jsonResponse({ id: 'team-pub', slug: article.team_slug, is_publisher: true });
+      }
+      return jsonResponse({
+        id: article.article_id,
+        name: 'Passed Live Check Story',
+        live_url: 'https://example.com/article',
+        live_article_check: passedLiveCheck,
       });
+    },
+    async () => {
+      const result = await getToolRef.handler(article, extra);
+      const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
+      assert.equal(liveCheck.live_url, 'https://example.com/article');
+    }
+  );
+
+  // list_publisher_articles with both failed Google Doc and legitimate live_article_check.live_url
+  const listTool = getTool('list_publisher_articles');
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        total_records: 2,
+        records: [
+          {
+            id: article.article_id,
+            title: 'Failed Check Row',
+            live_article_check: failedLiveCheck,
+          },
+          {
+            id: '7b2f4eb8-46db-4ef2-9c44-46b94a7049c7',
+            title: 'Passed Check Row',
+            live_article_check: passedLiveCheck,
+          },
+        ],
+      }),
+    async () => {
+      const result = await listTool.handler({ team_slug: article.team_slug }, extra);
+      const records = result.structuredContent.records as Array<Record<string, unknown>>;
+      const failedRowCheck = records[0]?.live_article_check as Record<string, unknown>;
+      const passedRowCheck = records[1]?.live_article_check as Record<string, unknown>;
+      assert.equal(failedRowCheck.live_url, null);
+      assert.equal(passedRowCheck.live_url, 'https://example.com/article');
+    }
+  );
+
+  // rename_article with failed Google Doc live_article_check.live_url and legitimate live_article_check.live_url
+  const renameTool = getTool('rename_article');
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        id: article.article_id,
+        name: 'Renamed Failed Check',
+        live_article_check: failedLiveCheck,
+      }),
+    async () => {
+      const result = await renameTool.handler({ ...article, name: 'Renamed Failed Check' }, extra);
+      const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
+      assert.equal(liveCheck.live_url, null);
+    }
+  );
+
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        id: article.article_id,
+        name: 'Renamed Passed Check',
+        live_article_check: passedLiveCheck,
+      }),
+    async () => {
+      const result = await renameTool.handler({ ...article, name: 'Renamed Passed Check' }, extra);
+      const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
+      assert.equal(liveCheck.live_url, 'https://example.com/article');
     }
   );
 });

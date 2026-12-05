@@ -1462,3 +1462,110 @@ test('agreement tools treat a 200 payload missing boolean is_accepted as incompl
   assert.equal(directStaffSignedTeam.result.structuredContent?.signed_via, 'recorded_by_presscart');
   assert.equal(directStaffSignedTeam.result.structuredContent?.signature_check, 'complete');
 });
+
+test('get_publisher_onboarding_status requires explicit null or valid ISO agreement_signed_at to confirm unsigned', async () => {
+  const incompleteTeamCases: Array<{ label: string; teamPatch: Record<string, unknown> }> = [
+    { label: 'missing agreement_signed_at key', teamPatch: {} },
+    { label: 'malformed string not-a-date', teamPatch: { agreement_signed_at: 'not-a-date' } },
+    { label: 'numeric value 123', teamPatch: { agreement_signed_at: 123 } },
+    { label: 'boolean false', teamPatch: { agreement_signed_at: false } },
+    { label: 'empty string', teamPatch: { agreement_signed_at: '' } },
+  ];
+
+  for (const testCase of incompleteTeamCases) {
+    const { result } = await callTool(
+      'get_publisher_onboarding_status',
+      { team_slug: TEAM_SLUG },
+      call => {
+        if (call.url.pathname === `/teams/slug/${TEAM_SLUG}`) {
+          return jsonResponse({
+            id: TEAM_ID,
+            slug: TEAM_SLUG,
+            name: 'Acme Media',
+            is_publisher: true,
+            applied_at: '2026-09-01T10:00:00.000Z',
+            publisher_pending_outlet_cap: 5,
+            ...testCase.teamPatch,
+          });
+        }
+        if (call.url.pathname === '/agreements/publisher_agreement') {
+          return jsonResponse(unsignedAgreement);
+        }
+        return jsonResponse({ total_records: 0, status_counts: { DRAFT: 0 } });
+      }
+    );
+
+    assert.notEqual(result.isError, true, testCase.label);
+    assert.deepEqual(
+      result.structuredContent?.incomplete_checks,
+      ['team_agreement_signature'],
+      testCase.label
+    );
+    const agreement = result.structuredContent?.agreement as Record<string, unknown>;
+    assert.equal(agreement.signature_check, 'incomplete', testCase.label);
+    assert.equal(agreement.is_accepted, null, testCase.label);
+    assert.equal(agreement.status, 'unknown', testCase.label);
+    assert.match(String(result.structuredContent?.next_step), /could not be confirmed/i, testCase.label);
+  }
+
+  // Click-through acceptance succeeds without marking team_agreement_signature incomplete even if agreement_signed_at is missing.
+  const acceptedInApp = await callTool(
+    'get_publisher_onboarding_status',
+    { team_slug: TEAM_SLUG },
+    call => {
+      if (call.url.pathname === `/teams/slug/${TEAM_SLUG}`) {
+        return jsonResponse({
+          id: TEAM_ID,
+          slug: TEAM_SLUG,
+          name: 'Acme Media',
+          is_publisher: true,
+          applied_at: '2026-09-01T10:00:00.000Z',
+          publisher_pending_outlet_cap: 5,
+        });
+      }
+      if (call.url.pathname === '/agreements/publisher_agreement') {
+        return jsonResponse({
+          template: agreementTemplate,
+          acceptance: { accepted_at: '2026-10-02T00:00:00.000Z' },
+          is_accepted: true,
+        });
+      }
+      return jsonResponse({ total_records: 0, status_counts: { DRAFT: 0 } });
+    }
+  );
+  assert.notEqual(acceptedInApp.result.isError, true);
+  assert.deepEqual(acceptedInApp.result.structuredContent?.incomplete_checks, []);
+  const acceptedAgreement = acceptedInApp.result.structuredContent?.agreement as Record<string, unknown>;
+  assert.equal(acceptedAgreement.signature_check, 'complete');
+  assert.equal(acceptedAgreement.is_accepted, true);
+  assert.equal(acceptedAgreement.status, 'accepted');
+
+  // Explicit null agreement_signed_at confirms unsigned.
+  const explicitNull = await callTool(
+    'get_publisher_onboarding_status',
+    { team_slug: TEAM_SLUG },
+    call => {
+      if (call.url.pathname === `/teams/slug/${TEAM_SLUG}`) {
+        return jsonResponse({
+          id: TEAM_ID,
+          slug: TEAM_SLUG,
+          name: 'Acme Media',
+          is_publisher: true,
+          applied_at: '2026-09-01T10:00:00.000Z',
+          agreement_signed_at: null,
+          publisher_pending_outlet_cap: 5,
+        });
+      }
+      if (call.url.pathname === '/agreements/publisher_agreement') {
+        return jsonResponse(unsignedAgreement);
+      }
+      return jsonResponse({ total_records: 0, status_counts: { DRAFT: 0 } });
+    }
+  );
+  assert.notEqual(explicitNull.result.isError, true);
+  assert.deepEqual(explicitNull.result.structuredContent?.incomplete_checks, []);
+  const unsigned = explicitNull.result.structuredContent?.agreement as Record<string, unknown>;
+  assert.equal(unsigned.signature_check, 'complete');
+  assert.equal(unsigned.is_accepted, false);
+  assert.equal(unsigned.status, 'unsigned');
+});

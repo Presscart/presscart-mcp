@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 
+import { PresscartApiError } from '../api.js';
 import {
   createPresscartApiClient,
   requirePermission,
@@ -19,6 +20,7 @@ import { normalizePriceFields } from '../utils/price-fields.js';
 import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { teamBySlugRoute, teamRoute } from '../utils/team-routes.js';
+import { encodePathSegment } from '../utils/url-segments.js';
 import { readOnlyTool, replaceTool, updateTool } from './metadata.js';
 import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
 
@@ -132,12 +134,15 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
       const teamIsPublisher = readTeamIsPublisher(
         teamResult.status === 'fulfilled' ? teamResult.value : undefined
       );
+      const audience = isRecord(articleResult.value)
+        ? await resolveArticleAudience(api, input.team_slug, articleResult.value, teamIsPublisher)
+        : 'ambiguous';
       return jsonResult(
         sanitizeArticleDetailResponse(
           articleResult.value,
           input.team_slug,
           input.article_id,
-          teamIsPublisher
+          audience
         )
       );
     }
@@ -484,18 +489,44 @@ function isPublisherArticleView(record: Record<string, unknown>): boolean {
   );
 }
 
-function resolveArticleAudience(
+async function resolveArticleAudience(
+  api: ReturnType<typeof createPresscartApiClient>,
+  teamSlug: string,
   record: Record<string, unknown>,
   teamIsPublisher: boolean | null
-): ArticleAudience {
+): Promise<ArticleAudience> {
   if (isPublisherArticleView(record)) {
     return 'publisher';
   }
-  if (teamIsPublisher === true && !hasClientLiveCheckAudience(record)) {
-    return 'publisher';
-  }
-  if (teamIsPublisher === false || hasClientLiveCheckAudience(record)) {
+  if (hasClientLiveCheckAudience(record)) {
     return 'buyer';
+  }
+  if (teamIsPublisher === false) {
+    return 'buyer';
+  }
+  if (teamIsPublisher === true) {
+    const campaignId =
+      typeof record.campaign_id === 'string' && record.campaign_id.trim().length > 0
+        ? record.campaign_id.trim()
+        : null;
+    if (campaignId !== null) {
+      let encodedCampaignId: string;
+      try {
+        encodedCampaignId = encodePathSegment(campaignId, 'campaign_id');
+      } catch {
+        return 'ambiguous';
+      }
+      try {
+        await api.get(teamRoute(teamSlug, `/campaigns/${encodedCampaignId}`));
+        return 'buyer';
+      } catch (error) {
+        if (error instanceof PresscartApiError && (error.status === 403 || error.status === 404)) {
+          return 'publisher';
+        }
+        return 'ambiguous';
+      }
+    }
+    return 'publisher';
   }
   return 'ambiguous';
 }
@@ -558,18 +589,27 @@ function projectSanitizedArticleRecord(
     projected[key] = record[key];
   }
   const sanitized = sanitizeArticleValue(projected);
-  return isRecord(sanitized) ? sanitized : {};
+  if (!isRecord(sanitized)) return {};
+  if (
+    isRecord(sanitized.live_article_check) &&
+    Object.hasOwn(sanitized.live_article_check, 'live_url')
+  ) {
+    sanitized.live_article_check = {
+      ...sanitized.live_article_check,
+      live_url: getArticleLiveUrl(sanitized.live_article_check),
+    };
+  }
+  return sanitized;
 }
 
 function sanitizeArticleDetailResponse(
   data: unknown,
   teamSlug: string,
   requestedArticleId: string,
-  teamIsPublisher: boolean | null
+  audience: ArticleAudience
 ): unknown {
   if (!isRecord(data)) return sanitizeArticleValue(data);
 
-  const audience = resolveArticleAudience(data, teamIsPublisher);
   const allowedFields =
     audience === 'buyer' ? BUYER_ARTICLE_ALLOWED_FIELDS : PUBLISHER_ARTICLE_ALLOWED_FIELDS;
   const sanitized = projectSanitizedArticleRecord(data, allowedFields);

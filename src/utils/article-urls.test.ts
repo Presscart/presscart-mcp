@@ -227,6 +227,62 @@ test('omitInternalArticleUrls strips internal doc keys and google_doc document_n
   assert.equal(cyclicItems[1], undefined);
 });
 
+test('omitInternalArticleUrls sanitizes top-level and nested live_url values including live_article_check.live_url', () => {
+  const failedLiveCheck = {
+    status: 'failed',
+    live_url: 'https://docs.google.com/document/d/secret-doc-id/edit',
+    audience_messages: { publisher: 'Submitted link is not on the outlet domain.' },
+    issues: [{ code: 'OUTLET_MISMATCH', message: 'Wrong domain.' }],
+  };
+
+  const sanitized = omitInternalArticleUrls({
+    id: 'article-1',
+    live_url: 'https://docs.google.com/document/d/top-level-secret/edit',
+    live_article_check: failedLiveCheck,
+    nested: {
+      live_url: 'javascript:alert(1)',
+      deeper: [
+        { live_url: 'https://user:pass@example.com/secret' },
+        { live_url: 'https://example.com/article' },
+        { live_url: '  https://example.com/trimmed  ' },
+        { live_url: null },
+      ],
+    },
+  });
+
+  assert.equal(sanitized.live_url, null);
+  assert.deepEqual(sanitized.live_article_check, {
+    status: 'failed',
+    live_url: null,
+    audience_messages: { publisher: 'Submitted link is not on the outlet domain.' },
+    issues: [{ code: 'OUTLET_MISMATCH', message: 'Wrong domain.' }],
+  });
+
+  const nested = sanitized.nested as Record<string, unknown>;
+  assert.equal(nested.live_url, null);
+  const deeper = nested.deeper as Array<Record<string, unknown>>;
+  assert.equal(deeper[0]?.live_url, null);
+  assert.equal(deeper[1]?.live_url, 'https://example.com/article');
+  assert.equal(deeper[2]?.live_url, 'https://example.com/trimmed');
+  assert.equal(deeper[3]?.live_url, null);
+
+  // Legitimate live_article_check.live_url is preserved.
+  const legit = omitInternalArticleUrls({
+    live_article_check: {
+      status: 'passed',
+      live_url: 'https://example.com/article',
+      audience_messages: { publisher: 'Verified.' },
+      issues: [],
+    },
+  });
+  assert.deepEqual(legit.live_article_check, {
+    status: 'passed',
+    live_url: 'https://example.com/article',
+    audience_messages: { publisher: 'Verified.' },
+    issues: [],
+  });
+});
+
 test('jsonResult produces compact JSON text while preserving structuredContent', () => {
   const payload = { id: 'a1', nested: { ok: true, count: 2 } };
   const result = jsonResult(payload);

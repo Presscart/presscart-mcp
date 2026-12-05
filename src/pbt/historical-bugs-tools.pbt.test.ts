@@ -130,8 +130,18 @@ function randomizeCase(input: string, mask: number): string {
 // ============================================================================
 
 test('PBT [8dab388, fba3672, 5255520, e2e2ad6, 1b4ba23] orders.ts: isCheckoutPaymentDue handles mixed-case/whitespace statuses, numeric & currency strings, non-records; order tools strip sensitive keys', async () => {
-  const settledStatuses = ['PAID', 'SUCCEEDED', 'REFUNDED', 'CANCELLED', 'CANCELED', 'VOID'] as const;
-  const openStatuses = ['PENDING', 'REQUIRES_PAYMENT_METHOD', 'UNPAID', 'OPEN', 'PROCESSING', ''] as const;
+  const settledStatuses = ['PAID', 'SUCCEEDED', 'PROCESSING', 'REFUNDED', 'CANCELLED', 'CANCELED', 'VOID'] as const;
+  const terminalOrderStatuses = [
+    'PAID',
+    'COMPLETED',
+    'CANCELLED',
+    'CANCELED',
+    'REFUNDED',
+    'VOID',
+    'EXPIRED',
+    'FAILED',
+  ] as const;
+  const openStatuses = ['NOT_STARTED', 'PENDING', 'REQUIRES_PAYMENT_METHOD', 'UNPAID', 'OPEN', 'FAILED', 'EXPIRED', ''] as const;
 
   // Non-records ALWAYS return false
   fc.assert(
@@ -151,7 +161,7 @@ test('PBT [8dab388, fba3672, 5255520, e2e2ad6, 1b4ba23] orders.ts: isCheckoutPay
     { numRuns: 100 },
   );
 
-  // Settled statuses in ANY casing & surrounding whitespace ALWAYS return false regardless of total
+  // Settled payment statuses in ANY casing & surrounding whitespace ALWAYS return false regardless of total
   fc.assert(
     fc.property(
       fc.constantFrom(...settledStatuses),
@@ -161,8 +171,29 @@ test('PBT [8dab388, fba3672, 5255520, e2e2ad6, 1b4ba23] orders.ts: isCheckoutPay
       fc.oneof(fc.double({ min: 0.01, max: 50_000, noNaN: true }), fc.constant('$150.00'), fc.constant(undefined)),
       (status, mask, padL, padR, total) => {
         const order = {
+          status: 'PENDING',
           payment_status: `${padL}${randomizeCase(status, mask)}${padR}`,
           total,
+        };
+        assert.equal(isCheckoutPaymentDue(order), false);
+      },
+    ),
+    { numRuns: 100 },
+  );
+
+  // Terminal order statuses in ANY casing & whitespace ALWAYS return false even for retryable payment statuses
+  fc.assert(
+    fc.property(
+      fc.constantFrom(...terminalOrderStatuses),
+      fc.constantFrom(...openStatuses),
+      fc.integer({ min: 0, max: 0xffff }),
+      fc.string({ unit: fc.constantFrom(' ', '\t', '\n'), maxLength: 3 }),
+      fc.string({ unit: fc.constantFrom(' ', '\t', '\n'), maxLength: 3 }),
+      (orderStatus, paymentStatus, mask, padL, padR) => {
+        const order = {
+          status: `${padL}${randomizeCase(orderStatus, mask)}${padR}`,
+          payment_status: paymentStatus,
+          total: 250,
         };
         assert.equal(isCheckoutPaymentDue(order), false);
       },

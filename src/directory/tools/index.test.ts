@@ -393,7 +393,11 @@ test('error boundary includes a sanitized 400 reason from the API body', async (
 
 test('error boundary strips write-only idempotency_key_in_flight retry text from 409 responses', async () => {
   for (const body of [
-    { code: 'idempotency_key_in_flight', message: 'internal detail' },
+    {
+      code: 'idempotency_key_in_flight',
+      message: 'internal detail',
+      meta: { order_id: ids.orderId, reference_number: 'NXT0D6VV' },
+    },
     { error: { code: 'idempotency_key_in_flight', message: 'internal detail' } },
   ]) {
     await withStubbedFetch(
@@ -421,14 +425,25 @@ test('error boundary strips write-only idempotency_key_in_flight retry text from
     );
   }
 
-  // Non-idempotency 409 continues to preserve sanitized PresscartApiError message without leaking statusText.
+  // Ordinary 409 conflicts preserve safe code, order_id, and reference_number metadata without leaking unsafe fields or statusText.
   await withStubbedFetch(
     () =>
-      new Response(JSON.stringify({ code: 'CONFLICT_STATE', message: 'hidden detail' }), {
-        status: 409,
-        statusText: 'Conflict secret=sk_live_abc',
-        headers: { 'content-type': 'application/json' },
-      }),
+      new Response(
+        JSON.stringify({
+          code: 'CONFLICT_STATE',
+          message: 'hidden detail',
+          meta: {
+            order_id: ids.orderId,
+            reference_number: 'NXT0D6VV',
+            secret_token: 'sk_test_leak',
+          },
+        }),
+        {
+          status: 409,
+          statusText: 'Conflict secret=sk_live_abc',
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
     async () => {
       const { client, close } = await connectInMemoryClient(directoryServer());
       try {
@@ -438,8 +453,11 @@ test('error boundary strips write-only idempotency_key_in_flight retry text from
         });
         assert.equal(result.isError, true);
         const text = readTextContent(result);
-        assert.equal(text, 'Presscart API request failed: 409 Conflict: code CONFLICT_STATE');
-        assert.doesNotMatch(text, /sk_live_abc|hidden detail/);
+        assert.equal(
+          text,
+          `Presscart API request failed: 409 Conflict: code CONFLICT_STATE; order_id ${ids.orderId}, reference_number NXT0D6VV`,
+        );
+        assert.doesNotMatch(text, /sk_live_abc|sk_test_leak|hidden detail/);
       } finally {
         await close();
       }

@@ -323,11 +323,9 @@ function getClientErrorReason(status: number, body: unknown): string {
         'A request with this Idempotency-Key is already in progress. Wait briefly and retry with the same key.'
       );
     } else {
+      const meta = getSafeErrorMeta(body);
       if (code) parts.push(`code ${code}`);
-      if (code === 'DUPLICATE_CREDIT_ORDER') {
-        const meta = getSafeErrorMeta(body);
-        if (meta) parts.push(meta);
-      }
+      if (meta) parts.push(meta);
     }
   } else if (status === 422) {
     if (code === 'idempotency_key_reused') {

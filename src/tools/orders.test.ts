@@ -132,19 +132,53 @@ test('get_order attaches checkout_link when unpaid and preserves swaps[].payment
   }
 });
 
-test('get_order does not attach checkout_link for refunded, cancelled, expired, failed, zero-total, or unsafe reference numbers', async () => {
+test('get_order attaches checkout_link for open orders whose latest payment attempt failed or expired', async () => {
+  const originalFetch = globalThis.fetch;
+  const { checkout_link: _omitted, ...wireOrder } = apiOrder();
+  void _omitted;
+
+  const retryableCases = [
+    { ...wireOrder, status: 'PENDING', payment_status: 'FAILED' },
+    { ...wireOrder, status: 'PENDING', payment_status: 'EXPIRED' },
+    { ...wireOrder, status: 'UNPAID', payment_status: 'FAILED' },
+    { ...wireOrder, status: 'UNPAID', payment_status: 'EXPIRED' },
+    { ...wireOrder, status: undefined, payment_status: 'FAILED' },
+    { ...wireOrder, status: undefined, payment_status: 'EXPIRED' },
+  ];
+
+  try {
+    for (const payload of retryableCases) {
+      globalThis.fetch = (async () => jsonResponse(payload)) as typeof fetch;
+      const result = await registerTools()
+        .get('get_order')
+        ?.handler({ team_slug: 'raintech', order_id: ids.orderId }, apiTokenExtra());
+      const order = toolOutput(result);
+      assert.equal(
+        order.checkout_link,
+        'https://app.presscart.test/orders/checkout/ABC123',
+        `status=${String(payload.status)} payment_status=${payload.payment_status}`
+      );
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('get_order does not attach checkout_link for processing, refunded, cancelled, terminal order statuses, zero-total, or unsafe reference numbers', async () => {
   const originalFetch = globalThis.fetch;
   const { checkout_link: _omitted, ...wireOrder } = apiOrder();
   void _omitted;
 
   const cases = [
+    { ...wireOrder, payment_status: 'PROCESSING', status: 'PENDING' },
     { ...wireOrder, payment_status: 'REFUNDED' },
     { ...wireOrder, payment_status: 'CANCELLED' },
-    { ...wireOrder, payment_status: 'EXPIRED', status: 'PENDING' },
-    { ...wireOrder, payment_status: 'FAILED', status: 'PENDING' },
     { ...wireOrder, status: 'CANCELLED', payment_status: 'NOT_STARTED' },
     { ...wireOrder, status: 'CANCELED', payment_status: 'NOT_STARTED' },
     { ...wireOrder, status: 'CANCELLED', payment_status: 'EXPIRED' },
+    { ...wireOrder, status: 'CANCELLED', payment_status: 'FAILED' },
+    { ...wireOrder, status: 'CANCELED', payment_status: 'EXPIRED' },
+    { ...wireOrder, status: 'CANCELED', payment_status: 'FAILED' },
     { ...wireOrder, status: 'COMPLETED', payment_status: 'NOT_STARTED' },
     { ...wireOrder, status: 'EXPIRED', payment_status: 'PENDING' },
     { ...wireOrder, status: 'FAILED', payment_status: 'UNPAID' },
@@ -162,7 +196,11 @@ test('get_order does not attach checkout_link for refunded, cancelled, expired, 
         .get('get_order')
         ?.handler({ team_slug: 'raintech', order_id: ids.orderId }, apiTokenExtra());
       const order = toolOutput(result);
-      assert.equal(collectKeys(order).has('checkout_link'), false);
+      assert.equal(
+        collectKeys(order).has('checkout_link'),
+        false,
+        `status=${String(payload.status)} payment_status=${String(payload.payment_status)}`
+      );
     }
   } finally {
     globalThis.fetch = originalFetch;
@@ -320,19 +358,17 @@ test('create_order omits checkout_link when total is a zero numeric string', asy
   }
 });
 
-test('isCheckoutPaymentDue treats settled payment/order statuses and currency-prefixed zero totals as not due', () => {
+test('isCheckoutPaymentDue treats settled/processing payment statuses, terminal order statuses, and currency-prefixed zero totals as not due while allowing retryable failed/expired payments on open orders', () => {
   for (const status of [
     ' paid ',
     'PAID',
     'succeeded',
+    'processing',
+    'PROCESSING',
     'REFUNDED',
     'cancelled',
     'CANCELED',
     'void',
-    'expired',
-    'EXPIRED',
-    'failed',
-    'FAILED',
   ]) {
     assert.equal(
       isCheckoutPaymentDue({ payment_status: status, status: 'PENDING', total: 100 }),
@@ -351,11 +387,13 @@ test('isCheckoutPaymentDue treats settled payment/order statuses and currency-pr
     'EXPIRED',
     'FAILED',
   ]) {
-    assert.equal(
-      isCheckoutPaymentDue({ status: orderStatus, payment_status: 'NOT_STARTED', total: 100 }),
-      false,
-      `order.status ${orderStatus} should not be due`
-    );
+    for (const paymentStatus of ['NOT_STARTED', 'EXPIRED', 'FAILED']) {
+      assert.equal(
+        isCheckoutPaymentDue({ status: orderStatus, payment_status: paymentStatus, total: 100 }),
+        false,
+        `order.status ${orderStatus} with payment_status ${paymentStatus} should not be due`
+      );
+    }
   }
 
   for (const total of [0, -5, '0', '0.00', '$0', '$0.00', '$ 0.00', '-$0.00', '$-5.00']) {
@@ -366,7 +404,16 @@ test('isCheckoutPaymentDue treats settled payment/order statuses and currency-pr
     );
   }
 
-  for (const paymentStatus of ['NOT_STARTED', 'PENDING', 'UNPAID', 'requires_payment_method']) {
+  for (const paymentStatus of [
+    'NOT_STARTED',
+    'PENDING',
+    'UNPAID',
+    'requires_payment_method',
+    'FAILED',
+    'failed',
+    'EXPIRED',
+    'expired',
+  ]) {
     assert.equal(
       isCheckoutPaymentDue({ status: 'PENDING', payment_status: paymentStatus, total: 250 }),
       true,

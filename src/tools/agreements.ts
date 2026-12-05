@@ -100,8 +100,7 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
       requirePermission(extra, options, 'teams.read');
       const api = createPresscartApiClient(extra, options);
       const team = await api.get<unknown>(teamBySlugRoute(input.team_slug));
-      const teamChecked = isRecord(team);
-      const teamRecord = teamChecked ? team : {};
+      const teamRecord = isRecord(team) ? team : {};
 
       const teamId =
         typeof teamRecord.id === 'string' && teamRecord.id.trim().length > 0
@@ -114,7 +113,7 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
       const name = typeof teamRecord.name === 'string' ? teamRecord.name : null;
       const isPublisher = teamRecord.is_publisher === true;
       const appliedAt = parseOptionalIsoTimestamp(teamRecord.applied_at);
-      const recordedSignedAt = parseTeamAgreementSignedAt(teamRecord);
+      const teamSignature = readStrictTeamAgreementSignature(team);
       const pendingOutletCap =
         typeof teamRecord.publisher_pending_outlet_cap === 'number' &&
         Number.isFinite(teamRecord.publisher_pending_outlet_cap)
@@ -155,6 +154,11 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
         }
       }
 
+      const clickThroughAccepted = agreementResponse?.is_accepted === true;
+      if (!teamSignature.checked && !clickThroughAccepted) {
+        incompleteChecks.push('team_agreement_signature');
+      }
+
       let outletStats: OutletStatsSummary | null = null;
       if (isPublisher) {
         const parsedStats =
@@ -170,10 +174,7 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
 
       const agreement = buildAgreementStatus(
         agreementResponse,
-        {
-          checked: teamChecked,
-          signedAt: recordedSignedAt,
-        },
+        teamSignature,
         { nullWhenIncomplete: true }
       );
 
@@ -365,6 +366,20 @@ async function readTeamAgreementSignedAt(
     if (error instanceof PresscartApiError) return { checked: false, signedAt: null };
     throw error;
   }
+}
+
+function readStrictTeamAgreementSignature(team: unknown): TeamSignatureRead {
+  if (!isRecord(team)) {
+    return { checked: false, signedAt: null };
+  }
+  const signedAt = parseTeamAgreementSignedAt(team);
+  if (signedAt !== null) {
+    return { checked: true, signedAt };
+  }
+  if (Object.hasOwn(team, 'agreement_signed_at') && team.agreement_signed_at === null) {
+    return { checked: true, signedAt: null };
+  }
+  return { checked: false, signedAt: null };
 }
 
 function parseTeamAgreementSignedAt(team: unknown): string | null {

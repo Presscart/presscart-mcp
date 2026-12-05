@@ -304,12 +304,11 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
 const SETTLED_PAYMENT_STATUSES = new Set([
   'PAID',
   'SUCCEEDED',
+  'PROCESSING',
   'REFUNDED',
   'CANCELLED',
   'CANCELED',
   'VOID',
-  'EXPIRED',
-  'FAILED',
 ]);
 
 const SETTLED_ORDER_STATUSES = new Set([
