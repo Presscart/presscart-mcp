@@ -12,6 +12,7 @@ import {
   omitInternalArticleUrls,
   redactGoogleDocUrlsInValue,
   safeBuildCampaignArticlePageUrl,
+  stripArticleFileFields,
 } from '../utils/article-urls.js';
 import { formatServerError } from '../utils/errors.js';
 import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
@@ -364,7 +365,9 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
         { order_item_ids: input.order_item_ids }
       );
       return jsonResult(
-        sanitizeSensitiveFields(redactGoogleDocUrlsInValue(omitInternalArticleUrls(response)))
+        redactGoogleDocUrlsInValue(
+          sanitizeSensitiveFields(stripArticleFileFields(omitInternalArticleUrls(response)))
+        )
       );
     }
   );

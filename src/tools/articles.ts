@@ -13,7 +13,7 @@ import {
   redactGoogleDocUrlsInValue,
   safeBuildCampaignArticlePageUrl,
   safeBuildPublisherArticlePageUrl,
-  walkPlainValue,
+  stripArticleFileFields,
 } from '../utils/article-urls.js';
 import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
 import { assertGoogleDocUrl } from '../utils/file-upload.js';
@@ -380,19 +380,6 @@ function buildArticleFileBody(input: ArticleFileInput) {
   };
 }
 
-const DISALLOWED_ARTICLE_FILE_KEYS = new Set([
-  'brief_file',
-  'draft_file',
-  'staged_brief_file',
-  'staged_draft_file',
-  'files',
-  'file_attachments',
-]);
-
-const DISALLOWED_ARTICLE_FILE_COMPACT_KEYS = new Set(
-  [...DISALLOWED_ARTICLE_FILE_KEYS].map(key => key.replace(/[^a-z0-9]/g, ''))
-);
-
 const PUBLISHER_ARTICLE_ALLOWED_FIELDS = new Set([
   'id',
   'name',
@@ -545,16 +532,6 @@ async function resolveArticleAudience(
     return 'publisher';
   }
   return 'ambiguous';
-}
-
-function isDisallowedArticleFileKey(key: string): boolean {
-  const lower = key.toLowerCase();
-  if (DISALLOWED_ARTICLE_FILE_KEYS.has(lower)) return true;
-  return DISALLOWED_ARTICLE_FILE_COMPACT_KEYS.has(lower.replace(/[^a-z0-9]/g, ''));
-}
-
-function stripArticleFileFields(value: unknown): unknown {
-  return walkPlainValue(value, { shouldSkipKey: isDisallowedArticleFileKey });
 }
 
 function sanitizeArticleValue(value: unknown): unknown {

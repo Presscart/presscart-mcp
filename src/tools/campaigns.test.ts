@@ -900,7 +900,7 @@ test('add_order_items_to_campaign rejects order_item_ids not in the fetched orde
   }
 });
 
-test('assign_order_items_to_campaign posts unique order_item_ids and strips sensitive and internal Google Docs fields', async () => {
+test('assign_order_items_to_campaign posts unique order_item_ids and strips sensitive, file, and internal Google Docs fields', async () => {
   const docUrl = 'https://docs.google.com/document/d/secret-doc/edit';
   const { result, calls } = await callTool(
     'assign_order_items_to_campaign',
@@ -922,6 +922,12 @@ test('assign_order_items_to_campaign posts unique order_item_ids and strips sens
               staged_brief_google_doc_url: docUrl,
               staged_draft_google_doc_url: docUrl,
               google_doc_url: docUrl,
+              brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
+              draft_file: { id: 'draft-1', file_url: 'https://files.example/draft.docx' },
+              staged_brief_file: { id: 'sbf-1', file_url: 'https://files.example/staged-brief.pdf' },
+              staged_draft_file: { id: 'sdf-1', file_url: 'https://files.example/staged-draft.docx' },
+              files: [{ id: 'file-1', file_url: 'https://files.example/file.docx' }],
+              file_attachments: [{ id: 'att-1', file_url: 'https://files.example/att.docx' }],
               description: `Draft notes at ${docUrl} and https://docs.google.com\\document\\d\\secret-2`,
               live_url: `https://example.com/open?url=${encodeURIComponent(docUrl)}`,
             },
@@ -946,10 +952,17 @@ test('assign_order_items_to_campaign posts unique order_item_ids and strips sens
   assert.equal('staged_brief_google_doc_url' in created, false);
   assert.equal('staged_draft_google_doc_url' in created, false);
   assert.equal('google_doc_url' in created, false);
+  assert.equal('brief_file' in created, false);
+  assert.equal('draft_file' in created, false);
+  assert.equal('staged_brief_file' in created, false);
+  assert.equal('staged_draft_file' in created, false);
+  assert.equal('files' in created, false);
+  assert.equal('file_attachments' in created, false);
   assert.equal(created.description, 'Draft notes at [redacted] and [redacted]');
   assert.equal(created.live_url, null);
   assert.equal(JSON.stringify(result).includes('docs.google.com'), false);
   assert.equal(JSON.stringify(result).includes('secret-doc'), false);
+  assert.equal(JSON.stringify(result).includes('files.example'), false);
 });
 
 test('assign_order_items_to_campaign rejects empty and duplicate order_item_ids without calling the API', async () => {

@@ -15,6 +15,7 @@ const {
   redactGoogleDocUrls,
   safeBuildCampaignArticlePageUrl,
   safeBuildPublisherArticlePageUrl,
+  stripArticleFileFields,
   walkPlainValue,
 } = await import('./article-urls.js');
 const { jsonResult } = await import('./tool-result.js');
@@ -403,6 +404,93 @@ test('containsGoogleDocUrl and redactGoogleDocUrls handle backslash variants and
   const elapsedMs = performance.now() - start;
 
   assert.ok(elapsedMs < 100, `Expected linear-time execution (<100ms), got ${elapsedMs.toFixed(2)}ms`);
+});
+
+test('containsGoogleDocUrl and redactGoogleDocUrls handle percent-encoded Google Docs URLs safely in linear time', () => {
+  const encodedCases = [
+    {
+      label: 'single-encoded wrapped URL',
+      input: 'See https://example.com/open?url=https%3A%2F%2Fdocs.google.com%2Fdocument%2Fd%2Fsecret now',
+      expected: 'See [redacted] now',
+    },
+    {
+      label: 'double-encoded wrapped URL',
+      input:
+        'See https://example.com/open?url=https%253A%252F%252Fdocs.google.com%252Fdocument%252Fd%252Fsecret now',
+      expected: 'See [redacted] now',
+    },
+    {
+      label: 'percent-encoded dots in hostname',
+      input: 'Draft: https://docs%2Egoogle%2Ecom/document/d/secret/edit',
+      expected: 'Draft: [redacted]',
+    },
+    {
+      label: 'literal docs.google.com with percent-encoded path',
+      input: 'Link https://docs.google.com%2Fdocument%2Fd%2Fsecret and https://example.com/open?url=docs.google.com%2Fdocument%2Fd%2Fsecret',
+      expected: 'Link [redacted] and [redacted]',
+    },
+    {
+      label: 'stray percent alongside encoded Google Docs URL',
+      input: '100% done see https://example.com/?u=https%3A%2F%2Fdocs.google.com%2Fd%2F1',
+      expected: '100% done see [redacted]',
+    },
+  ];
+
+  for (const { label, input, expected } of encodedCases) {
+    assert.equal(containsGoogleDocUrl(input), true, `containsGoogleDocUrl should detect ${label}`);
+    const redacted = redactGoogleDocUrls(input);
+    assert.equal(redacted, expected, `redactGoogleDocUrls should redact ${label}`);
+    assert.equal(redacted.toLowerCase().includes('docs.google.com'), false, `${label}: leaked host`);
+    assert.equal(redacted.toLowerCase().includes('docs%2egoogle%2ecom'), false, `${label}: leaked encoded host`);
+    assert.equal(redacted.includes('secret'), false, `${label}: leaked secret`);
+  }
+
+  const legitimate = 'Save 50% at https://example.com/sale%20now';
+  assert.equal(containsGoogleDocUrl(legitimate), false);
+  assert.equal(redactGoogleDocUrls(legitimate), legitimate);
+
+  // 60 KB ReDoS payloads with percent-encoding and adjacent non-percent runs
+  const redosPercent = 'a.%20'.repeat(12_000);
+  const redosLeadingPercent = `% ${'a.'.repeat(30_000)}`;
+  const redosTrailingPercent = `${'a.'.repeat(30_000)} %`;
+
+  const start = performance.now();
+  assert.equal(containsGoogleDocUrl(redosPercent), false);
+  assert.equal(redactGoogleDocUrls(redosPercent), redosPercent);
+  assert.equal(containsGoogleDocUrl(redosLeadingPercent), false);
+  assert.equal(redactGoogleDocUrls(redosLeadingPercent), redosLeadingPercent);
+  assert.equal(containsGoogleDocUrl(redosTrailingPercent), false);
+  assert.equal(redactGoogleDocUrls(redosTrailingPercent), redosTrailingPercent);
+  const elapsedMs = performance.now() - start;
+
+  assert.ok(elapsedMs < 100, `Expected linear-time percent decoding (<100ms), got ${elapsedMs.toFixed(2)}ms`);
+});
+
+test('stripArticleFileFields strips disallowed article file keys and compact variants recursively', () => {
+  const cleaned = stripArticleFileFields({
+    id: 'article-1',
+    name: 'Keep me',
+    brief_file: { id: 'b1' },
+    draft_file: { id: 'd1' },
+    staged_brief_file: { id: 'sb1' },
+    staged_draft_file: { id: 'sd1' },
+    files: [{ id: 'f1' }],
+    file_attachments: [{ id: 'fa1' }],
+    nested: {
+      ok: true,
+      briefFile: { id: 'b2' },
+      draftFile: { id: 'd2' },
+      stagedBriefFile: { id: 'sb2' },
+      stagedDraftFile: { id: 'sd2' },
+      fileAttachments: [{ id: 'fa2' }],
+    },
+  });
+
+  assert.deepEqual(cleaned, {
+    id: 'article-1',
+    name: 'Keep me',
+    nested: { ok: true },
+  });
 });
 
 test('safeBuildPublisherArticlePageUrl, safeBuildCampaignArticlePageUrl, and walkPlainValue behave safely', () => {

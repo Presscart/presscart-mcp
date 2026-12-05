@@ -10,6 +10,19 @@ const OMITTED_ARTICLE_URL_FIELDS = new Set([
   'staged_draft_google_doc_url',
 ]);
 
+const DISALLOWED_ARTICLE_FILE_KEYS = new Set([
+  'brief_file',
+  'draft_file',
+  'staged_brief_file',
+  'staged_draft_file',
+  'files',
+  'file_attachments',
+]);
+
+const DISALLOWED_ARTICLE_FILE_COMPACT_KEYS = new Set(
+  [...DISALLOWED_ARTICLE_FILE_KEYS].map(key => key.replace(/[^a-z0-9]/g, ''))
+);
+
 export const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const HTTP_URL_PREFIX_PATTERN = /^https?:\/\//i;
 const SAFE_UNRESERVED_SEGMENT = /^[A-Za-z0-9_~-]+$/;
@@ -17,6 +30,7 @@ const GOOGLE_DOC_URL_LIKE_PATTERN = /^(?:https?:\/\/|\/\/|docs\.google\.com(?:\/
 const GOOGLE_DOC_URL_INLINE_PATTERN =
   /(?:(?:https?:\/\/|\/\/)|(?<![a-z0-9.-]))(?:[a-z0-9-]+\.)*docs\.google\.com\.?(?::\d+)?(?:[/?#\\][^\s"'<>)]*)?/gi;
 const GOOGLE_DOC_URL_CONTAINS_PATTERN = new RegExp(GOOGLE_DOC_URL_INLINE_PATTERN.source, 'i');
+const NON_DELIMITER_TOKEN_PATTERN = /[^\s"'<>)]+/g;
 
 type CachedAppUrl = {
   envAppUrl: string | undefined;
@@ -256,18 +270,18 @@ export function walkPlainValue(value: unknown, options: PlainValueWalkOptions = 
   return walk(value);
 }
 
-export function containsGoogleDocUrl(value: string): boolean {
-  if (!value.toLowerCase().includes('docs.google.com')) return false;
-  return GOOGLE_DOC_URL_CONTAINS_PATTERN.test(value);
+function isDisallowedArticleFileKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  if (DISALLOWED_ARTICLE_FILE_KEYS.has(lower)) return true;
+  return DISALLOWED_ARTICLE_FILE_COMPACT_KEYS.has(lower.replace(/[^a-z0-9]/g, ''));
 }
 
-export function redactGoogleDocUrls(value: string): string {
-  if (!value.toLowerCase().includes('docs.google.com')) return value;
-  return value.replace(GOOGLE_DOC_URL_INLINE_PATTERN, '[redacted]');
+export function stripArticleFileFields(value: unknown): unknown {
+  return walkPlainValue(value, { shouldSkipKey: isDisallowedArticleFileKey });
 }
 
-export function redactGoogleDocUrlsInValue(value: unknown): unknown {
-  return walkPlainValue(value, { transformString: redactGoogleDocUrls });
+function hasPlainGoogleDocUrl(value: string): boolean {
+  return value.toLowerCase().includes('docs.google.com') && GOOGLE_DOC_URL_CONTAINS_PATTERN.test(value);
 }
 
 function tryDecodePercentEncoded(value: string): string {
@@ -278,22 +292,53 @@ function tryDecodePercentEncoded(value: string): string {
       try {
         return decodeURIComponent(match);
       } catch {
-        return match;
+        return match.replace(/%[0-7][0-9a-fA-F]/g, seq =>
+          String.fromCharCode(Number.parseInt(seq.slice(1), 16))
+        );
       }
     });
   }
 }
 
-function hasEmbeddedGoogleDocUrl(url: string): boolean {
-  if (containsGoogleDocUrl(url)) return true;
-  let current = url;
-  for (let pass = 0; pass < 3 && current.includes('%'); pass += 1) {
+function decodePercentEncodedBounded(value: string, maxPasses = 3): string {
+  let current = value;
+  for (let pass = 0; pass < maxPasses && current.includes('%'); pass += 1) {
     const decoded = tryDecodePercentEncoded(current);
     if (decoded === current) break;
-    if (containsGoogleDocUrl(decoded)) return true;
     current = decoded;
   }
-  return false;
+  return current;
+}
+
+export function containsGoogleDocUrl(value: string): boolean {
+  const hasPercent = value.includes('%');
+  const hasDocs = value.toLowerCase().includes('docs.google.com');
+  if (!hasPercent && !hasDocs) return false;
+  if (hasDocs && GOOGLE_DOC_URL_CONTAINS_PATTERN.test(value)) return true;
+  if (!hasPercent) return false;
+  return hasPlainGoogleDocUrl(decodePercentEncodedBounded(value, 3));
+}
+
+export function redactGoogleDocUrls(value: string): string {
+  const hasPercent = value.includes('%');
+  if (!hasPercent && !value.toLowerCase().includes('docs.google.com')) return value;
+
+  let result = hasPercent
+    ? value.replace(NON_DELIMITER_TOKEN_PATTERN, token => {
+        if (!token.includes('%')) return token;
+        return hasPlainGoogleDocUrl(decodePercentEncodedBounded(token, 3)) ? '[redacted]' : token;
+      })
+    : value;
+
+  if (result.toLowerCase().includes('docs.google.com')) {
+    result = result.replace(GOOGLE_DOC_URL_INLINE_PATTERN, '[redacted]');
+  }
+
+  return result;
+}
+
+export function redactGoogleDocUrlsInValue(value: unknown): unknown {
+  return walkPlainValue(value, { transformString: redactGoogleDocUrls });
 }
 
 export function getArticleLiveUrl(article: Record<string, unknown>) {
@@ -304,8 +349,8 @@ export function getArticleLiveUrl(article: Record<string, unknown>) {
     const parsed = new URL(safeUrl);
     if (
       isGoogleDocsHostname(parsed.hostname) ||
-      hasEmbeddedGoogleDocUrl(safeUrl) ||
-      (parsed.href !== safeUrl && hasEmbeddedGoogleDocUrl(parsed.href))
+      containsGoogleDocUrl(safeUrl) ||
+      (parsed.href !== safeUrl && containsGoogleDocUrl(parsed.href))
     ) {
       return null;
     }

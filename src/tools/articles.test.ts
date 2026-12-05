@@ -1280,6 +1280,61 @@ test('get_article (publisher, ambiguous, buyer), list_publisher_articles, and re
   );
 });
 
+test('get_article (publisher and ambiguous views) redacts percent-encoded Google Docs URLs in description without leaking host or doc id', async () => {
+  const getToolRef = getTool('get_article');
+  const encodedPayload = {
+    id: article.article_id,
+    name: 'Encoded Link Story',
+    description:
+      '100% ready: see https://example.com/open?url=https%3A%2F%2Fdocs.google.com%2Fdocument%2Fd%2Fsecret-single and https://docs%2Egoogle%2Ecom/document/d/secret-dots (save 50% at https://example.com/sale%20now)',
+    campaign_id: CAMPAIGN_ID,
+    profile_id: PROFILE_ID,
+    live_url: 'https://outlet.example/published-story',
+  };
+  const expectedDescription =
+    '100% ready: see [redacted] and [redacted] (save 50% at https://example.com/sale%20now)';
+
+  // Publisher view (explicit audience: 'publisher')
+  await withStubbedFetch(
+    call => {
+      if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+        return jsonResponse({ id: 'team-pub', slug: article.team_slug, is_publisher: true });
+      }
+      return jsonResponse({ ...encodedPayload, audience: 'publisher' });
+    },
+    async () => {
+      const result = await getToolRef.handler(article, extra);
+      const serialized = JSON.stringify(result).toLowerCase();
+      assert.equal(serialized.includes('docs.google.com'), false);
+      assert.equal(serialized.includes('docs%2egoogle%2ecom'), false);
+      assert.equal(serialized.includes('secret'), false);
+      assert.equal(result.structuredContent.description, expectedDescription);
+    }
+  );
+
+  // Ambiguous view (campaign ownership probe returns 403 without explicit audience)
+  await withStubbedFetch(
+    call => {
+      if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+        return jsonResponse({ id: 'team-dual', slug: article.team_slug, is_publisher: true });
+      }
+      if (call.url.pathname === `/teams/${article.team_slug}/campaigns/${CAMPAIGN_ID}`) {
+        return jsonResponse({ message: 'Forbidden' }, 403);
+      }
+      return jsonResponse(encodedPayload);
+    },
+    async () => {
+      const result = await getToolRef.handler(article, extra);
+      const serialized = JSON.stringify(result).toLowerCase();
+      assert.equal(serialized.includes('docs.google.com'), false);
+      assert.equal(serialized.includes('docs%2egoogle%2ecom'), false);
+      assert.equal(serialized.includes('secret'), false);
+      assert.equal(result.structuredContent.article_page_url, null);
+      assert.equal(result.structuredContent.description, expectedDescription);
+    }
+  );
+});
+
 test('list_publisher_articles preserves effective_at, outlet_logo, includes, and comments while stripping files, Google Docs URLs, and unknown fields', async () => {
   const listTool = getTool('list_publisher_articles');
   await withStubbedFetch(
