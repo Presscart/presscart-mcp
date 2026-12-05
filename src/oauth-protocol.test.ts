@@ -342,6 +342,7 @@ test('rejects external HTTP, non-HTTP, credentialed, obfuscated, control-char, a
   for (const redirectUri of [
     'http://client.example/callback',
     'http://localhost.attacker.example/callback',
+    'http://127.example.com/callback',
     'http://127.0.0.1.attacker.example/callback',
     'ftp://client.example/callback',
     'javascript:alert(1)',
@@ -372,6 +373,7 @@ test('rejects unsafe metadata URI schemes, userinfo, and control characters in r
     'data:text/html,<script>alert(1)</script>',
     'file:///etc/passwd',
     'http://client.example/info',
+    'http://127.example.com/info',
     'https://user:pass@client.example/info',
     'https://client.example/info\r\n',
     ' https://client.example/info',
@@ -388,7 +390,7 @@ test('rejects unsafe metadata URI schemes, userinfo, and control characters in r
     assert.doesNotThrow(() => translateRegistrationRequest({
       redirect_uris: ['https://client.example/callback'],
       token_endpoint_auth_method: 'none',
-      [field]: 'http://127.0.0.1:8080/dev-meta',
+      [field]: 'http://127.0.0.1:8080/dev-meta#section',
     }), field);
   }
 });

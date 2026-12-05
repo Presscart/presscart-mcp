@@ -19,6 +19,8 @@ import {
 import { resolveDirectoryResource } from './oauth-protocol.js';
 import { createDirectoryMcpServer, createPresscartMcpServer } from './server.js';
 import { createSupabaseJwkSet, type SupabaseJwkSet } from './supabase-oauth.js';
+import { pruneExpiredEntries, setBoundedTtlEntry } from './utils/bounded-cache.js';
+import { formatHostForOrigin, isLoopbackHostname } from './utils/network.js';
 import type { ServerOptions } from './utils/tool-context.js';
 import { createServerCardHandler, SERVER_CARD_PATH_SUFFIX } from './server-card.js';
 
@@ -52,6 +54,7 @@ export type HttpAppConfig = {
   // Served at OPENAI_APPS_CHALLENGE_PATH for OpenAI plugin-portal domain verification.
   openaiAppsChallengeToken?: string;
   analytics?: PostHogMcpAnalyticsClient;
+  now?: () => number;
 };
 
 export type SessionProfile = 'legacy' | DirectoryProfileId;
@@ -103,10 +106,11 @@ const MCP_CORS_EXPOSED_HEADERS = [
 export function createHttpApp(config: HttpAppConfig): HttpApp {
   const sessions = new Map<string, SessionState>();
   const tokenCache = new Map<string, { authInfo: AuthInfo; verifiedAtMs: number }>();
-  const allowedOrigins = config.allowedOrigins;
+  const allowedOrigins = config.allowedOrigins.map(origin => origin.trim()).filter(Boolean);
   const allowedOriginSet = new Set(allowedOrigins);
   const maxSessions = Math.max(1, config.maxSessions ?? MAX_SESSIONS);
   const maxTokenCacheEntries = Math.max(1, config.maxTokenCacheEntries ?? MAX_TOKEN_CACHE_ENTRIES);
+  const now = config.now ?? Date.now;
   const oauthEnabled = config.oauth !== undefined;
   const directoryProfiles = config.directoryProfiles ?? [];
   let acceptingNewSessions = true;
@@ -403,7 +407,7 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
           transport,
           authInfo,
           profile,
-          lastSeenAtMs: Date.now(),
+          lastSeenAtMs: now(),
         });
       },
     });
@@ -418,7 +422,7 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
 
   function touchSession(sessionId: string, session: SessionState) {
     if (sessions.get(sessionId) !== session) return;
-    session.lastSeenAtMs = Date.now();
+    session.lastSeenAtMs = now();
     sessions.delete(sessionId);
     sessions.set(sessionId, session);
   }
@@ -462,8 +466,11 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
   async function verifyPresscartToken(token: string): Promise<AuthInfo> {
     const cacheKey = hashToken(token);
     const cached = tokenCache.get(cacheKey);
-    if (cached && Date.now() - cached.verifiedAtMs < TOKEN_CACHE_TTL_MS) {
-      return cached.authInfo;
+    if (cached !== undefined) {
+      if (!isTokenCacheEntryExpired(cached, now())) {
+        return cached.authInfo;
+      }
+      tokenCache.delete(cacheKey);
     }
 
     const api = new PresscartApiClient(
@@ -477,36 +484,29 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
       throw new HttpError(401, 'Expected a Presscart API-token session.');
     }
 
+    const nowMs = now();
     const authInfo: AuthInfo = {
       token,
       clientId: session.team_id,
       scopes: session.scopes,
-      expiresAt: Math.floor(Date.now() / 1000) + 300,
+      expiresAt: Math.floor(nowMs / 1000) + 300,
       extra: {
         ...session,
         presscart_api_token: token,
       },
     };
 
-    const nowMs = Date.now();
-    if (tokenCache.size >= maxTokenCacheEntries && !tokenCache.has(cacheKey)) {
-      for (const [key, entry] of tokenCache.entries()) {
-        if (nowMs - entry.verifiedAtMs > TOKEN_CACHE_TTL_MS) {
-          tokenCache.delete(key);
-        }
-      }
-      while (tokenCache.size >= maxTokenCacheEntries) {
-        const oldestKey = tokenCache.keys().next().value;
-        if (oldestKey === undefined) break;
-        tokenCache.delete(oldestKey);
-      }
-    }
-    tokenCache.delete(cacheKey);
-    tokenCache.set(cacheKey, { authInfo, verifiedAtMs: nowMs });
+    setBoundedTtlEntry(
+      tokenCache,
+      cacheKey,
+      { authInfo, verifiedAtMs: nowMs },
+      maxTokenCacheEntries,
+      entry => isTokenCacheEntryExpired(entry, nowMs),
+    );
     return authInfo;
   }
 
-  function cleanupExpiredState(nowMs = Date.now()) {
+  function cleanupExpiredState(nowMs = now()) {
     for (const [sessionId, session] of sessions.entries()) {
       if (nowMs - session.lastSeenAtMs <= config.sessionIdleTtlMs) continue;
 
@@ -521,10 +521,7 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
       });
     }
 
-    for (const [token, cached] of tokenCache.entries()) {
-      if (nowMs - cached.verifiedAtMs <= TOKEN_CACHE_TTL_MS) continue;
-      tokenCache.delete(token);
-    }
+    pruneExpiredEntries(tokenCache, entry => isTokenCacheEntryExpired(entry, nowMs));
   }
 
   function stopAcceptingNewSessions() {
@@ -574,6 +571,13 @@ function rejectLegacyPresscartHeader(req: Request, path: string) {
   }
 }
 
+function isTokenCacheEntryExpired(
+  entry: { verifiedAtMs: number },
+  nowMs: number,
+): boolean {
+  return nowMs - entry.verifiedAtMs >= TOKEN_CACHE_TTL_MS;
+}
+
 function resolveHostValidationMiddleware(
   host: string,
   allowedHosts: readonly string[] | undefined,
@@ -581,16 +585,21 @@ function resolveHostValidationMiddleware(
   if (allowedHosts !== undefined) {
     const normalized = new Set<string>();
     for (const entry of allowedHosts) {
-      const lower = entry.trim().toLowerCase();
-      if (!lower) continue;
-      normalized.add(lower.includes(':') && !lower.startsWith('[') ? `[${lower}]` : lower);
+      const formatted = formatHostForOrigin(entry);
+      if (!formatted) continue;
+      normalized.add(formatted);
     }
     return createHostHeaderValidation(normalized);
   }
 
   const normalizedHost = host.trim().toLowerCase();
-  if (normalizedHost === '127.0.0.1' || normalizedHost === 'localhost' || normalizedHost === '::1' || normalizedHost === '[::1]') {
-    return createHostHeaderValidation(LOCALHOST_ALLOWED_HOSTS);
+  if (isLoopbackHostname(normalizedHost)) {
+    const formattedHost = formatHostForOrigin(normalizedHost);
+    return createHostHeaderValidation(
+      LOCALHOST_ALLOWED_HOSTS.has(formattedHost)
+        ? LOCALHOST_ALLOWED_HOSTS
+        : new Set([...LOCALHOST_ALLOWED_HOSTS, formattedHost]),
+    );
   }
 
   if (normalizedHost === '0.0.0.0' || normalizedHost === '::') {
@@ -698,7 +707,7 @@ function validateOriginHeader(allowed: ReadonlySet<string>) {
       return;
     }
 
-    if (allowed.size > 0 && !allowed.has(origin)) {
+    if (!isAllowedOrigin(origin, allowed)) {
       sendJsonRpcError(res, 403, -32000, 'Invalid Origin header');
       return;
     }
@@ -759,7 +768,7 @@ function createMcpPreflightHandler(oauthEnabled: boolean): RequestHandler {
 }
 
 function isAllowedOrigin(origin: string, allowed: ReadonlySet<string>) {
-  return allowed.size === 0 || allowed.has(origin);
+  return allowed.has(origin);
 }
 
 function readHeader(req: Request, key: string) {

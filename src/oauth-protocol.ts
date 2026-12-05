@@ -1,6 +1,6 @@
-import { isIP } from 'node:net';
-
 import { z } from 'zod';
+
+import { isLoopbackHostname } from './utils/network.js';
 
 export const FACADE_SCOPE = 'profile offline_access';
 export const UPSTREAM_SCOPE = 'profile';
@@ -301,24 +301,7 @@ function isAllowedMetadataUri(value: string) {
 }
 
 function isAllowedRedirectUri(value: string) {
-  if (
-    value !== value.trim()
-    || CONTROL_CHAR_PATTERN.test(value)
-    || value.includes('#')
-    || !/^https?:\/\//i.test(value)
-  ) {
-    return false;
-  }
-  try {
-    const redirectUri = new URL(value);
-    if (redirectUri.username.length > 0 || redirectUri.password.length > 0) {
-      return false;
-    }
-    if (redirectUri.protocol === 'https:') return true;
-    return redirectUri.protocol === 'http:' && isCanonicalLoopbackUri(value, redirectUri);
-  } catch {
-    return false;
-  }
+  return !value.includes('#') && isAllowedMetadataUri(value);
 }
 
 function extractRawAuthorityHost(value: string): string | null {
@@ -348,13 +331,6 @@ function isCanonicalLoopbackUri(value: string, url: URL) {
   if (!isLoopbackHostname(url.hostname)) return false;
   const rawHost = extractRawAuthorityHost(value);
   return rawHost !== null && rawHost.toLowerCase() === url.hostname.toLowerCase();
-}
-
-function isLoopbackHostname(hostname: string) {
-  const normalized = hostname.toLowerCase();
-  return normalized === 'localhost'
-    || normalized === '[::1]'
-    || (isIP(normalized) === 4 && normalized.startsWith('127.'));
 }
 
 function validateHttpsOrLoopbackHttp(url: URL, message: string) {

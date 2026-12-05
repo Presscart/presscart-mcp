@@ -10,6 +10,7 @@ process.env.PRESSCART_API_URL = 'https://api.presscart.test';
 process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 
 const { createHttpApp } = await import('./http-app.js');
+const { pruneAndEvictCache, setBoundedTtlEntry } = await import('./utils/bounded-cache.js');
 const {
   apiJson,
   initializeRequest,
@@ -740,4 +741,138 @@ test('in-flight initialize request is rejected with 503 if closeAllSessions runs
     id: null,
   });
   assert.equal(httpApp.sessions.size, 0);
+});
+
+test('bounded TTL cache helper sweeps exact-boundary expired entries before FIFO eviction', () => {
+  const cache = new Map<string, { expiresAt: number }>();
+  let nowMs = 1_000;
+  const isExpired = (entry: { expiresAt: number }) => nowMs >= entry.expiresAt;
+
+  // Insert an older long-lived entry and a newer short-lived entry.
+  setBoundedTtlEntry(cache, 'long', { expiresAt: 10_000 }, 2, isExpired);
+  setBoundedTtlEntry(cache, 'short', { expiresAt: 5_000 }, 2, isExpired);
+  assert.deepEqual([...cache.keys()], ['long', 'short']);
+
+  // At the exact expiry boundary of 'short', sweeping removes 'short' and preserves 'long'.
+  nowMs = 5_000;
+  setBoundedTtlEntry(cache, 'next', { expiresAt: 15_000 }, 2, isExpired);
+  assert.deepEqual([...cache.keys()], ['long', 'next']);
+
+  // When all entries are valid and full, oldest key ('long') is FIFO-evicted.
+  setBoundedTtlEntry(cache, 'newest', { expiresAt: 20_000 }, 2, isExpired);
+  assert.deepEqual([...cache.keys()], ['next', 'newest']);
+
+  // Updating an existing key refreshes its position without evicting the sibling.
+  setBoundedTtlEntry(cache, 'next', { expiresAt: 25_000 }, 2, isExpired);
+  assert.deepEqual([...cache.keys()], ['newest', 'next']);
+
+  // Direct pruneAndEvictCache respects exact boundary too.
+  nowMs = 20_000;
+  pruneAndEvictCache(cache, 2, isExpired);
+  assert.deepEqual([...cache.keys()], ['next']);
+});
+
+test('tokenCache enforces exact TTL boundary in lookup/cleanup and eagerly deletes expired entries on lookup', async () => {
+  let nowMs = 1_000;
+  let rejectTokenA = false;
+  const api = stubPresscartApi(call => {
+    if (call.url.pathname === '/auth/token') {
+      const auth = call.headers.get('authorization');
+      if (rejectTokenA && auth === 'Bearer token-a') {
+        return apiJson({ error: 'revoked' }, 401);
+      }
+      return apiJson({
+        source: 'api_token',
+        team_id: TEAM_ID,
+        token_type: 'api_token',
+        scopes: ['teams.lists'],
+        pro_pricing_enabled: false,
+      });
+    }
+    return apiJson({ error: 'unexpected' }, 404);
+  });
+  cleanups.push(api.restore);
+
+  const { base, httpApp } = await start(baseConfig({
+    maxTokenCacheEntries: 2,
+    now: () => nowMs,
+  }));
+  const countAuthCalls = (token: string) =>
+    api.calls.filter(
+      call => call.url.pathname === '/auth/token' && call.headers.get('authorization') === `Bearer ${token}`,
+    ).length;
+
+  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-a' });
+  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-b' });
+  assert.equal(countAuthCalls('token-a'), 1);
+  assert.equal(countAuthCalls('token-b'), 1);
+
+  // 1ms before the 60_000ms TTL boundary is still a cache hit.
+  nowMs = 60_999;
+  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-a' });
+  assert.equal(countAuthCalls('token-a'), 1);
+
+  // At the exact 60_000ms boundary, lookup misses, rejects revoked token, and eagerly deletes it.
+  nowMs = 61_000;
+  rejectTokenA = true;
+  const expiredResp = await sendMcp(base, '/mcp', {
+    body: initializeRequest(),
+    headers: { 'x-presscart-api-token': 'token-a' },
+  });
+  assert.equal(expiredResp.status, 401);
+  assert.equal(countAuthCalls('token-a'), 2);
+
+  // Confirm eager deletion: even if clock is 1ms before TTL, token-a is no longer cached.
+  nowMs = 60_999;
+  rejectTokenA = false;
+  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-a' });
+  assert.equal(countAuthCalls('token-a'), 3);
+
+  // cleanupExpiredState also evicts at the exact 60_000ms boundary (not 60_001ms).
+  httpApp.cleanupExpiredState(61_000);
+  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-b' });
+  assert.equal(countAuthCalls('token-b'), 2);
+});
+
+test('empty or whitespace-only allowedOrigins fails closed instead of allowing all origins', async () => {
+  stubApi();
+  for (const allowedOrigins of [[], ['   ', '']]) {
+    const { base } = await start(baseConfig({ allowedOrigins }));
+
+    const blockedPost = await sendMcp(base, '/mcp', {
+      body: initializeRequest(),
+      headers: { origin: 'https://attacker.example', 'x-presscart-api-token': API_TOKEN },
+    });
+    assert.equal(blockedPost.status, 403);
+    assert.equal(blockedPost.headers.get('access-control-allow-origin'), null);
+
+    const blockedPreflight = await fetch(`${base}/mcp`, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'https://attacker.example',
+        'access-control-request-method': 'POST',
+      },
+    });
+    assert.equal(blockedPreflight.status, 403);
+    assert.equal(blockedPreflight.headers.get('access-control-allow-origin'), null);
+
+    // Non-browser clients without an Origin header are still permitted.
+    const noOrigin = await sendMcp(base, '/mcp', {
+      body: initializeRequest(),
+      headers: { 'x-presscart-api-token': API_TOKEN },
+    });
+    assert.equal(noOrigin.status, 200);
+  }
+});
+
+test('host header validation brackets bare IPv6 addresses without miswrapping host:port entries', async () => {
+  const { base } = await start(baseConfig({
+    allowedHosts: ['2001:DB8::1', 'mcp.presscart.test:8080'],
+  }));
+
+  const ipv6 = await getWithHeaders(`${base}/health`, { host: '[2001:db8::1]:443' });
+  assert.equal(ipv6.status, 200);
+
+  const miswrappedHostPort = await getWithHeaders(`${base}/health`, { host: '[mcp.presscart.test:8080]' });
+  assert.equal(miswrappedHostPort.status, 403);
 });

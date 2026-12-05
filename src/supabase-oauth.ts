@@ -2,6 +2,8 @@ import { createRemoteJWKSet, errors as joseErrors, jwtVerify, type JWTPayload } 
 import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 
+import { setBoundedTtlEntry } from './utils/bounded-cache.js';
+
 export type SupabaseJwkSet = ReturnType<typeof createRemoteJWKSet>;
 
 export type SupabaseOAuthVerifierOptions = {
@@ -89,26 +91,16 @@ export class SupabaseOAuthVerifier {
     expiresAtMs: number,
     nowMs: number,
   ) {
-    if (
-      this.verifiedCache.size >= MAX_VERIFIED_TOKEN_CACHE_ENTRIES
-      && !this.verifiedCache.has(token)
-    ) {
-      for (const [key, entry] of this.verifiedCache) {
-        if (nowMs >= entry.expiresAtMs) {
-          this.verifiedCache.delete(key);
-        }
-      }
-      while (this.verifiedCache.size >= MAX_VERIFIED_TOKEN_CACHE_ENTRIES) {
-        const oldestKey = this.verifiedCache.keys().next().value;
-        if (oldestKey === undefined) break;
-        this.verifiedCache.delete(oldestKey);
-      }
-    }
-    this.verifiedCache.delete(token);
-    this.verifiedCache.set(token, {
-      resolved: Promise.resolve(authInfo),
-      expiresAtMs,
-    });
+    setBoundedTtlEntry(
+      this.verifiedCache,
+      token,
+      {
+        resolved: Promise.resolve(authInfo),
+        expiresAtMs,
+      },
+      MAX_VERIFIED_TOKEN_CACHE_ENTRIES,
+      entry => nowMs >= entry.expiresAtMs,
+    );
   }
 }
 

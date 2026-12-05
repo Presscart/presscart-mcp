@@ -7,7 +7,8 @@ import {
   validatePublicOAuthUrl,
   validateUpstreamIssuer,
 } from './oauth-protocol.js';
-import { createSupabaseJwkSet, SupabaseOAuthVerifier } from './supabase-oauth.js';
+import { SupabaseOAuthVerifier } from './supabase-oauth.js';
+import { formatHostForOrigin, isLoopbackHostname } from './utils/network.js';
 
 const SESSION_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const SHUTDOWN_TIMEOUT_MS = 10_000;
@@ -72,7 +73,15 @@ async function shutdown() {
   });
   clearInterval(cleanupTimer);
   await httpApp.closeAllSessions();
-  await analytics?.shutdown();
+  try {
+    await analytics?.shutdown();
+  } catch (error) {
+    const reason =
+      error instanceof Error || error instanceof DOMException ? error.name : typeof error;
+    console.warn(
+      JSON.stringify({ message: 'Failed to shut down PostHog MCP analytics cleanly.', reason }),
+    );
+  }
   await serverClosed;
   clearTimeout(forceExitTimer);
   process.exit(0);
@@ -83,8 +92,8 @@ function resolveMcpServerUrl() {
 
   const host =
     env.MCP_HOST === '0.0.0.0' || env.MCP_HOST === '::' ? '127.0.0.1' : env.MCP_HOST;
-  const protocol = host === '127.0.0.1' || host === 'localhost' || host === '::1' ? 'http' : 'https';
-  const urlHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  const protocol = isLoopbackHostname(host) ? 'http' : 'https';
+  const urlHost = formatHostForOrigin(host);
   return new URL(`${protocol}://${urlHost}:${env.MCP_PORT}/mcp`);
 }
 
@@ -117,7 +126,6 @@ function resolveOAuthRuntimeConfig(): HttpAppOAuthConfig | undefined {
     serverUrl: mcpServerUrl,
     legacyAudience: legacy,
   });
-  const sharedJwks = createSupabaseJwkSet(issuer);
   return {
     issuer,
     resource,
@@ -129,7 +137,7 @@ function resolveOAuthRuntimeConfig(): HttpAppOAuthConfig | undefined {
         issuerUrl: issuer,
         audiences: verifierAudiences,
         resource: verifierResource,
-        jwks: jwks ?? sharedJwks,
+        jwks,
       }),
   };
 }
@@ -146,20 +154,13 @@ function normalizeUrlForComparison(url: URL) {
   return url.href.endsWith('/') ? url.href.slice(0, -1) : url.href;
 }
 
-function isLoopbackHostname(hostname: string) {
-  const normalized = hostname.toLowerCase();
-  return (
-    normalized === '127.0.0.1' ||
-    normalized === 'localhost' ||
-    normalized === '::1' ||
-    normalized === '[::1]' ||
-    normalized.startsWith('127.')
-  );
-}
-
 function resolveAllowedHostnames(serverUrl: URL) {
-  if (env.MCP_ALLOWED_HOSTS) {
-    return parseCsvList(env.MCP_ALLOWED_HOSTS).map(entry => entry.toLowerCase());
+  if (env.MCP_ALLOWED_HOSTS !== undefined) {
+    const hosts = parseCsvList(env.MCP_ALLOWED_HOSTS).map(entry => entry.toLowerCase());
+    if (hosts.length === 0) {
+      throw new Error('MCP_ALLOWED_HOSTS must contain at least one non-empty hostname.');
+    }
+    return hosts;
   }
   const hostname = serverUrl.hostname.toLowerCase();
   if (isLoopbackHostname(hostname)) {
@@ -169,15 +170,24 @@ function resolveAllowedHostnames(serverUrl: URL) {
 }
 
 function resolveAllowedOrigins(serverUrl: URL) {
-  if (env.MCP_ALLOWED_ORIGINS) return parseCsvList(env.MCP_ALLOWED_ORIGINS);
+  if (env.MCP_ALLOWED_ORIGINS !== undefined) {
+    const origins = parseCsvList(env.MCP_ALLOWED_ORIGINS);
+    if (origins.length === 0) {
+      throw new Error('MCP_ALLOWED_ORIGINS must contain at least one non-empty origin.');
+    }
+    return origins;
+  }
 
   const hostname = serverUrl.hostname.toLowerCase();
-  if (hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1' || hostname === '[::1]') {
+  if (isLoopbackHostname(hostname)) {
     const portSuffix = serverUrl.port ? `:${serverUrl.port}` : '';
     return [
-      `${serverUrl.protocol}//127.0.0.1${portSuffix}`,
-      `${serverUrl.protocol}//localhost${portSuffix}`,
-      `${serverUrl.protocol}//[::1]${portSuffix}`,
+      ...new Set([
+        `${serverUrl.protocol}//127.0.0.1${portSuffix}`,
+        `${serverUrl.protocol}//localhost${portSuffix}`,
+        `${serverUrl.protocol}//[::1]${portSuffix}`,
+        serverUrl.origin,
+      ]),
     ];
   }
 

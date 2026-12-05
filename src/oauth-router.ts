@@ -15,6 +15,7 @@ import {
   translateTokenResponse,
   validateUpstreamIssuer,
 } from './oauth-protocol.js';
+import { pruneExpiredEntries, setBoundedTtlEntry } from './utils/bounded-cache.js';
 
 export type OAuthRouterOptions = {
   // Ordered list: the canonical /mcp resource first, then each enabled directory resource.
@@ -638,30 +639,22 @@ function createRateLimiter(
   let checks = 0;
   return (req: Request, res: Response, next: NextFunction) => {
     const currentTime = now();
+    const isExpired = (candidate: { resetAt: number }) => candidate.resetAt <= currentTime;
     checks += 1;
     if (checks % 100 === 0) {
-      for (const [key, entry] of entries) {
-        if (entry.resetAt <= currentTime) entries.delete(key);
-      }
+      pruneExpiredEntries(entries, isExpired);
     }
 
     const key = req.ip ?? req.socket.remoteAddress ?? 'unknown';
     const entry = entries.get(key);
-    if (entry === undefined || entry.resetAt <= currentTime) {
-      if (entry !== undefined) {
-        entries.delete(key);
-      }
-      if (entries.size >= MAX_RATE_LIMIT_ENTRIES) {
-        for (const [candidateKey, candidateEntry] of entries) {
-          if (candidateEntry.resetAt <= currentTime) entries.delete(candidateKey);
-        }
-        while (entries.size >= MAX_RATE_LIMIT_ENTRIES) {
-          const oldestKey = entries.keys().next().value;
-          if (oldestKey === undefined) break;
-          entries.delete(oldestKey);
-        }
-      }
-      entries.set(key, { count: 1, resetAt: currentTime + limit.windowMs });
+    if (entry === undefined || isExpired(entry)) {
+      setBoundedTtlEntry(
+        entries,
+        key,
+        { count: 1, resetAt: currentTime + limit.windowMs },
+        MAX_RATE_LIMIT_ENTRIES,
+        isExpired,
+      );
       next();
       return;
     }
