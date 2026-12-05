@@ -64,10 +64,10 @@ Optional OpenAI plugin domain verification:
 export OPENAI_APPS_CHALLENGE_TOKEN="<challenge_token_from_openai_portal>"
 ```
 
-Optional PostHog MCP Analytics settings:
+Optional PostHog MCP Analytics settings (`POSTHOG_KEY` matches `presscart-app` Cloudflare Workers; `POSTHOG_PROJECT_TOKEN` is also supported as an alias):
 
 ```bash
-export POSTHOG_PROJECT_TOKEN="<posthog_project_token>"
+export POSTHOG_KEY="<posthog_project_token>"
 export POSTHOG_HOST="https://us.i.posthog.com"
 export POSTHOG_MCP_SERVER_BUILD="<git-sha-or-container-digest>"
 ```
@@ -234,9 +234,10 @@ Before submitting to a directory:
 
 ## Analytics (PostHog MCP Analytics)
 
-When `POSTHOG_PROJECT_TOKEN` is set, the server instruments MCP sessions with `@posthog/mcp` and `posthog-node`. Leave `POSTHOG_PROJECT_TOKEN` unset to disable analytics completely.
+When `POSTHOG_KEY` (or its alias `POSTHOG_PROJECT_TOKEN`) is set, the server instruments MCP sessions with `@posthog/mcp` and `posthog-node`. Leave both unset to disable analytics completely.
 
-- `POSTHOG_PROJECT_TOKEN` — PostHog project token (required to enable analytics; keep out of git).
+- `POSTHOG_KEY` — PostHog project token (primary secret name matching `presscart-app` Cloudflare Workers; required to enable analytics; keep out of git).
+- `POSTHOG_PROJECT_TOKEN` — Supported alias for `POSTHOG_KEY` (used when `POSTHOG_KEY` is unset or blank).
 - `POSTHOG_HOST` — Optional PostHog ingest host URL (defaults to `https://us.i.posthog.com`).
 - `POSTHOG_MCP_SERVER_BUILD` — Optional build identifier (such as a Git SHA or container image digest), recorded as `$mcp_server_build`.
 
@@ -251,10 +252,10 @@ Captured events, attribution, and redaction:
 - OAuth sessions identify by Supabase `sub` with `name`, `email`, and `auth_mode: "oauth"` (and attach `$groups.team` when `team_id` is passed). Legacy direct API-token sessions identify as `team:<team_id>` with `$groups.team` and `auth_mode: "api_token"`. Unauthenticated requests stay anonymous and personless.
 - Before sending to PostHog, `beforeSend` strips `content_base64` (including nested `document.content_base64` and `files[].content_base64`), `google_doc_url`, `brief_google_doc_url`, `draft_google_doc_url`, and sensitive fields (`sanitizeSensitiveFields`: secrets, Stripe/payment identifiers, checkout links, customer/invoice/email fields) from `$mcp_parameters` and (on `/mcp`) `$mcp_response`. On directory routes, `$mcp_response` is removed entirely.
 
-On Cloudflare Workers, configure the project token as a Worker secret:
+On Cloudflare Workers, configure the project token as a Worker secret (matching `presscart-app`; `POSTHOG_PROJECT_TOKEN` is also supported as an alias):
 
 ```bash
-npx -y wrangler@4.163.0 secret put POSTHOG_PROJECT_TOKEN
+npx -y wrangler@4.163.0 secret put POSTHOG_KEY
 ```
 
 ## Hosted deployment shape
@@ -327,7 +328,7 @@ npx -y wrangler@4.163.0 containers list                                     # th
 curl -s -o /dev/null -w '%{http_code}\n' https://mcp.presscart.com/health
 ```
 
-`MCP_INTERNAL_AUTH_TOKEN` and (when analytics is enabled) `POSTHOG_PROJECT_TOKEN` are Worker secrets. Deploys keep them, so only set them on purpose with `npx -y wrangler@4.163.0 secret put MCP_INTERNAL_AUTH_TOKEN` or `npx -y wrangler@4.163.0 secret put POSTHOG_PROJECT_TOKEN` (this deploys a new version right away). Vars in the config replace the deployed vars on every deploy.
+`MCP_INTERNAL_AUTH_TOKEN` and (when analytics is enabled) `POSTHOG_KEY` (matching `presscart-app`; `POSTHOG_PROJECT_TOKEN` is also supported as an alias) are Worker secrets. Deploys keep them, so only set them on purpose with `npx -y wrangler@4.163.0 secret put MCP_INTERNAL_AUTH_TOKEN` or `npx -y wrangler@4.163.0 secret put POSTHOG_KEY` (this deploys a new version right away). Vars in the config replace the deployed vars on every deploy.
 
 `wrangler rollback` only moves the Worker back. The container application keeps the newest image, so a broken server stays broken. To roll back the server, deploy the previous release again, either from its tag or with `image` pinned to its registry digest (`containers info <id>` shows the current one):
 

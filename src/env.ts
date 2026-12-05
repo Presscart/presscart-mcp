@@ -12,6 +12,17 @@ export const optionalTrimmedEnvSchema = z.preprocess(
   z.string().min(1).optional(),
 );
 
+// Accepts POSTHOG_KEY (matching presscart-app Cloudflare Workers) with POSTHOG_PROJECT_TOKEN as an alias.
+export function resolvePostHogProjectToken(source: {
+  POSTHOG_KEY?: string;
+  POSTHOG_PROJECT_TOKEN?: string;
+}): string | undefined {
+  return (
+    optionalTrimmedEnvSchema.parse(source.POSTHOG_KEY) ??
+    optionalTrimmedEnvSchema.parse(source.POSTHOG_PROJECT_TOKEN)
+  );
+}
+
 export const optionalTrimmedUrlEnvSchema = z.preprocess(
   value => (typeof value === 'string' ? value.trim() || undefined : value),
   z
@@ -75,7 +86,7 @@ export const env = envSchema.parse({
   PRESSCART_API_TIMEOUT_MS: process.env.PRESSCART_API_TIMEOUT_MS,
   MCP_DIRECTORY_PROFILES: process.env.MCP_DIRECTORY_PROFILES,
   OPENAI_APPS_CHALLENGE_TOKEN: process.env.OPENAI_APPS_CHALLENGE_TOKEN,
-  POSTHOG_PROJECT_TOKEN: process.env.POSTHOG_PROJECT_TOKEN,
+  POSTHOG_PROJECT_TOKEN: resolvePostHogProjectToken(process.env),
   POSTHOG_HOST: process.env.POSTHOG_HOST,
   POSTHOG_MCP_SERVER_BUILD: process.env.POSTHOG_MCP_SERVER_BUILD,
 });
