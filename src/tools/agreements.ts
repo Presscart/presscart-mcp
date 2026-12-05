@@ -15,7 +15,7 @@ import { readOnlyTool } from './metadata.js';
 
 const PUBLISHER_AGREEMENT_KEY = 'publisher_agreement';
 const ISO_8601_TIMESTAMP_PATTERN =
-  /^(\d{4})-(\d{2})-(\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:(Z)|([+-])(\d{2})(?::?(\d{2}))?)?)?$/i;
 
 type TeamSignatureRead = { checked: boolean; signedAt: string | null };
 
@@ -116,5 +116,25 @@ function isValidIsoTimestamp(value: string): boolean {
     return false;
   }
 
-  return !Number.isNaN(Date.parse(value));
+  const offsetSign = match[9];
+  if (offsetSign !== undefined) {
+    const offsetHours = Number(match[10]);
+    const offsetMinutes = match[11] === undefined ? 0 : Number(match[11]);
+    if (offsetHours > 23 || offsetMinutes > 59) return false;
+  }
+
+  let normalized = value;
+  if (match[4] !== undefined) {
+    const secondsPart =
+      match[6] === undefined ? '' : `:${match[6]}${match[7] === undefined ? '' : `.${match[7]}`}`;
+    const tzPart =
+      match[8] !== undefined
+        ? 'Z'
+        : offsetSign !== undefined
+          ? `${offsetSign}${match[10]}:${match[11] ?? '00'}`
+          : '';
+    normalized = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}${secondsPart}${tzPart}`;
+  }
+
+  return !Number.isNaN(Date.parse(normalized));
 }

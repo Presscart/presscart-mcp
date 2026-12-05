@@ -131,16 +131,22 @@ test('update_comment and archive_comment validate and percent-encode comment_id'
         assert.equal(schema.safeParse(payload).success, false, `${toolName} schema should reject ${JSON.stringify(badId)}`);
         await assert.rejects(() => tool.handler(payload, mcpExtra()), /Invalid comment_id/);
       }
+
+      const loneSurrogatePayload =
+        toolName === 'update_comment'
+          ? { article_id: articleId, comment_id: 'bad\uD800id', comment_text: 'hi' }
+          : { article_id: articleId, comment_id: 'bad\uD800id' };
+      await assert.rejects(() => tool.handler(loneSurrogatePayload, mcpExtra()), /Invalid comment_id/);
     }
 
     assert.equal(calls.length, 0);
 
     await tools.get('update_comment')?.handler(
-      { article_id: articleId, comment_id: 'comment:1', comment_text: 'Updated' },
+      { article_id: articleId, comment_id: '  comment:1  ', comment_text: 'Updated' },
       mcpExtra()
     );
     await tools.get('archive_comment')?.handler(
-      { article_id: articleId, comment_id: 'comment:1' },
+      { article_id: articleId, comment_id: '  comment:1  ' },
       mcpExtra()
     );
 

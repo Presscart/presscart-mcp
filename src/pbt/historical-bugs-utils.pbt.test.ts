@@ -1146,30 +1146,13 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
         assert.equal(decodeURIComponent(campParts[3]), profileId);
         assert.equal(decodeURIComponent(campParts[5]), campaignId);
         assert.equal(decodeURIComponent(campParts[7]), articleId);
-
-        const preEncodedUrl = new URL(
-          buildCampaignArticlePageUrl({
-            teamSlug: encodeURIComponent(teamSlug),
-            profileId: encodeURIComponent(profileId),
-            campaignId: encodeURIComponent(campaignId),
-            articleId: encodeURIComponent(articleId),
-          }),
-        );
-        assert.equal(preEncodedUrl.origin, appOrigin);
-        assert.equal(preEncodedUrl.search, '');
-        assert.equal(preEncodedUrl.hash, '');
-        const preEncodedParts = preEncodedUrl.pathname.split('/');
-        assert.equal(preEncodedParts.length, 8);
-        assert.equal(decodeURIComponent(preEncodedParts[1]), teamSlug);
-        assert.equal(decodeURIComponent(preEncodedParts[3]), profileId);
-        assert.equal(decodeURIComponent(preEncodedParts[5]), campaignId);
-        assert.equal(decodeURIComponent(preEncodedParts[7]), articleId);
       },
     ),
     { numRuns: 100 },
   );
 
-  // Property B (rejected segments): dot-only, encoded dots, and lone surrogates must always throw.
+  // Property B (rejected segments): empty, dot-only, and lone surrogates must always throw;
+  // percent-encoded dot inputs are safely single-encoded (% -> %25) without path traversal.
   const dotOnlyArb = fc.oneof(
     fc.constant(''),
     fc.integer({ min: 1, max: 6 }).map(count => '.'.repeat(count)),
@@ -1192,6 +1175,12 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
     'campaignId',
     'articleId',
   );
+  const campaignPositionIndex: Record<'teamSlug' | 'profileId' | 'campaignId' | 'articleId', number> = {
+    teamSlug: 1,
+    profileId: 3,
+    campaignId: 5,
+    articleId: 7,
+  };
 
   fc.assert(
     fc.property(rejectedRawSegmentArb, campaignPositionArb, (badSegment, position) => {
@@ -1211,7 +1200,7 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
 
   fc.assert(
     fc.property(encodedDotSegmentArb, campaignPositionArb, (encodedDot, position) => {
-      assert.throws(() =>
+      const built = new URL(
         buildCampaignArticlePageUrl({
           teamSlug: 'acme',
           profileId: 'p1',
@@ -1220,6 +1209,17 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
           [position]: encodedDot,
         }),
       );
+      assert.equal(built.origin, appOrigin);
+      assert.equal(built.search, '');
+      assert.equal(built.hash, '');
+      const parts = built.pathname.split('/');
+      assert.equal(parts.length, 8);
+      assert.equal(parts.includes('..'), false);
+      assert.equal(parts.includes('.'), false);
+      const part = parts[campaignPositionIndex[position]];
+      assert.equal(part, encodeURIComponent(encodedDot));
+      assert.equal(part.includes('%25'), true);
+      assert.equal(decodeURIComponent(part), encodedDot);
     }),
     { numRuns: 60 },
   );
@@ -1236,7 +1236,7 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
     );
   }
   for (const encodedDot of ['%2e', '%2e%2e', '%2E%2E']) {
-    assert.throws(() =>
+    const built = new URL(
       buildCampaignArticlePageUrl({
         teamSlug: 'acme',
         profileId: 'p1',
@@ -1244,6 +1244,16 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
         articleId: encodedDot,
       }),
     );
+    assert.equal(built.origin, appOrigin);
+    assert.equal(built.search, '');
+    assert.equal(built.hash, '');
+    const parts = built.pathname.split('/');
+    assert.equal(parts.length, 8);
+    assert.equal(parts.includes('..'), false);
+    assert.equal(parts.includes('.'), false);
+    assert.equal(parts[7], encodeURIComponent(encodedDot));
+    assert.equal(parts[7].includes('%25'), true);
+    assert.equal(decodeURIComponent(parts[7]), encodedDot);
   }
 });
 

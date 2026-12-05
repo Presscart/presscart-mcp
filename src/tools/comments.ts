@@ -8,6 +8,7 @@ import {
 } from '../utils/tool-context.js';
 import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
 import { jsonResult } from '../utils/tool-result.js';
+import { encodePathSegment } from '../utils/url-segments.js';
 import { additiveWriteTool, readOnlyTool, replaceTool, updateTool } from './metadata.js';
 import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
 
@@ -272,20 +273,11 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
 }
 
 function encodeCommentIdSegment(commentId: string): string {
-  const trimmed = commentId.trim();
-  if (
-    trimmed.length === 0 ||
-    !COMMENT_ID_PATTERN.test(trimmed) ||
-    /^\.+$/.test(trimmed)
-  ) {
+  if (!COMMENT_ID_PATTERN.test(commentId.trim())) {
     throw new Error('Invalid comment_id.');
   }
 
-  try {
-    return encodeURIComponent(trimmed);
-  } catch {
-    throw new Error('Invalid comment_id.');
-  }
+  return encodePathSegment(commentId, 'comment_id', { trim: true });
 }
 
 function commentRoute(path = '') {

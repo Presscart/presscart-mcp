@@ -1,4 +1,4 @@
-import { buildCampaignArticlePageUrl } from '../utils/article-urls.js';
+import { buildCampaignArticlePageUrl, parseSafeHttpUrl } from '../utils/article-urls.js';
 import type { AuthInfoLike } from '../utils/tool-context.js';
 import type {
   GetCampaignArticleStatusResult,
@@ -32,7 +32,6 @@ export type CampaignArticleUrlContext = {
 };
 
 const DIRECTORY_RECORDS_CAP = 25;
-const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 
 // accountName comes from Presscart (fetchAccountName); token claims are the fallback.
 export function buildOAuthUserResult(
@@ -313,15 +312,12 @@ function readOptionalRecords(
 
 function buildArticlePageUrl(context: CampaignArticleUrlContext, articleId: string | null) {
   if (context.profileId === undefined || articleId === null) return null;
-  const segments = [context.teamSlug, context.profileId, context.campaignId, articleId] as const;
-  // encodeURIComponent leaves dots intact and new URL() collapses '.'/'..' segments.
-  if (segments.some(segment => /^\.*$/.test(segment))) return null;
   try {
     return buildCampaignArticlePageUrl({
-      teamSlug: encodeURIComponent(context.teamSlug),
-      profileId: encodeURIComponent(context.profileId),
-      campaignId: encodeURIComponent(context.campaignId),
-      articleId: encodeURIComponent(articleId),
+      teamSlug: context.teamSlug,
+      profileId: context.profileId,
+      campaignId: context.campaignId,
+      articleId,
     });
   } catch {
     return null;
@@ -342,17 +338,7 @@ function readTrimmedNonEmptyString(owner: ApiRecord | undefined, key: string) {
 // control characters or embedded credentials, so javascript:, data:, or hostile values never
 // reach an MCP client.
 function readHttpUrl(owner: ApiRecord | undefined, key: string) {
-  const raw = readString(owner, key);
-  if (raw === null || CONTROL_CHAR_PATTERN.test(raw)) return null;
-  const value = raw.trim();
-  if (value === '' || !/^https?:\/\//i.test(value)) return null;
-  try {
-    const parsed = new URL(value);
-    if (parsed.username !== '' || parsed.password !== '') return null;
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? value : null;
-  } catch {
-    return null;
-  }
+  return parseSafeHttpUrl(owner?.[key]);
 }
 
 function readNumber(owner: ApiRecord | undefined, key: string) {

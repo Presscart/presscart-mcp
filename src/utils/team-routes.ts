@@ -1,20 +1,9 @@
-function encodeTeamSlug(teamSlug: string): string {
-  const trimmed = teamSlug.trim();
-  if (trimmed.length === 0 || /^\.+$/.test(trimmed)) {
-    throw new Error('Invalid team slug.');
-  }
-
-  try {
-    return encodeURIComponent(teamSlug);
-  } catch {
-    throw new Error('Invalid team slug.');
-  }
-}
+import { encodePathSegment } from './url-segments.js';
 
 export function teamRoute(teamSlug: string, path = '') {
-  return `/teams/${encodeTeamSlug(teamSlug)}${path}`;
+  return `/teams/${encodePathSegment(teamSlug, 'team slug', { trim: true })}${path}`;
 }
 
 export function teamBySlugRoute(teamSlug: string) {
-  return `/teams/slug/${encodeTeamSlug(teamSlug)}`;
+  return `/teams/slug/${encodePathSegment(teamSlug, 'team slug', { trim: true })}`;
 }

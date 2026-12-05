@@ -471,9 +471,36 @@ test('PBT [767e333, 93ba24f, f91d094, f2af904] campaigns.ts: collectPendingBaseO
 // ============================================================================
 
 test('PBT [c5f11a5] agreements.ts: click-through 1-call fast path, valid ISO date vs non-date agreement_signed_at, PresscartApiError -> incomplete, zero signer PII leak', async () => {
-  const validIsoDateArb = fc
-    .integer({ min: 1_577_836_800_000, max: 1_893_456_000_000 })
-    .map(ms => new Date(ms).toISOString());
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const validPostgresTimestamptzArb = fc
+    .tuple(
+      fc.integer({ min: 1_577_836_800_000, max: 1_893_456_000_000 }),
+      fc.constantFrom(' ', 'T'),
+      fc.option(fc.integer({ min: 0, max: 999_999 }).map(n => `.${String(n).padStart(6, '0')}`), {
+        nil: '',
+      }),
+      fc.oneof(
+        fc
+          .tuple(fc.constantFrom('+', '-'), fc.integer({ min: 0, max: 23 }))
+          .map(([sign, hh]) => `${sign}${pad2(hh)}`),
+        fc
+          .tuple(
+            fc.constantFrom('+', '-'),
+            fc.integer({ min: 0, max: 23 }),
+            fc.constantFrom(':', ''),
+            fc.integer({ min: 0, max: 59 }),
+          )
+          .map(([sign, hh, colon, mm]) => `${sign}${pad2(hh)}${colon}${pad2(mm)}`),
+      ),
+    )
+    .map(([ms, sep, frac, offset]) => {
+      const iso = new Date(ms).toISOString();
+      return `${iso.slice(0, 10)}${sep}${iso.slice(11, 19)}${frac}${offset}`;
+    });
+  const validIsoDateArb = fc.oneof(
+    fc.integer({ min: 1_577_836_800_000, max: 1_893_456_000_000 }).map(ms => new Date(ms).toISOString()),
+    validPostgresTimestamptzArb,
+  );
   const nonDateSignedAtArb = fc.oneof(
     fc.constantFrom(
       '',
@@ -486,8 +513,13 @@ test('PBT [c5f11a5] agreements.ts: click-through 1-call fast path, valid ISO dat
       'not signed 1',
       'signed maybe 2026',
       '2026-02-31T00:00:00Z',
+      '2025-02-29',
       '2026-02-29',
       '2026-04-31T00:00:00Z',
+      '2026-04-15 14:30:00+25',
+      '2026-04-15 14:30:00-24',
+      '2026-04-15 14:30:00+12:99',
+      '2026-04-15 14:30:00+1260',
       null,
       undefined,
     ),
@@ -586,11 +618,20 @@ test('PBT [c5f11a5] agreements.ts: click-through 1-call fast path, valid ISO dat
     { numRuns: 30 },
   );
 
-  // Explicit deterministic checks for impossible calendar dates vs valid leap day
+  // Explicit deterministic checks for impossible calendar dates, invalid offsets, valid leap days, and Postgres timestamptz
   for (const [value, accepted] of [
     ['2026-02-31T00:00:00Z', false],
+    ['2025-02-29', false],
     ['2026-02-29', false],
+    ['2026-04-15 14:30:00+25', false],
+    ['2026-04-15 14:30:00-24', false],
+    ['2026-04-15 14:30:00+12:99', false],
+    ['2026-04-15 14:30:00+1260', false],
+    ['2024-02-29', true],
     ['2024-02-29T00:00:00Z', true],
+    ['2026-04-15 14:30:00+00', true],
+    ['2026-04-15 14:30:00.123456+00', true],
+    ['2026-04-15 14:30:00-05', true],
   ] as const) {
     const outcome = await callMcpTool(
       'get_publisher_agreement_status',

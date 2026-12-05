@@ -1,4 +1,5 @@
 import { env } from '../env.js';
+import { encodePathSegment } from './url-segments.js';
 
 const OMITTED_ARTICLE_URL_FIELDS = new Set([
   'brief_google_doc_url',
@@ -6,10 +7,9 @@ const OMITTED_ARTICLE_URL_FIELDS = new Set([
   'google_doc_url',
 ]);
 
-const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+export const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const HTTP_URL_PREFIX_PATTERN = /^https?:\/\//i;
 const SAFE_UNRESERVED_SEGMENT = /^[A-Za-z0-9_~-]+$/;
-const ENCODED_SEGMENT_PATTERN = /^(?:[A-Za-z0-9\-_.!~*'()]|%[0-9A-Fa-f]{2})+$/;
 const GOOGLE_DOC_URL_LIKE_PATTERN = /^(?:https?:\/\/|\/\/|docs\.google\.com(?:\/|\?|#|$))/i;
 
 type CachedAppUrl = {
@@ -82,7 +82,7 @@ export function buildPublisherArticlePageUrl(articleId: string) {
     return `${resolved.origin}/publisher/articles/${articleId}`;
   }
 
-  const encodedArticleId = encodeRawUrlSegment(articleId, 'article_id');
+  const encodedArticleId = encodePathSegment(articleId, 'article_id path segment');
   const baseUrl = resolved.baseUrl;
   const built = new URL(`/publisher/articles/${encodedArticleId}`, baseUrl);
   if (
@@ -126,10 +126,10 @@ export function buildCampaignArticlePageUrl(params: {
     }
   }
 
-  const teamSlug = encodeCampaignUrlSegment(params.teamSlug, 'team_slug');
-  const profileId = encodeCampaignUrlSegment(params.profileId, 'profile_id');
-  const campaignId = encodeCampaignUrlSegment(params.campaignId, 'campaign_id');
-  const articleId = encodeCampaignUrlSegment(params.articleId, 'article_id');
+  const teamSlug = encodePathSegment(params.teamSlug, 'team_slug path segment');
+  const profileId = encodePathSegment(params.profileId, 'profile_id path segment');
+  const campaignId = encodePathSegment(params.campaignId, 'campaign_id path segment');
+  const articleId = encodePathSegment(params.articleId, 'article_id path segment');
   const baseUrl = resolved.baseUrl;
   const built = new URL(
     `/${teamSlug}/profiles/${profileId}/campaigns/${campaignId}/articles/${articleId}`,
@@ -146,11 +146,10 @@ export function buildCampaignArticlePageUrl(params: {
   return built.toString();
 }
 
-export function getArticleLiveUrl(article: Record<string, unknown>) {
-  const liveUrl = article.live_url;
-  if (typeof liveUrl !== 'string' || CONTROL_CHAR_PATTERN.test(liveUrl)) return null;
+export function parseSafeHttpUrl(value: unknown): string | null {
+  if (typeof value !== 'string' || CONTROL_CHAR_PATTERN.test(value)) return null;
 
-  const trimmed = liveUrl.trim();
+  const trimmed = value.trim();
   if (!trimmed || !HTTP_URL_PREFIX_PATTERN.test(trimmed)) return null;
 
   try {
@@ -161,6 +160,10 @@ export function getArticleLiveUrl(article: Record<string, unknown>) {
   } catch {
     return null;
   }
+}
+
+export function getArticleLiveUrl(article: Record<string, unknown>) {
+  return parseSafeHttpUrl(article.live_url);
 }
 
 export function omitInternalArticleUrls(article: Record<string, unknown>) {
@@ -184,46 +187,4 @@ export function omitInternalArticleUrls(article: Record<string, unknown>) {
 
 export function getPresscartAppUrl() {
   return resolveAppUrl().appUrl;
-}
-
-function encodeRawUrlSegment(segment: string, label: string): string {
-  if (segment.length === 0 || /^\.+$/.test(segment)) {
-    throw new Error(`Invalid ${label} path segment.`);
-  }
-
-  try {
-    return encodeURIComponent(segment);
-  } catch {
-    throw new Error(`Invalid ${label} path segment.`);
-  }
-}
-
-function encodeCampaignUrlSegment(segment: string, label: string): string {
-  if (segment.length === 0 || /^\.+$/.test(segment)) {
-    throw new Error(`Invalid ${label} path segment.`);
-  }
-
-  // Preserve already-encoded segments from callers like directory/results.ts while
-  // still encoding raw inputs and rejecting encoded dot-only traversal segments (%2e%2e).
-  if (ENCODED_SEGMENT_PATTERN.test(segment)) {
-    let decoded: string | null = null;
-    try {
-      decoded = decodeURIComponent(segment);
-    } catch {
-      decoded = null;
-    }
-
-    if (decoded !== null) {
-      if (decoded.length === 0 || /^\.+$/.test(decoded)) {
-        throw new Error(`Invalid ${label} path segment.`);
-      }
-      return segment;
-    }
-  }
-
-  try {
-    return encodeURIComponent(segment);
-  } catch {
-    throw new Error(`Invalid ${label} path segment.`);
-  }
 }

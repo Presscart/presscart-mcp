@@ -508,13 +508,14 @@ function articleUrlWithId(articleId: string, profileId: string = ids.profileId, 
 
 test('list_campaign_articles keeps hostile article ids inside the article path', () => {
   const prefix = `/${ids.teamSlug}/profiles/${ids.profileId}/campaigns/${ids.campaignId}/articles/`;
-  for (const id of ['../settings', 'a/b', 'a?x=1#h']) {
+  for (const id of ['../settings', 'a/b', 'a?x=1#h', '%2e%2e']) {
     const url = articleUrlWithId(id);
     assert.ok(url, id);
     const parsed = new URL(url);
     assert.equal(parsed.origin, 'https://app.presscart.test');
     assert.ok(parsed.pathname.startsWith(prefix), parsed.pathname);
     assert.ok(parsed.pathname.endsWith(encodeURIComponent(id)), parsed.pathname);
+    assert.equal(parsed.pathname.split('/').length, 8);
     assert.equal(parsed.search, '');
     assert.equal(parsed.hash, '');
   }

@@ -7,8 +7,10 @@ delete process.env.PRESSCART_APP_URL;
 const {
   buildCampaignArticlePageUrl,
   buildPublisherArticlePageUrl,
+  CONTROL_CHAR_PATTERN,
   getArticleLiveUrl,
   omitInternalArticleUrls,
+  parseSafeHttpUrl,
 } = await import('./article-urls.js');
 const { jsonResult } = await import('./tool-result.js');
 
@@ -27,8 +29,18 @@ test('buildPublisherArticlePageUrl encodes hostile segments and stays on the app
   }
 });
 
-test('buildCampaignArticlePageUrl encodes raw hostile segments and avoids double-encoding pre-encoded inputs', () => {
-  for (const hostile of ['/evil.com', '//evil.com', '\\evil.com', '../settings', 'a?x=1#h']) {
+test('buildCampaignArticlePageUrl encodes raw hostile segments once and stays on the app origin', () => {
+  for (const hostile of [
+    '/evil.com',
+    '//evil.com',
+    '\\evil.com',
+    '../settings',
+    'a?x=1#h',
+    '%2e',
+    '%2e%2e',
+    '%2E%2E',
+    '.%2e',
+  ]) {
     const built = buildCampaignArticlePageUrl({
       teamSlug: hostile,
       profileId: 'profile-1',
@@ -41,20 +53,20 @@ test('buildCampaignArticlePageUrl encodes raw hostile segments and avoids double
     assert.equal(parsed.hash, '');
     assert.equal(parsed.pathname.split('/').length, 8);
     assert.equal(parsed.pathname.split('/')[1], encodeURIComponent(hostile));
+    assert.equal(decodeURIComponent(parsed.pathname.split('/')[1]), hostile);
   }
 
-  // Pre-encoded segments (such as from directory/results.ts) are preserved without double-encoding.
-  const preEncoded = buildCampaignArticlePageUrl({
-    teamSlug: encodeURIComponent("o'neil.co:team@café"),
+  const unicodeAndPunctuation = buildCampaignArticlePageUrl({
+    teamSlug: "o'neil.co:team@café",
     profileId: 'profile-1',
     campaignId: 'campaign-1',
-    articleId: encodeURIComponent('../settings'),
+    articleId: '../settings',
   });
-  const parsedPreEncoded = new URL(preEncoded);
-  assert.equal(parsedPreEncoded.pathname.split('/')[1], "o'neil.co%3Ateam%40caf%C3%A9");
-  assert.equal(parsedPreEncoded.pathname.split('/')[7], '..%2Fsettings');
+  const parsedUnicode = new URL(unicodeAndPunctuation);
+  assert.equal(parsedUnicode.pathname.split('/')[1], "o'neil.co%3Ateam%40caf%C3%A9");
+  assert.equal(parsedUnicode.pathname.split('/')[7], '..%2Fsettings');
 
-  for (const invalid of ['', '.', '..', '...', '%2e', '%2E%2E', '.%2e', '\uD800']) {
+  for (const invalid of ['', '.', '..', '...', '\uD800']) {
     assert.throws(
       () =>
         buildCampaignArticlePageUrl({
@@ -68,7 +80,13 @@ test('buildCampaignArticlePageUrl encodes raw hostile segments and avoids double
   }
 });
 
-test('getArticleLiveUrl returns only clean http(s) URLs without userinfo or control chars', () => {
+test('parseSafeHttpUrl and getArticleLiveUrl return only clean http(s) URLs without userinfo or control chars', () => {
+  assert.equal(CONTROL_CHAR_PATTERN.test('abc\u0000def'), true);
+  assert.equal(CONTROL_CHAR_PATTERN.test('https://publisher.example/story'), false);
+  assert.equal(
+    parseSafeHttpUrl('https://publisher.example/story?a=1'),
+    'https://publisher.example/story?a=1'
+  );
   assert.equal(
     getArticleLiveUrl({ live_url: 'https://publisher.example/story?a=1' }),
     'https://publisher.example/story?a=1'
@@ -94,6 +112,7 @@ test('getArticleLiveUrl returns only clean http(s) URLs without userinfo or cont
     null,
     42,
   ]) {
+    assert.equal(parseSafeHttpUrl(unsafe), null, `parseSafeHttpUrl should reject ${String(unsafe)}`);
     assert.equal(getArticleLiveUrl({ live_url: unsafe }), null, `should reject ${String(unsafe)}`);
   }
 });

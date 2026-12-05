@@ -385,8 +385,13 @@ for (const [label, value] of [
   ['numeric string 0', '0'],
   ['numeric string 1', '1'],
   ['impossible date 2026-02-31', '2026-02-31T00:00:00Z'],
-  ['non-leap Feb 29', '2026-02-29'],
+  ['non-leap Feb 29 (2025)', '2025-02-29'],
+  ['non-leap Feb 29 (2026)', '2026-02-29'],
   ['impossible date 2026-04-31', '2026-04-31T00:00:00Z'],
+  ['out-of-range 2-digit offset +25', '2026-04-15 14:30:00+25'],
+  ['out-of-range 2-digit offset -24', '2026-04-15 14:30:00-24'],
+  ['out-of-range offset minutes +12:99', '2026-04-15 14:30:00+12:99'],
+  ['out-of-range compact offset minutes +1260', '2026-04-15 14:30:00+1260'],
   ['false', false],
   ['an object', { at: '2026-09-15' }],
   ['null', null],
@@ -411,22 +416,32 @@ for (const [label, value] of [
   });
 }
 
-test('get_publisher_agreement_status accepts a valid leap-day agreement_signed_at timestamp', async () => {
-  const { result } = await callTool(
-    'get_publisher_agreement_status',
-    { team_id: TEAM_ID },
-    call =>
-      call.url.pathname === `/teams/${TEAM_ID}`
-        ? jsonResponse({ id: TEAM_ID, agreement_signed_at: '2024-02-29T00:00:00Z' })
-        : jsonResponse(unsignedAgreement)
-  );
+for (const [label, timestamp] of [
+  ['valid leap-day ISO timestamp', '2024-02-29T00:00:00Z'],
+  ['valid leap-day date-only string', '2024-02-29'],
+  ['PostgreSQL timestamptz with +00 offset', '2026-04-15 14:30:00+00'],
+  ['PostgreSQL timestamptz with microseconds and +00 offset', '2026-04-15 14:30:00.123456+00'],
+  ['PostgreSQL timestamptz with negative 2-digit offset', '2026-04-15 14:30:00-05'],
+  ['ISO timestamp with 2-digit offset', '2026-04-15T14:30:00+05'],
+  ['PostgreSQL timestamptz with compact 4-digit offset', '2026-04-15 14:30:00+0530'],
+] as const) {
+  test(`get_publisher_agreement_status accepts a ${label} agreement_signed_at`, async () => {
+    const { result } = await callTool(
+      'get_publisher_agreement_status',
+      { team_id: TEAM_ID },
+      call =>
+        call.url.pathname === `/teams/${TEAM_ID}`
+          ? jsonResponse({ id: TEAM_ID, agreement_signed_at: timestamp })
+          : jsonResponse(unsignedAgreement)
+    );
 
-  assert.notEqual(result.isError, true);
-  assert.equal(result.structuredContent?.is_accepted, true);
-  assert.equal(result.structuredContent?.signed_at, '2024-02-29T00:00:00Z');
-  assert.equal(result.structuredContent?.signed_via, 'recorded_by_presscart');
-  assert.equal(result.structuredContent?.signature_check, 'complete');
-});
+    assert.notEqual(result.isError, true);
+    assert.equal(result.structuredContent?.is_accepted, true);
+    assert.equal(result.structuredContent?.signed_at, timestamp);
+    assert.equal(result.structuredContent?.signed_via, 'recorded_by_presscart');
+    assert.equal(result.structuredContent?.signature_check, 'complete');
+  });
+}
 
 for (const status of [403, 500]) {
   test(`get_publisher_agreement_status does not call the team unsigned when the team read returns ${status}`, async () => {

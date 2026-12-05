@@ -186,7 +186,9 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
         profile_id: z
           .string()
           .uuid()
-          .describe('Accepted for compatibility and not used: the API takes the profile from the order.'),
+          .describe(
+            'The upload API takes the profile from the order; profile_id is used only as a fallback for article_page_url links if the order payload omits profile_id.'
+          ),
         order_id: z.string().uuid(),
         campaign_id: z.string().uuid().optional(),
         campaign_name: z.string().trim().min(1).optional(),
@@ -239,11 +241,15 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
       }
 
       const [campaignId] = parsed.data.campaign_ids;
+      const orderProfileId =
+        typeof order?.profile_id === 'string' && order.profile_id.trim().length > 0
+          ? order.profile_id.trim()
+          : undefined;
       const articleQueue = await readCampaignArticleQueue(api, input.team_slug, campaignId);
       return jsonResult(
         buildAddOrderItemsToCampaignResult({ campaign_id: campaignId }, articleQueue, {
           teamSlug: input.team_slug,
-          profileId: input.profile_id,
+          profileId: orderProfileId ?? input.profile_id,
           campaignId,
         })
       );
@@ -284,6 +290,7 @@ type AddedCampaign = {
 
 const orderLineItemsResponseSchema = z
   .object({
+    profile_id: z.string().nullable().optional(),
     line_items: z
       .array(
         z
