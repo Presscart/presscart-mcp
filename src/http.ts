@@ -1,3 +1,4 @@
+import { createPostHogMcpClient } from './analytics.js';
 import { parseEnabledDirectoryProfiles } from './directory/policy.js';
 import { env } from './env.js';
 import { createHttpApp, type HttpAppOAuthConfig } from './http-app.js';
@@ -7,19 +8,28 @@ import {
   validateUpstreamIssuer,
 } from './oauth-protocol.js';
 import { SupabaseOAuthVerifier } from './supabase-oauth.js';
+import { formatHostForOrigin, isLoopbackHostname } from './utils/network.js';
 
 const SESSION_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
+const SHUTDOWN_TIMEOUT_MS = 10_000;
 const KNOWN_REMOTE_MCP_CLIENT_ORIGINS = ['https://claude.ai', 'https://claude.com'];
 
 const mcpServerUrl = resolveMcpServerUrl();
 const directoryProfiles = parseEnabledDirectoryProfiles(env.MCP_DIRECTORY_PROFILES);
 const oauthConfig = resolveOAuthRuntimeConfig();
 const allowedOrigins = resolveAllowedOrigins(mcpServerUrl);
+const analytics = env.POSTHOG_PROJECT_TOKEN
+  ? createPostHogMcpClient({
+      apiKey: env.POSTHOG_PROJECT_TOKEN,
+      host: env.POSTHOG_HOST,
+      serverBuild: env.POSTHOG_MCP_SERVER_BUILD,
+    })
+  : undefined;
 
 const httpApp = createHttpApp({
   host: env.MCP_HOST,
   mcpServerUrl,
-  allowedHosts: env.MCP_ALLOWED_HOSTS ? resolveAllowedHostnames(mcpServerUrl) : undefined,
+  allowedHosts: resolveAllowedHostnames(mcpServerUrl),
   allowedOrigins,
   sessionIdleTtlMs: env.MCP_SESSION_IDLE_TTL_MS,
   presscartApiUrl: env.PRESSCART_API_URL,
@@ -27,6 +37,7 @@ const httpApp = createHttpApp({
   directoryProfiles,
   oauth: oauthConfig,
   openaiAppsChallengeToken: env.OPENAI_APPS_CHALLENGE_TOKEN,
+  analytics,
 });
 
 const cleanupTimer = setInterval(() => httpApp.cleanupExpiredState(), SESSION_CLEANUP_INTERVAL_MS);
@@ -39,18 +50,41 @@ const server = httpApp.app.listen(env.MCP_PORT, env.MCP_HOST, error => {
     process.exit(1);
   }
   console.info(`Presscart MCP server listening on http://${env.MCP_HOST}:${env.MCP_PORT}/mcp`);
+  if (analytics) {
+    console.info('PostHog MCP analytics enabled.');
+  }
   for (const profile of directoryProfiles) {
     console.info(`Directory profile "${profile.id}" mounted at ${profile.path}`);
   }
 });
 
+let shuttingDown = false;
 process.on('SIGINT', () => void shutdown());
 process.on('SIGTERM', () => void shutdown());
 
 async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const forceExitTimer = setTimeout(() => process.exit(1), SHUTDOWN_TIMEOUT_MS);
+  forceExitTimer.unref();
+  httpApp.stopAcceptingNewSessions();
+  const serverClosed = new Promise<void>(resolve => {
+    server.close(() => resolve());
+  });
   clearInterval(cleanupTimer);
   await httpApp.closeAllSessions();
-  server.close(() => process.exit(0));
+  try {
+    await analytics?.shutdown();
+  } catch (error) {
+    const reason =
+      error instanceof Error || error instanceof DOMException ? error.name : typeof error;
+    console.warn(
+      JSON.stringify({ message: 'Failed to shut down PostHog MCP analytics cleanly.', reason }),
+    );
+  }
+  await serverClosed;
+  clearTimeout(forceExitTimer);
+  process.exit(0);
 }
 
 function resolveMcpServerUrl() {
@@ -58,8 +92,9 @@ function resolveMcpServerUrl() {
 
   const host =
     env.MCP_HOST === '0.0.0.0' || env.MCP_HOST === '::' ? '127.0.0.1' : env.MCP_HOST;
-  const protocol = host === '127.0.0.1' || host === 'localhost' || host === '::1' ? 'http' : 'https';
-  return new URL(`${protocol}://${host}:${env.MCP_PORT}/mcp`);
+  const protocol = isLoopbackHostname(host) ? 'http' : 'https';
+  const urlHost = formatHostForOrigin(host);
+  return new URL(`${protocol}://${urlHost}:${env.MCP_PORT}/mcp`);
 }
 
 function resolveIssuerUrl() {
@@ -97,11 +132,12 @@ function resolveOAuthRuntimeConfig(): HttpAppOAuthConfig | undefined {
     audiences,
     translatorEnabled: env.MCP_OAUTH_TRANSLATOR_ENABLED,
     upstreamTimeoutMs: env.MCP_OAUTH_UPSTREAM_TIMEOUT_MS,
-    createVerifier: ({ resource: verifierResource, audiences: verifierAudiences }) =>
+    createVerifier: ({ resource: verifierResource, audiences: verifierAudiences, jwks }) =>
       new SupabaseOAuthVerifier({
         issuerUrl: issuer,
         audiences: verifierAudiences,
         resource: verifierResource,
+        jwks,
       }),
   };
 }
@@ -119,17 +155,39 @@ function normalizeUrlForComparison(url: URL) {
 }
 
 function resolveAllowedHostnames(serverUrl: URL) {
-  if (env.MCP_ALLOWED_HOSTS) return parseCsvList(env.MCP_ALLOWED_HOSTS);
-  return [serverUrl.hostname];
+  if (env.MCP_ALLOWED_HOSTS !== undefined) {
+    const hosts = parseCsvList(env.MCP_ALLOWED_HOSTS).map(entry => entry.toLowerCase());
+    if (hosts.length === 0) {
+      throw new Error('MCP_ALLOWED_HOSTS must contain at least one non-empty hostname.');
+    }
+    return hosts;
+  }
+  const hostname = serverUrl.hostname.toLowerCase();
+  if (isLoopbackHostname(hostname)) {
+    return [...new Set(['127.0.0.1', 'localhost', '::1', '[::1]', hostname])];
+  }
+  return [hostname];
 }
 
 function resolveAllowedOrigins(serverUrl: URL) {
-  if (env.MCP_ALLOWED_ORIGINS) return parseCsvList(env.MCP_ALLOWED_ORIGINS);
+  if (env.MCP_ALLOWED_ORIGINS !== undefined) {
+    const origins = parseCsvList(env.MCP_ALLOWED_ORIGINS);
+    if (origins.length === 0) {
+      throw new Error('MCP_ALLOWED_ORIGINS must contain at least one non-empty origin.');
+    }
+    return origins;
+  }
 
-  if (serverUrl.hostname === '127.0.0.1' || serverUrl.hostname === 'localhost' || serverUrl.hostname === '::1') {
+  const hostname = serverUrl.hostname.toLowerCase();
+  if (isLoopbackHostname(hostname)) {
+    const portSuffix = serverUrl.port ? `:${serverUrl.port}` : '';
     return [
-      `${serverUrl.protocol}//127.0.0.1:${serverUrl.port}`,
-      `${serverUrl.protocol}//localhost:${serverUrl.port}`,
+      ...new Set([
+        `${serverUrl.protocol}//127.0.0.1${portSuffix}`,
+        `${serverUrl.protocol}//localhost${portSuffix}`,
+        `${serverUrl.protocol}//[::1]${portSuffix}`,
+        serverUrl.origin,
+      ]),
     ];
   }
 

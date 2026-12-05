@@ -55,7 +55,7 @@ export function createServerCardHandler(mcpServerUrl: URL) {
   return (req: Request, res: Response) => {
     res.set({
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET',
+      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, If-None-Match',
       'Access-Control-Expose-Headers': 'ETag',
       'Cache-Control': 'public, max-age=3600',
@@ -66,10 +66,20 @@ export function createServerCardHandler(mcpServerUrl: URL) {
       return;
     }
     const ifNoneMatch = req.get('if-none-match');
-    if (ifNoneMatch && ifNoneMatch.split(',').some(tag => tag.trim() === etag || tag.trim() === '*')) {
+    if (ifNoneMatch && matchesIfNoneMatch(ifNoneMatch, etag)) {
       res.status(304).end();
       return;
     }
     res.type(SERVER_CARD_MEDIA_TYPE).send(body);
   };
+}
+
+function matchesIfNoneMatch(headerValue: string, etag: string): boolean {
+  for (const rawTag of headerValue.split(',')) {
+    const tag = rawTag.trim();
+    if (tag === '*') return true;
+    const normalized = tag.startsWith('W/') ? tag.slice(2) : tag;
+    if (normalized === etag) return true;
+  }
+  return false;
 }

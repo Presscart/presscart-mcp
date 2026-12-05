@@ -1,0 +1,161 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+process.env.PRESSCART_API_URL = 'https://api.presscart.test';
+delete process.env.PRESSCART_APP_URL;
+
+const {
+  buildCampaignArticlePageUrl,
+  buildPublisherArticlePageUrl,
+  CONTROL_CHAR_PATTERN,
+  getArticleLiveUrl,
+  omitInternalArticleUrls,
+  parseSafeHttpUrl,
+} = await import('./article-urls.js');
+const { jsonResult } = await import('./tool-result.js');
+
+test('buildPublisherArticlePageUrl encodes hostile segments and stays on the app origin', () => {
+  for (const id of ['/evil.com', '//evil.com', '\\evil.com', '../admin', 'a?x=1#h', '%2e%2e']) {
+    const built = buildPublisherArticlePageUrl(id);
+    const parsed = new URL(built);
+    assert.equal(parsed.origin, 'https://app.presscart.test');
+    assert.equal(parsed.search, '');
+    assert.equal(parsed.hash, '');
+    assert.equal(parsed.pathname, `/publisher/articles/${encodeURIComponent(id)}`);
+  }
+
+  for (const invalid of ['', '.', '..', '...', '\uD800']) {
+    assert.throws(() => buildPublisherArticlePageUrl(invalid), /Invalid article_id/);
+  }
+});
+
+test('buildCampaignArticlePageUrl encodes raw hostile segments once and stays on the app origin', () => {
+  for (const hostile of [
+    '/evil.com',
+    '//evil.com',
+    '\\evil.com',
+    '../settings',
+    'a?x=1#h',
+    '%2e',
+    '%2e%2e',
+    '%2E%2E',
+    '.%2e',
+  ]) {
+    const built = buildCampaignArticlePageUrl({
+      teamSlug: hostile,
+      profileId: 'profile-1',
+      campaignId: 'campaign-1',
+      articleId: 'article-1',
+    });
+    const parsed = new URL(built);
+    assert.equal(parsed.origin, 'https://app.presscart.test');
+    assert.equal(parsed.search, '');
+    assert.equal(parsed.hash, '');
+    assert.equal(parsed.pathname.split('/').length, 8);
+    assert.equal(parsed.pathname.split('/')[1], encodeURIComponent(hostile));
+    assert.equal(decodeURIComponent(parsed.pathname.split('/')[1]), hostile);
+  }
+
+  const unicodeAndPunctuation = buildCampaignArticlePageUrl({
+    teamSlug: "o'neil.co:team@café",
+    profileId: 'profile-1',
+    campaignId: 'campaign-1',
+    articleId: '../settings',
+  });
+  const parsedUnicode = new URL(unicodeAndPunctuation);
+  assert.equal(parsedUnicode.pathname.split('/')[1], "o'neil.co%3Ateam%40caf%C3%A9");
+  assert.equal(parsedUnicode.pathname.split('/')[7], '..%2Fsettings');
+
+  for (const invalid of ['', '.', '..', '...', '\uD800']) {
+    assert.throws(
+      () =>
+        buildCampaignArticlePageUrl({
+          teamSlug: invalid,
+          profileId: 'profile-1',
+          campaignId: 'campaign-1',
+          articleId: 'article-1',
+        }),
+      /Invalid team_slug/
+    );
+  }
+});
+
+test('parseSafeHttpUrl and getArticleLiveUrl return only clean http(s) URLs without userinfo or control chars', () => {
+  assert.equal(CONTROL_CHAR_PATTERN.test('abc\u0000def'), true);
+  assert.equal(CONTROL_CHAR_PATTERN.test('https://publisher.example/story'), false);
+  assert.equal(
+    parseSafeHttpUrl('https://publisher.example/story?a=1'),
+    'https://publisher.example/story?a=1'
+  );
+  assert.equal(
+    getArticleLiveUrl({ live_url: 'https://publisher.example/story?a=1' }),
+    'https://publisher.example/story?a=1'
+  );
+  assert.equal(
+    getArticleLiveUrl({ live_url: '  http://publisher.example/story  ' }),
+    'http://publisher.example/story'
+  );
+
+  for (const unsafe of [
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'file:///etc/passwd',
+    'https:publication.example/story',
+    'http:publication.example/story',
+    '/relative/path',
+    '//evil.example/path',
+    'https://user:pass@publisher.example/story',
+    'https://user@publisher.example/story',
+    'https://publisher.example/story\r\nX-Injected: 1',
+    'https://publisher.example/\tstory',
+    '   ',
+    null,
+    42,
+  ]) {
+    assert.equal(parseSafeHttpUrl(unsafe), null, `parseSafeHttpUrl should reject ${String(unsafe)}`);
+    assert.equal(getArticleLiveUrl({ live_url: unsafe }), null, `should reject ${String(unsafe)}`);
+  }
+});
+
+test('omitInternalArticleUrls nulls google_doc URL-like document_name variants and skips __proto__', () => {
+  for (const name of [
+    'https://docs.google.com/document/d/private/edit',
+    'http://docs.google.com/document/d/private/edit',
+    '//docs.google.com/document/d/private/edit',
+    'docs.google.com/document/d/private/edit',
+    '  DOCS.GOOGLE.COM/document/d/private  ',
+  ]) {
+    const cleaned = omitInternalArticleUrls({
+      document_source: 'google_doc',
+      document_name: name,
+      brief_google_doc_url: 'https://docs.google.com/brief',
+      draft_google_doc_url: 'https://docs.google.com/draft',
+      google_doc_url: 'https://docs.google.com/doc',
+    });
+    assert.equal(cleaned.document_name, null, `should null ${name}`);
+    assert.equal('brief_google_doc_url' in cleaned, false);
+    assert.equal('draft_google_doc_url' in cleaned, false);
+    assert.equal('google_doc_url' in cleaned, false);
+  }
+
+  const kept = omitInternalArticleUrls({
+    document_source: 'google_doc',
+    document_name: 'My Article Draft',
+  });
+  assert.equal(kept.document_name, 'My Article Draft');
+
+  const withProto = Object.defineProperty({ id: 'article-1' }, '__proto__', {
+    value: { polluted: true },
+    enumerable: true,
+  });
+  const protoResult = omitInternalArticleUrls(withProto);
+  assert.equal('polluted' in protoResult, false);
+  assert.equal(Object.getPrototypeOf(protoResult), Object.prototype);
+});
+
+test('jsonResult produces compact JSON text while preserving structuredContent', () => {
+  const payload = { id: 'a1', nested: { ok: true, count: 2 } };
+  const result = jsonResult(payload);
+  assert.equal(result.content[0].text, '{"id":"a1","nested":{"ok":true,"count":2}}');
+  assert.deepEqual(result.structuredContent, payload);
+});

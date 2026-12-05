@@ -508,13 +508,14 @@ function articleUrlWithId(articleId: string, profileId: string = ids.profileId, 
 
 test('list_campaign_articles keeps hostile article ids inside the article path', () => {
   const prefix = `/${ids.teamSlug}/profiles/${ids.profileId}/campaigns/${ids.campaignId}/articles/`;
-  for (const id of ['../settings', 'a/b', 'a?x=1#h']) {
+  for (const id of ['../settings', 'a/b', 'a?x=1#h', '%2e%2e']) {
     const url = articleUrlWithId(id);
     assert.ok(url, id);
     const parsed = new URL(url);
     assert.equal(parsed.origin, 'https://app.presscart.test');
     assert.ok(parsed.pathname.startsWith(prefix), parsed.pathname);
     assert.ok(parsed.pathname.endsWith(encodeURIComponent(id)), parsed.pathname);
+    assert.equal(parsed.pathname.split('/').length, 8);
     assert.equal(parsed.search, '');
     assert.equal(parsed.hash, '');
   }
@@ -536,6 +537,13 @@ const UNSAFE_URLS = [
   '//no-scheme.example.com',
   'not a url',
   'https://',
+  'http:example.com',
+  'https:example.com',
+  'https://user:pass@example.com/path',
+  'https://user@example.com/path',
+  'https://example.com/a\r\nb',
+  'https://example.com/a\tb',
+  'https://example.com/\u0000',
 ];
 
 test('URL fields return only absolute http(s) URLs and null otherwise', () => {
@@ -588,4 +596,52 @@ test('list_campaigns published_count only counts articles with an http(s) live_u
   });
   assert.equal(result.records[0]?.article_count, 5);
   assert.equal(result.records[0]?.published_count, 1);
+});
+
+test('buildOAuthUserResult trims accountName and token claim names so whitespace-only strings are ignored', () => {
+  assert.deepEqual(
+    results.buildOAuthUserResult(
+      { token: 't', extra: { sub: ids.userId, first_name: ' Ada ', last_name: ' Lovelace ' } },
+      '   ',
+    ),
+    { id: ids.userId, name: 'Ada Lovelace' },
+  );
+  assert.deepEqual(
+    results.buildOAuthUserResult(
+      { token: 't', extra: { sub: ids.userId, first_name: '  ', last_name: '\t' } },
+      '   ',
+    ),
+    { id: ids.userId },
+  );
+  assert.deepEqual(
+    results.buildOAuthUserResult(
+      { token: 't', extra: { sub: ids.userId } },
+      '  Grace Hopper  ',
+    ),
+    { id: ids.userId, name: 'Grace Hopper' },
+  );
+});
+
+test('buildListCampaignArticlesResult returns null article_page_url on lone UTF-16 surrogates without throwing', () => {
+  assert.equal(articleUrlWithId('bad-\uD800-id'), null);
+  const result = results.buildListCampaignArticlesResult(fixtures.campaignArticlesResponse(), {
+    teamSlug: 'team-\uD800',
+    campaignId: ids.campaignId,
+    profileId: ids.profileId,
+  });
+  assert.deepEqual(result.records.map(record => record.article_page_url), [null, null]);
+});
+
+test('paginated directory list builders cap returned records at 25', () => {
+  const manyTeams = {
+    records: Array.from({ length: 40 }, (_, index) => ({
+      id: `team-${index}`,
+      name: `Team ${index}`,
+      slug: `team-${index}`,
+    })),
+    total_records: 40,
+  };
+  const result = results.buildListTeamsResult(manyTeams);
+  assert.equal(result.records.length, 25);
+  assert.equal(result.total_records, 40);
 });

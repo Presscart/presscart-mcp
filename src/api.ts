@@ -1,4 +1,5 @@
 import { isRecord } from './utils/is-record.js';
+import { containsSensitiveErrorText } from './utils/sensitive-text.js';
 
 type QueryValue = string | number | boolean | undefined | null;
 
@@ -33,16 +34,20 @@ export class PresscartApiError extends Error {
 }
 
 export class PresscartApiClient {
+  private readonly normalizedBaseUrl: string;
+  private readonly baseOrigin: string;
   private readonly credential: {
     bearerToken: string;
     oauthGrantId?: string;
   };
 
   constructor(
-    private readonly baseUrl: string,
+    baseUrl: string,
     credential: PresscartApiCredential,
     private readonly requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
   ) {
+    this.normalizedBaseUrl = ensureTrailingSlash(baseUrl);
+    this.baseOrigin = new URL(this.normalizedBaseUrl).origin;
     this.credential =
       typeof credential === 'string'
         ? { bearerToken: credential }
@@ -110,7 +115,10 @@ export class PresscartApiClient {
     init: RequestInit,
     query?: Record<string, QueryValue>
   ): Promise<T> {
-    const url = new URL(path, ensureTrailingSlash(this.baseUrl));
+    const url = new URL(path, this.normalizedBaseUrl);
+    if (url.origin !== this.baseOrigin) {
+      throw new Error('Refusing Presscart API request outside configured base origin.');
+    }
 
     if (query) {
       for (const [key, value] of Object.entries(query)) {
@@ -120,9 +128,11 @@ export class PresscartApiClient {
     }
 
     let response: Response;
+    let text: string;
     try {
       response = await fetch(url, {
         ...init,
+        redirect: 'manual',
         signal: init.signal ?? AbortSignal.timeout(this.requestTimeoutMs),
         headers: {
           Accept: 'application/json',
@@ -135,7 +145,19 @@ export class PresscartApiClient {
             : {}),
         },
       });
+      if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel().catch(() => {});
+        throw new PresscartApiError(
+          'Presscart API returned an unexpected redirect',
+          response.status,
+          null
+        );
+      }
+      text = await response.text();
     } catch (error) {
+      if (error instanceof PresscartApiError) {
+        throw error;
+      }
       if (isTimeoutError(error)) {
         throw new PresscartApiError('Presscart API request timed out', 504, null);
       }
@@ -143,7 +165,6 @@ export class PresscartApiClient {
       throw error;
     }
 
-    const text = await response.text();
     const body = tryParseJson(text);
 
     if (!response.ok) {
@@ -173,8 +194,6 @@ const MAX_INVALID_FIELDS = 5;
 const MAX_ERROR_REASON_LENGTH = 300;
 const FIELD_NAME_PATTERN = /^[A-Za-z0-9_]{1,64}$/;
 const ERROR_CODE_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
-const SENSITIVE_ERROR_TEXT =
-  /(authorization\s*[:=]|bearer\s+[a-z0-9._\-]+|sk_(live|test)_[a-z0-9]+|eyj[a-z0-9_-]{20,}\.[a-z0-9_-]+\.|postgres(ql)?:\/\/|password\s*[:=]|api[_-]?key\s*[:=]|x-presscart-)/i;
 
 function getClientErrorReason(status: number, body: unknown): string {
   if (status !== 400 && status !== 409) return '';
@@ -213,7 +232,7 @@ function getSafeErrorMessage(body: unknown): string | null {
   if (typeof message !== 'string') return null;
 
   const trimmed = message.replace(/\s+/g, ' ').trim();
-  if (!trimmed || SENSITIVE_ERROR_TEXT.test(trimmed)) return null;
+  if (!trimmed || containsSensitiveErrorText(trimmed)) return null;
   return trimmed;
 }
 

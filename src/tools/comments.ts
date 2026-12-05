@@ -8,8 +8,23 @@ import {
 } from '../utils/tool-context.js';
 import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
 import { jsonResult } from '../utils/tool-result.js';
+import { encodePathSegment } from '../utils/url-segments.js';
 import { additiveWriteTool, readOnlyTool, replaceTool, updateTool } from './metadata.js';
 import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
+
+const COMMENT_ID_PATTERN = /^[^\s/\\?#%\u0000-\u001f\u007f]+$/;
+
+const commentIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .regex(
+    COMMENT_ID_PATTERN,
+    'comment_id must not contain whitespace, control characters, or / \\ ? # %'
+  )
+  .refine(id => !/^\.+$/.test(id), {
+    message: 'comment_id must not consist only of dots (path traversal)',
+  });
 
 const commentEntityTypeSchema = z
   .string()
@@ -107,7 +122,7 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
         'Update one of the current user comments on one specific article. Requires article_id; if the user has not identified an article, first call an article listing tool or ask which article they mean. Only the original comment author can update it. Pass comment_text when changing the body, and pass is_internal when changing visibility.',
       inputSchema: {
         article_id: z.string().uuid(),
-        comment_id: z.string().trim().min(1),
+        comment_id: commentIdSchema,
         comment_text: z.string().trim().min(1).optional(),
         is_internal: z.boolean().optional(),
         mention_user_ids: mentionUsersSchema,
@@ -120,9 +135,10 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
         throw new Error('Provide comment_text or is_internal to update a comment.');
       }
 
+      const commentId = encodeCommentIdSegment(input.comment_id);
       const api = createPresscartApiClient(extra, options);
       const response = await api.put(
-        articleCommentRoute(input.article_id, `/${input.comment_id}`),
+        articleCommentRoute(input.article_id, `/${commentId}`),
         {
           ...(input.comment_text ? buildCommentContent(input.comment_text) : {}),
           ...(input.is_internal === undefined ? {} : { is_internal: input.is_internal }),
@@ -141,15 +157,16 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
         'Archive one of the current user comments on one specific article. Requires article_id; if the user has not identified an article, first call an article listing tool or ask which article they mean. This soft-deletes the comment in the application and should only be used after the user confirms.',
       inputSchema: {
         article_id: z.string().uuid(),
-        comment_id: z.string().trim().min(1),
+        comment_id: commentIdSchema,
       },
       annotations: replaceTool,
     },
     async (input, extra) => {
       requirePermission(extra, options, 'comments.delete');
+      const commentId = encodeCommentIdSegment(input.comment_id);
       const api = createPresscartApiClient(extra, options);
       const response = await api.delete(
-        articleCommentRoute(input.article_id, `/${input.comment_id}/archive`)
+        articleCommentRoute(input.article_id, `/${commentId}/archive`)
       );
       return jsonResult(response);
     }
@@ -228,9 +245,15 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
     async (input, extra) => {
       requirePermission(extra, options, 'comments.update');
       const hasCommentIds = Boolean(input.comment_ids?.length);
-      const hasEntity = Boolean(input.entity_type && input.entity_id);
+      const hasEntityType = Boolean(input.entity_type);
+      const hasEntityId = Boolean(input.entity_id);
+      const hasAnyEntityField = hasEntityType || hasEntityId;
+      const hasBothEntityFields = hasEntityType && hasEntityId;
 
-      if (hasCommentIds === hasEntity) {
+      const validCommentIdsMode = hasCommentIds && !hasAnyEntityField;
+      const validEntityMode = !hasCommentIds && hasBothEntityFields;
+
+      if (!validCommentIdsMode && !validEntityMode) {
         throw new Error('Provide either comment_ids, or both entity_type and entity_id.');
       }
 
@@ -247,6 +270,14 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
       return jsonResult(response);
     }
   );
+}
+
+function encodeCommentIdSegment(commentId: string): string {
+  if (!COMMENT_ID_PATTERN.test(commentId.trim())) {
+    throw new Error('Invalid comment_id.');
+  }
+
+  return encodePathSegment(commentId, 'comment_id', { trim: true });
 }
 
 function commentRoute(path = '') {

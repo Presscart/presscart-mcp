@@ -14,6 +14,8 @@ import { jsonResult } from '../utils/tool-result.js';
 import { readOnlyTool } from './metadata.js';
 
 const PUBLISHER_AGREEMENT_KEY = 'publisher_agreement';
+const ISO_8601_TIMESTAMP_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:(Z)|([+-])(\d{2})(?::?(\d{2}))?)?)?$/i;
 
 type TeamSignatureRead = { checked: boolean; signedAt: string | null };
 
@@ -84,13 +86,55 @@ async function readTeamAgreementSignedAt(
   teamId: string
 ): Promise<TeamSignatureRead> {
   try {
-    const team: unknown = await api.get<unknown>(`/teams/${teamId}`);
+    const team: unknown = await api.get<unknown>(`/teams/${encodeURIComponent(teamId)}`);
     const value = isRecord(team) ? team.agreement_signed_at : undefined;
-    const signedAt = typeof value === 'string' && value.trim() !== '' ? value : null;
+    const trimmed = typeof value === 'string' ? value.trim() : '';
+    const signedAt = isValidIsoTimestamp(trimmed) ? trimmed : null;
     return { checked: true, signedAt };
   } catch (error) {
     // Any API failure (including 401/403) means we cannot tell; never turn that into "unsigned".
     if (error instanceof PresscartApiError) return { checked: false, signedAt: null };
     throw error;
   }
+}
+
+function isValidIsoTimestamp(value: string): boolean {
+  const match = ISO_8601_TIMESTAMP_PATTERN.exec(value);
+  if (!match) return false;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+
+  const calendarDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarDate.getUTCFullYear() !== year ||
+    calendarDate.getUTCMonth() !== month - 1 ||
+    calendarDate.getUTCDate() !== day
+  ) {
+    return false;
+  }
+
+  const offsetSign = match[9];
+  if (offsetSign !== undefined) {
+    const offsetHours = Number(match[10]);
+    const offsetMinutes = match[11] === undefined ? 0 : Number(match[11]);
+    if (offsetHours > 23 || offsetMinutes > 59) return false;
+  }
+
+  let normalized = value;
+  if (match[4] !== undefined) {
+    const secondsPart =
+      match[6] === undefined ? '' : `:${match[6]}${match[7] === undefined ? '' : `.${match[7]}`}`;
+    const tzPart =
+      match[8] !== undefined
+        ? 'Z'
+        : offsetSign !== undefined
+          ? `${offsetSign}${match[10]}:${match[11] ?? '00'}`
+          : '';
+    normalized = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}${secondsPart}${tzPart}`;
+  }
+
+  return !Number.isNaN(Date.parse(normalized));
 }

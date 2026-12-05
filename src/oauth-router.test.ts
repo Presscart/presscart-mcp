@@ -358,6 +358,9 @@ test('returns local JSON errors without redirecting invalid authorization reques
   cases.push({ query: authorizationQuery({ prompt: 'evil' }), error: 'invalid_request' });
   cases.push({ query: authorizationQuery({ prompt: '' }), error: 'invalid_request' });
   cases.push({ query: authorizationQuery({ prompt: 'consent  login' }), error: 'invalid_request' });
+  cases.push({ query: authorizationQuery({ prompt: 'login login' }), error: 'invalid_request' });
+  cases.push({ query: authorizationQuery({ prompt: 'none consent' }), error: 'invalid_request' });
+  cases.push({ query: authorizationQuery({ prompt: 'login none' }), error: 'invalid_request' });
   cases.push({
     query: authorizationQuery({ resource: 'https://attacker.example/mcp' }),
     error: 'invalid_target',
@@ -1331,5 +1334,121 @@ test('rejects resources whose metadata paths would collide', () => {
       () => createOAuthRouter({ ...options, resources }),
       /OAuth resources must have distinct, non-root paths\./,
     );
+  }
+});
+
+test('rejects unsafe upstream error_uri schemes like javascript: and data:', async () => {
+  const unsafeErrorUris = [
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'https://docs.example/err\r\n',
+  ];
+  const fetchImpl: typeof fetch = async () => {
+    const errorUri = unsafeErrorUris.shift();
+    assert(errorUri);
+    return jsonResponse({
+      error: 'invalid_grant',
+      error_description: 'rejected',
+      error_uri: errorUri,
+    }, 400);
+  };
+  const base = await startRouter({ fetchImpl });
+
+  for (let index = 0; index < 3; index += 1) {
+    const response = await fetch(`${base}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: refreshTokenForm(),
+    });
+    assert.equal(response.status, 502);
+    assert.deepEqual(await response.json(), {
+      error: 'server_error',
+      error_description: 'upstream authorization server response is invalid',
+    });
+  }
+});
+
+test('maps TimeoutError and AbortError during upstream body streaming to 503 temporarily_unavailable', async () => {
+  const errors = [
+    new DOMException('body timed out', 'TimeoutError'),
+    new DOMException('body aborted', 'AbortError'),
+  ];
+  const fetchImpl: typeof fetch = async () => {
+    const streamError = errors.shift();
+    assert(streamError);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"access_token":'));
+      },
+      pull(controller) {
+        controller.error(streamError);
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  const base = await startRouter({ fetchImpl });
+
+  for (let index = 0; index < 2; index += 1) {
+    const response = await fetch(`${base}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: refreshTokenForm(),
+    });
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {
+      error: 'temporarily_unavailable',
+      error_description: 'upstream authorization server is temporarily unavailable',
+    });
+  }
+});
+
+test('emits redacted structured JSON logs on rate limits and upstream 5xx without leaking credentials', async () => {
+  const warnLogs: string[] = [];
+  const errorLogs: string[] = [];
+  const originalWarn = console.warn;
+  const originalError = console.error;
+  console.warn = (...values: unknown[]) => { warnLogs.push(values.map(String).join(' ')); };
+  console.error = (...values: unknown[]) => { errorLogs.push(values.map(String).join(' ')); };
+
+  try {
+    const fetchImpl: typeof fetch = async () => new Response('upstream-secret-body', { status: 503 });
+    const base = await startRouter({ fetchImpl, now: () => 0 });
+
+    const upstreamFail = await fetch(`${base}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: 'super-secret-refresh-token',
+        client_id: 'client-1',
+        client_secret: 'super-secret-client-credential',
+      }),
+    });
+    assert.equal(upstreamFail.status, 503);
+
+    for (let index = 0; index < 21; index += 1) {
+      const response = await fetch(`${base}/oauth/register`, { method: 'POST' });
+      await response.body?.cancel();
+    }
+  } finally {
+    console.warn = originalWarn;
+    console.error = originalError;
+  }
+
+  assert.ok(errorLogs.length >= 1);
+  const parsedError = JSON.parse(errorLogs[0] ?? '{}') as Record<string, unknown>;
+  assert.equal(parsedError.statusCode, 503);
+  assert.equal(parsedError.upstreamStatus, 503);
+  assert.ok(warnLogs.length >= 1);
+  const parsedWarn = JSON.parse(warnLogs[0] ?? '{}') as Record<string, unknown>;
+  assert.equal(parsedWarn.statusCode, 429);
+  assert.equal(parsedWarn.endpoint, 'register');
+
+  const combined = [...warnLogs, ...errorLogs].join('\n');
+  for (const secret of ['super-secret-refresh-token', 'super-secret-client-credential', 'upstream-secret-body']) {
+    assert.equal(combined.includes(secret), false, secret);
   }
 });

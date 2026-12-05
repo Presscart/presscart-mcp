@@ -6,7 +6,7 @@ process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 delete process.env.PRESSCART_APP_URL;
 
 const { createPresscartMcpServer } = await import('../server.js');
-const { connectInMemoryClient, jsonResponse, readTextContent } = await import(
+const { connectInMemoryClient, jsonResponse, readTextContent, withStubbedFetch } = await import(
   '../directory/mcp-client.fixtures.js'
 );
 const { callTool, getJsonBody } = await import('../directory/mcp-tool-call.fixtures.js');
@@ -378,6 +378,20 @@ test('get_publisher_agreement_status stays unsigned when the team has no recorde
 for (const [label, value] of [
   ['an empty string', ''],
   ['whitespace', '   '],
+  ['non-date string false', 'false'],
+  ['non-date string pending', 'pending'],
+  ['prose with trailing digit', 'not signed 1'],
+  ['prose with year', 'signed maybe 2026'],
+  ['numeric string 0', '0'],
+  ['numeric string 1', '1'],
+  ['impossible date 2026-02-31', '2026-02-31T00:00:00Z'],
+  ['non-leap Feb 29 (2025)', '2025-02-29'],
+  ['non-leap Feb 29 (2026)', '2026-02-29'],
+  ['impossible date 2026-04-31', '2026-04-31T00:00:00Z'],
+  ['out-of-range 2-digit offset +25', '2026-04-15 14:30:00+25'],
+  ['out-of-range 2-digit offset -24', '2026-04-15 14:30:00-24'],
+  ['out-of-range offset minutes +12:99', '2026-04-15 14:30:00+12:99'],
+  ['out-of-range compact offset minutes +1260', '2026-04-15 14:30:00+1260'],
   ['false', false],
   ['an object', { at: '2026-09-15' }],
   ['null', null],
@@ -398,6 +412,33 @@ for (const [label, value] of [
     assert.equal(result.structuredContent?.is_accepted, false);
     assert.equal(result.structuredContent?.signed_at, null);
     assert.equal(result.structuredContent?.signed_via, null);
+    assert.equal(result.structuredContent?.signature_check, 'complete');
+  });
+}
+
+for (const [label, timestamp] of [
+  ['valid leap-day ISO timestamp', '2024-02-29T00:00:00Z'],
+  ['valid leap-day date-only string', '2024-02-29'],
+  ['PostgreSQL timestamptz with +00 offset', '2026-04-15 14:30:00+00'],
+  ['PostgreSQL timestamptz with microseconds and +00 offset', '2026-04-15 14:30:00.123456+00'],
+  ['PostgreSQL timestamptz with negative 2-digit offset', '2026-04-15 14:30:00-05'],
+  ['ISO timestamp with 2-digit offset', '2026-04-15T14:30:00+05'],
+  ['PostgreSQL timestamptz with compact 4-digit offset', '2026-04-15 14:30:00+0530'],
+] as const) {
+  test(`get_publisher_agreement_status accepts a ${label} agreement_signed_at`, async () => {
+    const { result } = await callTool(
+      'get_publisher_agreement_status',
+      { team_id: TEAM_ID },
+      call =>
+        call.url.pathname === `/teams/${TEAM_ID}`
+          ? jsonResponse({ id: TEAM_ID, agreement_signed_at: timestamp })
+          : jsonResponse(unsignedAgreement)
+    );
+
+    assert.notEqual(result.isError, true);
+    assert.equal(result.structuredContent?.is_accepted, true);
+    assert.equal(result.structuredContent?.signed_at, timestamp);
+    assert.equal(result.structuredContent?.signed_via, 'recorded_by_presscart');
     assert.equal(result.structuredContent?.signature_check, 'complete');
   });
 }
@@ -504,4 +545,63 @@ test('create_order description warns about the card fee and the credit rule', as
   assert.match(description, /DUPLICATE_CREDIT_ORDER/);
   assert.match(description, /order_id and reference_number/);
   assert.match(description, /If a call times out/);
+});
+
+test('products location and product-type tools revalidate against Presscart API on repeated calls', async () => {
+  let revoked = false;
+  const server = createPresscartMcpServer({
+    getSessionAuthInfo: () => ({
+      token: 'tenant-a-token',
+      extra: { source: 'api_token', presscart_api_token: 'tenant-a-token' },
+    }),
+  });
+  const { client, close } = await connectInMemoryClient(server);
+
+  try {
+    await withStubbedFetch(
+      call => {
+        if (revoked) {
+          return jsonResponse({ message: 'Unauthorized' }, 401);
+        }
+        if (call.url.pathname === '/product-types') {
+          return jsonResponse({ records: [{ id: 'type-1' }] });
+        }
+        return jsonResponse({
+          countries: ['US'],
+          states: ['NY'],
+          cities: ['New York'],
+        });
+      },
+      async calls => {
+        const countries = await client.callTool({
+          name: 'list_countries',
+          arguments: { team_slug: TEAM_SLUG },
+        });
+        const states = await client.callTool({
+          name: 'list_states',
+          arguments: { team_slug: TEAM_SLUG },
+        });
+        const productTypes1 = await client.callTool({ name: 'list_product_types', arguments: {} });
+        const productTypes2 = await client.callTool({ name: 'list_product_types', arguments: {} });
+
+        assert.equal(calls.length, 4);
+        assert.deepEqual(countries.structuredContent, { countries: ['US'] });
+        assert.deepEqual(states.structuredContent, { states: ['NY'] });
+        assert.deepEqual(productTypes1.structuredContent, { records: [{ id: 'type-1' }] });
+        assert.deepEqual(productTypes2.structuredContent, { records: [{ id: 'type-1' }] });
+
+        revoked = true;
+        const revokedLocations = await client.callTool({
+          name: 'list_cities',
+          arguments: { team_slug: TEAM_SLUG },
+        });
+        const revokedTypes = await client.callTool({ name: 'list_product_types', arguments: {} });
+        assert.equal(calls.length, 6);
+        assert.equal(revokedLocations.isError, true);
+        assert.equal(revokedTypes.isError, true);
+      }
+    );
+  } finally {
+    await close();
+  }
 });

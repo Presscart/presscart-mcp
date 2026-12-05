@@ -312,3 +312,139 @@ test('lists at most five invalid fields once each', async t => {
 
   assert.match(error.message, /invalid fields: a, b, c, d, e$/);
 });
+
+test('refuses requests whose resolved origin escapes the configured base origin', async t => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalled = false;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  globalThis.fetch = (() => {
+    fetchCalled = true;
+    return Promise.resolve(new Response('{}', { status: 200 }));
+  }) as typeof fetch;
+
+  const client = new PresscartApiClient('https://api.presscart.test', 'secret-token', 1_000);
+
+  for (const hostilePath of [
+    '//evil.example/steal',
+    'https://evil.example/steal',
+    'http://api.presscart.test/teams',
+  ]) {
+    await assert.rejects(
+      () => client.get(hostilePath),
+      /outside configured base origin/
+    );
+  }
+
+  assert.equal(fetchCalled, false);
+});
+
+test('maps body-read timeouts inside response.text() to 504 PresscartApiError', async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  globalThis.fetch = (() =>
+    Promise.resolve({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: () => Promise.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError')),
+    } as unknown as Response)) as typeof fetch;
+
+  const client = new PresscartApiClient('https://api.presscart.test', 'token', 100);
+  await assert.rejects(
+    () => client.get('/slow-body'),
+    error => error instanceof PresscartApiError && error.status === 504
+  );
+});
+
+test('redacts expanded token, SaaS key, DB URI, and query-secret patterns from 400 errors', async t => {
+  const secretMessages = [
+    'Invalid token eyJhbGciOiJIUzI1NiJ9.payload.sig',
+    'Rejected pc_live_987654 token',
+    'Key rk_live_abc123 invalid',
+    'Key pk_test_xyz789 invalid',
+    'Webhook whsec_abc123 failed',
+    'Supabase sb_secret_abc_123 denied',
+    'Token sbp_abcdef123456 rejected',
+    'Key sk-abcdefghijklmnop1234 invalid',
+    'Failed connecting to mysql://user:pass@db.internal/app',
+    'Failed connecting to mongodb+srv://user:pass@cluster.internal/app',
+    'Failed connecting to redis://:pass@cache.internal:6379',
+    'Failed connecting to amqps://user:pass@mq.internal/vhost',
+    'Bad client_secret=supersecret',
+    'Bad access_token: tok123',
+    'Bad refresh_token=rtok123',
+    'Bad passwd=hunter2',
+    'Signed URL failed X-Amz-Signature=deadbeef',
+    'Fetch failed https://s3.example/doc?token=secret123',
+    'Fetch failed https://s3.example/doc?a=1&signature=secret123',
+    'Fetch failed https://s3.example/doc?refresh_token=rtok123',
+    'PostHog key phc_abc123456 rejected',
+    'PostHog personal key phx_abc123456 rejected',
+    'PostHog secret phs_abc123456 rejected',
+    'Authorization: Basic dXNlcjpwYXNz',
+    'Upstream Basic dXNlcjpwYXNz== denied',
+    'Failed connecting to https://alice:pass123@api.example.com/v1',
+    'Failed connecting to http://user:pass@internal.test/health',
+    'Missing x-presscart-oauth-grant-id header',
+  ];
+
+  for (const message of secretMessages) {
+    const error = await rejectedApiError(t, 400, { name: 'BadRequestError', message });
+    assert.equal(error.message, 'Presscart API request failed: 400 ', `leaked: ${message}`);
+  }
+
+  for (const safeMessage of [
+    'Basic plan is not available for this outlet',
+    'Invalid webhook URL https://example.com/hook?status=active',
+  ]) {
+    const error = await rejectedApiError(t, 400, { name: 'BadRequestError', message: safeMessage });
+    assert.equal(error.message, `Presscart API request failed: 400 : ${safeMessage}`);
+  }
+});
+
+for (const status of [307, 308]) {
+  test(`does not follow ${status} redirects and does not leak the Location header`, async t => {
+    const originalFetch = globalThis.fetch;
+    t.after(() => {
+      globalThis.fetch = originalFetch;
+    });
+
+    let capturedRedirect: RequestInit['redirect'];
+    let fetchCount = 0;
+
+    globalThis.fetch = ((_input, init) => {
+      fetchCount += 1;
+      capturedRedirect = init?.redirect;
+      return Promise.resolve(
+        new Response(null, {
+          status,
+          headers: {
+            Location: 'https://evil.example/steal?token=super_secret_redirect_token',
+          },
+        })
+      );
+    }) as typeof fetch;
+
+    const client = new PresscartApiClient('https://api.presscart.test', 'secret-token', 1_000);
+    await assert.rejects(
+      () => client.get('/teams'),
+      (error: unknown) => {
+        assert.ok(error instanceof PresscartApiError);
+        assert.equal(error.status, status);
+        assert.equal(error.body, null);
+        assert.equal(error.message, 'Presscart API returned an unexpected redirect');
+        assert.equal(error.message.includes('evil.example'), false);
+        assert.equal(error.message.includes('super_secret_redirect_token'), false);
+        return true;
+      }
+    );
+
+    assert.equal(fetchCount, 1);
+    assert.equal(capturedRedirect, 'manual');
+  });
+}

@@ -447,3 +447,135 @@ test('add_order_items_to_campaign returns a backend 400 on the upload as a tool 
   assert.match(readTextContent(result), /Presscart API request failed: 400/);
   assert.match(readTextContent(result), /Order items must be covered exactly once/);
 });
+
+test('collectPendingBaseOrderItemIds drops blank IDs and deduplicates repeated IDs', () => {
+  assert.deepEqual(
+    collectPendingBaseOrderItemIds({
+      line_items: [
+        {
+          is_add_on: false,
+          order_items: [
+            { id: '' },
+            { id: '   ' },
+            { id: BASE_ITEM },
+            { id: ` ${BASE_ITEM} ` },
+            { id: BASE_ITEM_2 },
+          ],
+        },
+        {
+          is_add_on: false,
+          order_items: [{ id: BASE_ITEM }],
+        },
+      ],
+    }),
+    [BASE_ITEM, BASE_ITEM_2]
+  );
+});
+
+test('add_order_items_to_campaign includes article_page_url in article_queue and sanitizes queue errors', async () => {
+  const articleId = '55555555-5555-4555-8555-555555555555';
+  const { result } = await callTool(
+    'add_order_items_to_campaign',
+    { team_slug: TEAM_SLUG, profile_id: PROFILE_ID, order_id: ORDER_ID, campaign_name: 'Launch' },
+    call => {
+      if (call.method === 'GET' && call.url.pathname.endsWith('/articles')) {
+        return jsonResponse({
+          total_records: 1,
+          records: [
+            {
+              id: articleId,
+              name: 'Launch Story',
+              status: [{ name: 'Action Required', prefix: 'action-required' }],
+            },
+          ],
+        });
+      }
+      return respondForUpload(call);
+    }
+  );
+
+  assert.notEqual(result.isError, true);
+  const queue = result.structuredContent?.article_queue as Array<Record<string, unknown>>;
+  assert.equal(
+    queue[0]?.article_page_url,
+    `https://app.presscart.test/${TEAM_SLUG}/profiles/${PROFILE_ID}/campaigns/${CAMPAIGN_ID}/articles/${articleId}`
+  );
+
+  // When article queue lookup fails with 500 or 403, formatServerError hides backend details
+  const { result: failResult } = await callTool(
+    'add_order_items_to_campaign',
+    { team_slug: TEAM_SLUG, profile_id: PROFILE_ID, order_id: ORDER_ID, campaign_name: 'Launch' },
+    call => {
+      if (call.method === 'GET' && call.url.pathname.endsWith('/articles')) {
+        return jsonResponse({ message: 'raw-db-secret' }, 500);
+      }
+      return respondForUpload(call);
+    }
+  );
+
+  assert.notEqual(failResult.isError, true);
+  assert.equal(failResult.structuredContent?.article_queue_available, false);
+  assert.equal(failResult.structuredContent?.article_queue_error, 'Presscart API is unavailable');
+  assert.doesNotMatch(readTextContent(failResult), /raw-db-secret/);
+});
+
+test('add_order_items_to_campaign prefers order.profile_id for article_page_url and falls back to input.profile_id', async () => {
+  const articleId = '55555555-5555-4555-8555-555555555555';
+  const orderProfileId = '66666666-6666-4666-8666-666666666666';
+  const articlesPayload = {
+    total_records: 1,
+    records: [
+      {
+        id: articleId,
+        name: 'Launch Story',
+        status: [{ name: 'Action Required', prefix: 'action-required' }],
+      },
+    ],
+  };
+
+  const { result: fromOrderResult } = await callTool(
+    'add_order_items_to_campaign',
+    { team_slug: TEAM_SLUG, profile_id: PROFILE_ID, order_id: ORDER_ID, campaign_name: 'Launch' },
+    call => {
+      if (call.method === 'GET' && call.url.pathname.endsWith('/articles')) {
+        return jsonResponse(articlesPayload);
+      }
+      return respondForUpload(call, { ...orderResponse, profile_id: orderProfileId });
+    }
+  );
+
+  assert.notEqual(fromOrderResult.isError, true);
+  const fromOrderQueue = fromOrderResult.structuredContent?.article_queue as Array<
+    Record<string, unknown>
+  >;
+  assert.equal(
+    fromOrderQueue[0]?.article_page_url,
+    `https://app.presscart.test/${TEAM_SLUG}/profiles/${orderProfileId}/campaigns/${CAMPAIGN_ID}/articles/${articleId}`
+  );
+
+  for (const fallbackOrder of [
+    orderResponse,
+    { ...orderResponse, profile_id: null },
+    { ...orderResponse, profile_id: '   ' },
+  ]) {
+    const { result: fallbackResult } = await callTool(
+      'add_order_items_to_campaign',
+      { team_slug: TEAM_SLUG, profile_id: PROFILE_ID, order_id: ORDER_ID, campaign_name: 'Launch' },
+      call => {
+        if (call.method === 'GET' && call.url.pathname.endsWith('/articles')) {
+          return jsonResponse(articlesPayload);
+        }
+        return respondForUpload(call, fallbackOrder);
+      }
+    );
+
+    assert.notEqual(fallbackResult.isError, true);
+    const fallbackQueue = fallbackResult.structuredContent?.article_queue as Array<
+      Record<string, unknown>
+    >;
+    assert.equal(
+      fallbackQueue[0]?.article_page_url,
+      `https://app.presscart.test/${TEAM_SLUG}/profiles/${PROFILE_ID}/campaigns/${CAMPAIGN_ID}/articles/${articleId}`
+    );
+  }
+});

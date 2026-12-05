@@ -1,10 +1,6 @@
 import { z } from 'zod';
 
-export const teamSlugSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .describe('Team slug from list_teams, used to scope app workflow routes.');
+export { teamSlugSchema } from '../utils/team-slug-schema.js';
 
 export const paginationSchema = {
   limit: z.number().int().positive().max(100).optional(),

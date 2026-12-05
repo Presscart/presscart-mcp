@@ -10,6 +10,7 @@ process.env.PRESSCART_API_URL = 'https://api.presscart.test';
 process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 
 const { createHttpApp } = await import('./http-app.js');
+const { pruneAndEvictCache, setBoundedTtlEntry } = await import('./utils/bounded-cache.js');
 const {
   apiJson,
   initializeRequest,
@@ -382,4 +383,496 @@ test('the Server Card route does not open the MCP endpoint itself', async () => 
   const { base } = await start(baseConfig({ oauth: oauthConfig() }));
   const response = await sendMcp(base, '/mcp', { method: 'POST', body: initializeRequest() });
   assert.equal(response.status, 401);
+});
+
+test('host header validation rejects userinfo, path, obfuscated IPv4, and accepts case-insensitive hosts', async () => {
+  const { base } = await start(baseConfig({
+    allowedHosts: ['MCP.Presscart.Test', '::1'],
+  }));
+
+  for (const host of ['mcp.presscart.test', 'MCP.PRESSCART.TEST:443', '[::1]:8080']) {
+    const ok = await getWithHeaders(`${base}/health`, { host });
+    assert.equal(ok.status, 200, host);
+  }
+
+  for (const host of [
+    'evil@mcp.presscart.test',
+    'mcp.presscart.test/evil',
+    'mcp.presscart.test?evil',
+    'mcp.presscart.test#evil',
+    'mcp.presscart.test\\evil',
+    'mcp.presscart.test:99999',
+    'mcp.presscart.test:',
+    '2130706433',
+    'other.presscart.test',
+  ]) {
+    const blocked = await getWithHeaders(`${base}/health`, { host });
+    assert.equal(blocked.status, 403, host);
+  }
+});
+
+test('OAuth register and token parsers are not shadowed by the MCP JSON body parser', async () => {
+  const { base } = await start(baseConfig({
+    oauth: {
+      ...oauthConfig(),
+      translatorEnabled: true,
+    },
+  }));
+
+  const malformedRegister = await fetch(`${base}/oauth/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{"redirect_uris":',
+  });
+  assert.equal(malformedRegister.status, 400);
+  assert.deepEqual(await malformedRegister.json(), {
+    error: 'invalid_request',
+    error_description: 'request body is invalid',
+  });
+
+  // 40 KB exceeds OAuth register's 32 KB limit even though it is under MCP's 100 KB limit.
+  const oversizedRegister = await fetch(`${base}/oauth/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      redirect_uris: ['https://client.example/callback'],
+      token_endpoint_auth_method: 'none',
+      client_name: 'x'.repeat(40 * 1024),
+    }),
+  });
+  assert.equal(oversizedRegister.status, 413);
+  assert.equal(((await oversizedRegister.json()) as { error: string }).error, 'invalid_request');
+
+  // RFC 6749 §4.1.3 requires application/x-www-form-urlencoded on /oauth/token; JSON must be rejected.
+  const jsonToken = await fetch(`${base}/oauth/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      grant_type: 'refresh_token',
+      refresh_token: 'refresh-current',
+      client_id: 'client-1',
+    }),
+  });
+  assert.equal(jsonToken.status, 400);
+  assert.deepEqual(await jsonToken.json(), {
+    error: 'invalid_request',
+    error_description: 'token request is invalid',
+  });
+});
+
+test('malformed JSON on /mcp returns HTTP 400 JSON-RPC -32700 instead of 500', async () => {
+  stubApi();
+  const { base } = await start(baseConfig());
+
+  const response = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    },
+    body: '{"jsonrpc":',
+  });
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), {
+    jsonrpc: '2.0',
+    error: { code: -32700, message: 'Invalid JSON request body' },
+    id: null,
+  });
+});
+
+test('CORS preflight intersects requested headers with an explicit allowlist', async () => {
+  stubApi();
+  const legacyApp = await start(baseConfig());
+
+  const filteredLegacy = await fetch(`${legacyApp.base}/mcp`, {
+    method: 'OPTIONS',
+    headers: {
+      origin: ALLOWED_ORIGIN,
+      'access-control-request-method': 'POST',
+      'access-control-request-headers': 'X-Evil-Header, Content-Type, X-Presscart-API-Token, Mcp-Session-Id',
+    },
+  });
+  assert.equal(filteredLegacy.status, 204);
+  assert.equal(
+    filteredLegacy.headers.get('access-control-allow-headers'),
+    'content-type, x-presscart-api-token, mcp-session-id',
+  );
+
+  const onlyDisallowed = await fetch(`${legacyApp.base}/mcp`, {
+    method: 'OPTIONS',
+    headers: {
+      origin: ALLOWED_ORIGIN,
+      'access-control-request-method': 'POST',
+      'access-control-request-headers': 'x-evil-header, x-other-injected',
+    },
+  });
+  assert.equal(onlyDisallowed.status, 204);
+  assert.equal(
+    onlyDisallowed.headers.get('access-control-allow-headers'),
+    'accept, authorization, content-type, mcp-protocol-version, mcp-session-id',
+  );
+
+  const oauthApp = await start(baseConfig({ oauth: oauthConfig() }));
+  const filteredOAuth = await fetch(`${oauthApp.base}/mcp`, {
+    method: 'OPTIONS',
+    headers: {
+      origin: ALLOWED_ORIGIN,
+      'access-control-request-method': 'POST',
+      'access-control-request-headers': 'authorization, x-presscart-api-token, x-evil-header',
+    },
+  });
+  assert.equal(filteredOAuth.status, 204);
+  assert.equal(filteredOAuth.headers.get('access-control-allow-headers'), 'authorization');
+});
+
+test('PUT /mcp/ and PUT /MCP return 405 Method not allowed consistently', async () => {
+  stubApi();
+  const { base } = await start(baseConfig());
+
+  for (const path of ['/mcp/', '/MCP', '/MCP/']) {
+    const put = await sendMcp(base, path, { method: 'PUT', body: {} });
+    assert.equal(put.status, 405, path);
+    assert.deepEqual(put.body, {
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Method not allowed' },
+      id: null,
+    }, path);
+  }
+});
+
+test('bounded sessions and tokenCache evict least-recently-used and oldest entries', async () => {
+  const api = stubApi();
+  const { base, httpApp } = await start(baseConfig({
+    maxSessions: 2,
+    maxTokenCacheEntries: 2,
+  }));
+
+  const s1 = await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-1' });
+  const s2 = await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-2' });
+  assert.equal(httpApp.sessions.size, 2);
+
+  // Touch s1 so s2 becomes the least-recently-used session.
+  await listToolNames(base, '/mcp', s1);
+
+  const s3 = await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-3' });
+  assert.equal(httpApp.sessions.size, 2);
+  assert.equal(httpApp.sessions.has(s1), true);
+  assert.equal(httpApp.sessions.has(s2), false);
+  assert.equal(httpApp.sessions.has(s3), true);
+
+  // token-1 was evicted when token-3 was cached, so verifying token-1 again calls /auth/token.
+  const authCallsBefore = api.calls.filter(call => call.url.pathname === '/auth/token').length;
+  assert.equal(authCallsBefore, 3);
+  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-1' });
+  const authCallsAfter = api.calls.filter(call => call.url.pathname === '/auth/token').length;
+  assert.equal(authCallsAfter, 4);
+});
+
+function createDeferred() {
+  let resolve: () => void = () => {};
+  const promise = new Promise<void>(res => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+test('legacy request awaiting token verification does not reinsert an evicted session', async () => {
+  const slowPostStarted = createDeferred();
+  const releaseSlowPost = createDeferred();
+  const slowDeleteStarted = createDeferred();
+  const releaseSlowDelete = createDeferred();
+
+  const api = stubPresscartApi(async call => {
+    if (call.url.pathname === '/auth/token') {
+      const auth = call.headers.get('authorization');
+      if (auth === 'Bearer slow-post-token') {
+        slowPostStarted.resolve();
+        await releaseSlowPost.promise;
+      } else if (auth === 'Bearer slow-delete-token') {
+        slowDeleteStarted.resolve();
+        await releaseSlowDelete.promise;
+      }
+      return apiJson({
+        source: 'api_token',
+        team_id: TEAM_ID,
+        token_type: 'api_token',
+        scopes: ['teams.lists'],
+        pro_pricing_enabled: false,
+      });
+    }
+    return apiJson({ error: 'unexpected' }, 404);
+  });
+  cleanups.push(api.restore);
+
+  const { base, httpApp } = await start(baseConfig({ maxSessions: 1 }));
+
+  // Initialize session 1 without an API token so the follow-up request verifies against /auth/token.
+  const s1 = await initializeSession(base, '/mcp');
+  assert.equal(httpApp.sessions.size, 1);
+
+  const stalePostPromise = sendMcp(base, '/mcp', {
+    body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    headers: sessionHeaders(s1, { 'x-presscart-api-token': 'slow-post-token' }),
+  });
+
+  await slowPostStarted.promise;
+
+  // Evict s1 by creating s2 while s1's /auth/token verification is still in flight.
+  const s2 = await initializeSession(base, '/mcp');
+  assert.equal(httpApp.sessions.size, 1);
+  assert.equal(httpApp.sessions.has(s1), false);
+  assert.equal(httpApp.sessions.has(s2), true);
+
+  releaseSlowPost.resolve();
+  const stalePost = await stalePostPromise;
+  assert.equal(stalePost.status, 404);
+  assert.deepEqual(stalePost.body, {
+    jsonrpc: '2.0',
+    error: { code: -32001, message: 'Session not found' },
+    id: null,
+  });
+  assert.equal(httpApp.sessions.size, 1);
+  assert.equal(httpApp.sessions.has(s1), false);
+  assert.equal(httpApp.sessions.has(s2), true);
+
+  // Also verify handleSessionRequest (DELETE) rejects an evicted session after slow verification.
+  const staleDeletePromise = sendMcp(base, '/mcp', {
+    method: 'DELETE',
+    headers: sessionHeaders(s2, { 'x-presscart-api-token': 'slow-delete-token' }),
+  });
+
+  await slowDeleteStarted.promise;
+
+  const s3 = await initializeSession(base, '/mcp');
+  assert.equal(httpApp.sessions.size, 1);
+  assert.equal(httpApp.sessions.has(s2), false);
+  assert.equal(httpApp.sessions.has(s3), true);
+
+  releaseSlowDelete.resolve();
+  const staleDelete = await staleDeletePromise;
+  assert.equal(staleDelete.status, 404);
+  assert.deepEqual(staleDelete.body, {
+    jsonrpc: '2.0',
+    error: { code: -32001, message: 'Session not found' },
+    id: null,
+  });
+  assert.equal(httpApp.sessions.size, 1);
+  assert.equal(httpApp.sessions.has(s2), false);
+  assert.equal(httpApp.sessions.has(s3), true);
+});
+
+test('stopAcceptingNewSessions and closeAllSessions reject new initialize requests with 503', async () => {
+  const api = stubApi();
+  const { base, httpApp } = await start(baseConfig());
+
+  await initializeSession(base, '/mcp', { 'x-presscart-api-token': API_TOKEN });
+  assert.equal(httpApp.sessions.size, 1);
+  const authCallsBeforeStop = api.calls.filter(call => call.url.pathname === '/auth/token').length;
+
+  httpApp.stopAcceptingNewSessions();
+
+  const rejectedAfterStop = await sendMcp(base, '/mcp', {
+    body: initializeRequest(),
+    headers: { 'x-presscart-api-token': 'another-token' },
+  });
+  assert.equal(rejectedAfterStop.status, 503);
+  assert.deepEqual(rejectedAfterStop.body, {
+    jsonrpc: '2.0',
+    error: { code: -32000, message: 'Server is shutting down' },
+    id: null,
+  });
+  assert.equal(httpApp.sessions.size, 1);
+  assert.equal(
+    api.calls.filter(call => call.url.pathname === '/auth/token').length,
+    authCallsBeforeStop,
+  );
+
+  await httpApp.closeAllSessions();
+  assert.equal(httpApp.sessions.size, 0);
+
+  const rejectedAfterClose = await sendMcp(base, '/mcp', {
+    body: initializeRequest(),
+  });
+  assert.equal(rejectedAfterClose.status, 503);
+  assert.deepEqual(rejectedAfterClose.body, {
+    jsonrpc: '2.0',
+    error: { code: -32000, message: 'Server is shutting down' },
+    id: null,
+  });
+  assert.equal(httpApp.sessions.size, 0);
+});
+
+test('in-flight initialize request is rejected with 503 if closeAllSessions runs before completion', async () => {
+  const authStarted = createDeferred();
+  const releaseAuth = createDeferred();
+
+  const api = stubPresscartApi(async call => {
+    if (call.url.pathname === '/auth/token') {
+      authStarted.resolve();
+      await releaseAuth.promise;
+      return apiJson({
+        source: 'api_token',
+        team_id: TEAM_ID,
+        token_type: 'api_token',
+        scopes: ['teams.lists'],
+        pro_pricing_enabled: false,
+      });
+    }
+    return apiJson({ error: 'unexpected' }, 404);
+  });
+  cleanups.push(api.restore);
+
+  const { base, httpApp } = await start(baseConfig());
+
+  const initPromise = sendMcp(base, '/mcp', {
+    body: initializeRequest(),
+    headers: { 'x-presscart-api-token': 'slow-init-token' },
+  });
+
+  await authStarted.promise;
+  await httpApp.closeAllSessions();
+  releaseAuth.resolve();
+
+  const response = await initPromise;
+  assert.equal(response.status, 503);
+  assert.deepEqual(response.body, {
+    jsonrpc: '2.0',
+    error: { code: -32000, message: 'Server is shutting down' },
+    id: null,
+  });
+  assert.equal(httpApp.sessions.size, 0);
+});
+
+test('bounded TTL cache helper sweeps exact-boundary expired entries before FIFO eviction', () => {
+  const cache = new Map<string, { expiresAt: number }>();
+  let nowMs = 1_000;
+  const isExpired = (entry: { expiresAt: number }) => nowMs >= entry.expiresAt;
+
+  // Insert an older long-lived entry and a newer short-lived entry.
+  setBoundedTtlEntry(cache, 'long', { expiresAt: 10_000 }, 2, isExpired);
+  setBoundedTtlEntry(cache, 'short', { expiresAt: 5_000 }, 2, isExpired);
+  assert.deepEqual([...cache.keys()], ['long', 'short']);
+
+  // At the exact expiry boundary of 'short', sweeping removes 'short' and preserves 'long'.
+  nowMs = 5_000;
+  setBoundedTtlEntry(cache, 'next', { expiresAt: 15_000 }, 2, isExpired);
+  assert.deepEqual([...cache.keys()], ['long', 'next']);
+
+  // When all entries are valid and full, oldest key ('long') is FIFO-evicted.
+  setBoundedTtlEntry(cache, 'newest', { expiresAt: 20_000 }, 2, isExpired);
+  assert.deepEqual([...cache.keys()], ['next', 'newest']);
+
+  // Updating an existing key refreshes its position without evicting the sibling.
+  setBoundedTtlEntry(cache, 'next', { expiresAt: 25_000 }, 2, isExpired);
+  assert.deepEqual([...cache.keys()], ['newest', 'next']);
+
+  // Direct pruneAndEvictCache respects exact boundary too.
+  nowMs = 20_000;
+  pruneAndEvictCache(cache, 2, isExpired);
+  assert.deepEqual([...cache.keys()], ['next']);
+});
+
+test('tokenCache enforces exact TTL boundary in lookup/cleanup and eagerly deletes expired entries on lookup', async () => {
+  let nowMs = 1_000;
+  let rejectTokenA = false;
+  const api = stubPresscartApi(call => {
+    if (call.url.pathname === '/auth/token') {
+      const auth = call.headers.get('authorization');
+      if (rejectTokenA && auth === 'Bearer token-a') {
+        return apiJson({ error: 'revoked' }, 401);
+      }
+      return apiJson({
+        source: 'api_token',
+        team_id: TEAM_ID,
+        token_type: 'api_token',
+        scopes: ['teams.lists'],
+        pro_pricing_enabled: false,
+      });
+    }
+    return apiJson({ error: 'unexpected' }, 404);
+  });
+  cleanups.push(api.restore);
+
+  const { base, httpApp } = await start(baseConfig({
+    maxTokenCacheEntries: 2,
+    now: () => nowMs,
+  }));
+  const countAuthCalls = (token: string) =>
+    api.calls.filter(
+      call => call.url.pathname === '/auth/token' && call.headers.get('authorization') === `Bearer ${token}`,
+    ).length;
+
+  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-a' });
+  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-b' });
+  assert.equal(countAuthCalls('token-a'), 1);
+  assert.equal(countAuthCalls('token-b'), 1);
+
+  // 1ms before the 60_000ms TTL boundary is still a cache hit.
+  nowMs = 60_999;
+  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-a' });
+  assert.equal(countAuthCalls('token-a'), 1);
+
+  // At the exact 60_000ms boundary, lookup misses, rejects revoked token, and eagerly deletes it.
+  nowMs = 61_000;
+  rejectTokenA = true;
+  const expiredResp = await sendMcp(base, '/mcp', {
+    body: initializeRequest(),
+    headers: { 'x-presscart-api-token': 'token-a' },
+  });
+  assert.equal(expiredResp.status, 401);
+  assert.equal(countAuthCalls('token-a'), 2);
+
+  // Confirm eager deletion: even if clock is 1ms before TTL, token-a is no longer cached.
+  nowMs = 60_999;
+  rejectTokenA = false;
+  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-a' });
+  assert.equal(countAuthCalls('token-a'), 3);
+
+  // cleanupExpiredState also evicts at the exact 60_000ms boundary (not 60_001ms).
+  httpApp.cleanupExpiredState(61_000);
+  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-b' });
+  assert.equal(countAuthCalls('token-b'), 2);
+});
+
+test('empty or whitespace-only allowedOrigins fails closed instead of allowing all origins', async () => {
+  stubApi();
+  for (const allowedOrigins of [[], ['   ', '']]) {
+    const { base } = await start(baseConfig({ allowedOrigins }));
+
+    const blockedPost = await sendMcp(base, '/mcp', {
+      body: initializeRequest(),
+      headers: { origin: 'https://attacker.example', 'x-presscart-api-token': API_TOKEN },
+    });
+    assert.equal(blockedPost.status, 403);
+    assert.equal(blockedPost.headers.get('access-control-allow-origin'), null);
+
+    const blockedPreflight = await fetch(`${base}/mcp`, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'https://attacker.example',
+        'access-control-request-method': 'POST',
+      },
+    });
+    assert.equal(blockedPreflight.status, 403);
+    assert.equal(blockedPreflight.headers.get('access-control-allow-origin'), null);
+
+    // Non-browser clients without an Origin header are still permitted.
+    const noOrigin = await sendMcp(base, '/mcp', {
+      body: initializeRequest(),
+      headers: { 'x-presscart-api-token': API_TOKEN },
+    });
+    assert.equal(noOrigin.status, 200);
+  }
+});
+
+test('host header validation brackets bare IPv6 addresses without miswrapping host:port entries', async () => {
+  const { base } = await start(baseConfig({
+    allowedHosts: ['2001:DB8::1', 'mcp.presscart.test:8080'],
+  }));
+
+  const ipv6 = await getWithHeaders(`${base}/health`, { host: '[2001:db8::1]:443' });
+  assert.equal(ipv6.status, 200);
+
+  const miswrappedHostPort = await getWithHeaders(`${base}/health`, { host: '[mcp.presscart.test:8080]' });
+  assert.equal(miswrappedHostPort.status, 403);
 });

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -13,6 +13,7 @@ import {
   type McpHttpResponse,
 } from './http-app.fixtures.js';
 import { startTestJwks } from './oauth-jwks.fixtures.js';
+import { formatHostForOrigin, isLoopbackHostname } from './utils/network.js';
 
 // Boots the real entrypoint so the production env wiring is covered, not just createHttpApp.
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -75,6 +76,16 @@ test('/mcp accepts the legacy origin audience and a directory route refuses it',
   assert.equal(readResourceMetadata(response), metadataUrlFor('/mcp/openai'));
 });
 
+test('the entrypoint enforces Host header validation and rejects userinfo/disallowed hosts', REQUEST_TEST, async () => {
+  const port = new URL(base).port;
+  const loopbackHost = await requestHealthWithHost(`localhost:${port}`);
+  assert.equal(loopbackHost, 200);
+
+  for (const host of ['evil.example', `evil@127.0.0.1:${port}`, `127.0.0.1:${port}/evil`]) {
+    assert.equal(await requestHealthWithHost(host), 403, host);
+  }
+});
+
 test('the entrypoint exits non-zero when its port is taken', { timeout: STARTUP_TIMEOUT_MS + STOP_TIMEOUT_MS }, async () => {
   const occupier = createServer();
   const entrypoint = spawnEntrypoint(await listenOnLoopbackPort(occupier));
@@ -88,6 +99,80 @@ test('the entrypoint exits non-zero when its port is taken', { timeout: STARTUP_
     await closeServer(occupier);
   }
 });
+
+test('network helpers classify loopback hostnames accurately and format bare IPv6 without miswrapping host:port', () => {
+  for (const loopback of ['localhost', 'LOCALHOST', '127.0.0.1', '127.0.0.42', '::1', '[::1]', ' [::1] ']) {
+    assert.equal(isLoopbackHostname(loopback), true, loopback);
+  }
+
+  for (const nonLoopback of [
+    '127.example.com',
+    '127.0.0.1.attacker.example',
+    'localhost.attacker.example',
+    '[localhost]',
+    '[127.0.0.1]',
+    '2001:db8::1',
+    'mcp.presscart.com',
+  ]) {
+    assert.equal(isLoopbackHostname(nonLoopback), false, nonLoopback);
+  }
+
+  assert.equal(formatHostForOrigin('::1'), '[::1]');
+  assert.equal(formatHostForOrigin('[::1]'), '[::1]');
+  assert.equal(formatHostForOrigin('2001:DB8::1'), '[2001:db8::1]');
+  assert.equal(formatHostForOrigin('[2001:DB8::1]'), '[2001:db8::1]');
+  assert.equal(formatHostForOrigin('example.com:8080'), 'example.com:8080');
+  assert.equal(formatHostForOrigin('127.0.0.1:8080'), '127.0.0.1:8080');
+  assert.equal(formatHostForOrigin('MCP.Presscart.Test'), 'mcp.presscart.test');
+});
+
+test('the entrypoint does not treat 127.example.com as a loopback hostname', { timeout: STARTUP_TIMEOUT_MS + STOP_TIMEOUT_MS }, async () => {
+  const port = await findFreePort();
+  const localBase = `http://127.0.0.1:${port}`;
+  const entrypoint = spawnEntrypoint(port, {
+    MCP_SERVER_URL: 'https://127.example.com/mcp',
+    MCP_OAUTH_ENABLED: 'false',
+    MCP_OAUTH_AUDIENCE: undefined,
+    MCP_OAUTH_LEGACY_AUDIENCE: undefined,
+    MCP_OAUTH_ISSUER_URL: undefined,
+    MCP_DIRECTORY_PROFILES: '',
+  });
+  try {
+    await waitForListening(entrypoint);
+    assert.equal(await requestHealthWithHost('127.example.com', localBase), 200);
+    for (const disallowed of [`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`]) {
+      assert.equal(await requestHealthWithHost(disallowed, localBase), 403, disallowed);
+    }
+  } finally {
+    await stopChild(entrypoint);
+  }
+});
+
+test('the entrypoint rejects whitespace/comma-only MCP_ALLOWED_ORIGINS instead of allowing all origins', { timeout: STARTUP_TIMEOUT_MS + STOP_TIMEOUT_MS }, async () => {
+  const port = await findFreePort();
+  const entrypoint = spawnEntrypoint(port, {
+    MCP_ALLOWED_ORIGINS: ' , ',
+  });
+  try {
+    const { code, output } = await waitForExit(entrypoint);
+    assert.notEqual(code, 0, output);
+    assert.doesNotMatch(output, /listening on/);
+    assert.match(output, /MCP_ALLOWED_ORIGINS must contain at least one non-empty origin/);
+  } finally {
+    await stopChild(entrypoint);
+  }
+});
+
+function requestHealthWithHost(host: string, targetBase = base) {
+  return new Promise<number>((resolve, reject) => {
+    const req = request(`${targetBase}/health`, { headers: { host } }, res => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode ?? 0));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
 
 async function initializeWith(path: string, audiencePath: string) {
   return sendMcp(base, path, {
@@ -111,22 +196,27 @@ async function findFreePort() {
   return port;
 }
 
-function spawnEntrypoint(port: number) {
+function spawnEntrypoint(port: number, envOverrides: Record<string, string | undefined> = {}) {
   const origin = `http://127.0.0.1:${port}`;
+  const env: Record<string, string | undefined> = {
+    PATH: process.env.PATH,
+    PRESSCART_API_URL: 'https://api.presscart.test',
+    MCP_HOST: '127.0.0.1',
+    PORT: String(port),
+    MCP_SERVER_URL: `${origin}/mcp`,
+    MCP_OAUTH_AUDIENCE: `${origin}/mcp`,
+    MCP_OAUTH_LEGACY_AUDIENCE: origin,
+    MCP_OAUTH_ENABLED: 'true',
+    MCP_OAUTH_ISSUER_URL: jwks.issuer,
+    MCP_DIRECTORY_PROFILES: 'openai,claude-directory',
+    ...envOverrides,
+  };
+  const cleanEnv = Object.fromEntries(
+    Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  );
   return spawn(process.execPath, ['--import', 'tsx', 'src/http.ts'], {
     cwd: REPO_ROOT,
-    env: {
-      PATH: process.env.PATH,
-      PRESSCART_API_URL: 'https://api.presscart.test',
-      MCP_HOST: '127.0.0.1',
-      PORT: String(port),
-      MCP_SERVER_URL: `${origin}/mcp`,
-      MCP_OAUTH_AUDIENCE: `${origin}/mcp`,
-      MCP_OAUTH_LEGACY_AUDIENCE: origin,
-      MCP_OAUTH_ENABLED: 'true',
-      MCP_OAUTH_ISSUER_URL: jwks.issuer,
-      MCP_DIRECTORY_PROFILES: 'openai,claude-directory',
-    },
+    env: cleanEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 }

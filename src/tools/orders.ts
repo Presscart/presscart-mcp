@@ -138,9 +138,23 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
   );
 }
 
-function isCheckoutPaymentDue(order: unknown): boolean {
+const SETTLED_PAYMENT_STATUSES = new Set([
+  'PAID',
+  'SUCCEEDED',
+  'REFUNDED',
+  'CANCELLED',
+  'CANCELED',
+  'VOID',
+]);
+
+const ORDER_TOTAL_PATTERN = /^(?:\$\s*-?|-?\$\s*|-?)\d+(?:\.\d+)?$/;
+
+export function isCheckoutPaymentDue(order: unknown): boolean {
   if (!isRecord(order)) return false;
-  if (typeof order.payment_status === 'string' && order.payment_status.toUpperCase() === 'PAID') {
+  if (
+    typeof order.payment_status === 'string' &&
+    SETTLED_PAYMENT_STATUSES.has(order.payment_status.trim().toUpperCase())
+  ) {
     return false;
   }
   const total = parseOrderTotal(order.total);
@@ -152,9 +166,13 @@ function isCheckoutPaymentDue(order: unknown): boolean {
 
 function parseOrderTotal(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value.trim())) {
-    const total = Number(value);
-    return Number.isFinite(total) ? total : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (ORDER_TOTAL_PATTERN.test(trimmed)) {
+      const normalized = trimmed.replace(/\$\s*/, '');
+      const total = Number(normalized);
+      return Number.isFinite(total) ? total : null;
+    }
   }
   return null;
 }

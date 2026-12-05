@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 
 process.env.PRESSCART_API_URL ??= 'https://api.presscart.test';
 
-const { requirePermission, requireTeamId, resolveProfileId } = await import('./tool-context.js');
+const {
+  requirePermission,
+  requireTeamId,
+  resolveProfileId,
+} = await import('./tool-context.js');
 
 test('leaves MCP sessions to upstream API authorization checks', () => {
   assert.doesNotThrow(() =>
