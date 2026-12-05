@@ -374,10 +374,10 @@ test('PBT [70704f1, 93ba24f] api.ts: HTTP 400 sanitization bounds length, strips
       { numRuns: 40 },
     );
 
-    // Property C: Non-400/409 statuses leak ZERO body text
+    // Property C: Non-400/409/422 statuses (including non-allowlisted 402/503) leak ZERO body text
     await fc.assert(
       fc.asyncProperty(
-        fc.integer({ min: 401, max: 599 }).filter(s => s !== 409),
+        fc.integer({ min: 401, max: 599 }).filter(s => s !== 409 && s !== 422),
         fc.string({ unit: fc.constantFrom(...ALPHA_NUM_CHARS), minLength: 8, maxLength: 16 }),
         async (status, canary) => {
           const body = {
@@ -411,6 +411,71 @@ test('PBT [70704f1, 93ba24f] api.ts: HTTP 400 sanitization bounds length, strips
         },
       ),
       { numRuns: 30 },
+    );
+
+    // Property D: 402/422/503 allowlisted and disallowed responses NEVER leak secrets, extra meta, or issues
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom(402, 422, 503),
+        fc.boolean(),
+        fc.constantFrom('APPROVAL_EMAIL_FAILED', 'APPROVAL_EMAIL_PENDING'),
+        secretPayloadArb,
+        fc.string({ unit: fc.constantFrom(...ALPHA_NUM_CHARS), minLength: 8, maxLength: 16 }),
+        fc.double({ min: 0, max: 100_000, noNaN: true, noDefaultInfinity: true }).map(n => Math.round(n * 100) / 100),
+        async (status, useAllowlistedCode, allowlisted503Code, secret, rawCanary, requiredAmount) => {
+          const canary = `CANARY_${rawCanary}`;
+          const allowlistedCode =
+            status === 402
+              ? 'INSUFFICIENT_CREDIT_BALANCE'
+              : status === 422
+                ? 'idempotency_key_reused'
+                : allowlisted503Code;
+          const code = useAllowlistedCode ? allowlistedCode : `DISALLOWED_${canary}`;
+          const body = {
+            code,
+            message: `Failure detail ${secret} ${canary}`,
+            meta: {
+              required: requiredAmount,
+              available: `BAD_${secret}`,
+              shortfall: null,
+              extra_secret: `META_${canary}_${secret}`,
+            },
+            issues: [{ path: ['secret_field'], message: secret }],
+          };
+          globalThis.fetch = (async () =>
+            new Response(JSON.stringify(body), {
+              status,
+              statusText: 'Error',
+              headers: { 'content-type': 'application/json' },
+            })) as typeof fetch;
+
+          const client = new PresscartApiClient('https://api.presscart.test', 'tok_test');
+          let caught: unknown;
+          try {
+            await client.post('/orders/checkout', {});
+          } catch (error) {
+            caught = error;
+          }
+          assert.ok(caught instanceof PresscartApiError);
+          assert.equal(caught.status, status);
+          assert.equal(caught.message.toLowerCase().includes(secret.toLowerCase()), false);
+          assert.equal(caught.message.includes(canary), false);
+          assert.equal(caught.message.includes('secret_field'), false);
+          assert.equal(caught.message.includes('invalid fields'), false);
+
+          if (!useAllowlistedCode) {
+            assert.equal(caught.message, `Presscart API request failed: ${status} Error`);
+          } else {
+            assert.ok(caught.message.includes(`code ${allowlistedCode}`));
+            if (status === 402) {
+              assert.ok(caught.message.includes(`required ${Object.is(requiredAmount, -0) ? 0 : requiredAmount}`));
+              assert.equal(caught.message.includes('available'), false);
+              assert.equal(caught.message.includes('shortfall'), false);
+            }
+          }
+        },
+      ),
+      { numRuns: 45 },
     );
   } finally {
     globalThis.fetch = originalFetch;

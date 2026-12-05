@@ -194,7 +194,7 @@ test('PBT [8dab388, fba3672, 5255520, e2e2ad6, 1b4ba23] orders.ts: isCheckoutPay
     { numRuns: 100 },
   );
 
-  // Order tool handlers never leak sensitive keys; checkout_link kept ONLY at create_order depth 0 when payment due
+  // Order tool handlers never leak sensitive keys; checkout_link kept/attached ONLY at depth 0 when payment due
   const sensitiveInjectedKeys = [
     'payment_intent_id',
     'paymentIntentId',
@@ -252,17 +252,43 @@ test('PBT [8dab388, fba3672, 5255520, e2e2ad6, 1b4ba23] orders.ts: isCheckoutPay
         const lineItems = createOutcome.parsed.line_items as Array<Record<string, unknown>>;
         assert.equal(Object.hasOwn(lineItems[0] ?? {}, 'checkout_link'), false);
 
+        const { checkout_link: _omittedCheckoutLink, ...getOrderPayload } = apiPayload;
+        void _omittedCheckoutLink;
         const getOutcome = await callMcpTool(
           'get_order',
           { team_slug: TEAM_SLUG, order_id: ORDER_ID },
-          () => jsonResponse(apiPayload),
+          () => jsonResponse(getOrderPayload),
         );
         assert.equal(getOutcome.isError, false);
         assert.ok(getOutcome.parsed);
         const getKeys = collectAllKeys(getOutcome.parsed);
-        assert.equal(getKeys.has('checkout_link'), false);
-        for (const k of sensitiveInjectedKeys) {
+        for (const k of [...sensitiveInjectedKeys, 'stripe_price_id']) {
           assert.equal(getKeys.has(k), false, `get_order leaked ${k}`);
+        }
+        const getLineItems = getOutcome.parsed.line_items as Array<Record<string, unknown>>;
+        assert.equal(Object.hasOwn(getLineItems[0] ?? {}, 'checkout_link'), false);
+        if (due) {
+          assert.equal(
+            getOutcome.parsed.checkout_link,
+            `https://app.presscart.test/orders/checkout/${String(apiPayload.reference_number)}`,
+          );
+        } else {
+          assert.equal('checkout_link' in getOutcome.parsed, false);
+          assert.equal(getKeys.has('checkout_link'), false);
+
+          const settledWithLink = await callMcpTool(
+            'get_order',
+            { team_slug: TEAM_SLUG, order_id: ORDER_ID },
+            () => jsonResponse(apiPayload),
+          );
+          assert.equal(settledWithLink.isError, false);
+          assert.ok(settledWithLink.parsed);
+          assert.equal('checkout_link' in settledWithLink.parsed, false);
+          const settledKeys = collectAllKeys(settledWithLink.parsed);
+          assert.equal(settledKeys.has('checkout_link'), false);
+          for (const k of [...sensitiveInjectedKeys, 'stripe_price_id']) {
+            assert.equal(settledKeys.has(k), false, `get_order leaked ${k}`);
+          }
         }
       },
     ),
@@ -700,7 +726,7 @@ test('PBT [70704f1] outlets.ts: get_outlet_authorization maps ONLY exact 404 "Ou
 // 5. Products Tools (src/tools/products.ts)
 // ============================================================================
 
-test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_delivery_days (null when omitted), update_product never injects null when omitted, list_product_listings defaults limit=100', async () => {
+test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_delivery_days (null when omitted), update_product never injects null when omitted and rejects inverted delivery bounds, list_product_listings defaults limit=100', async () => {
   const deliveryDayArb = fc.oneof(
     fc.constant(undefined),
     fc.constant(null),
@@ -708,7 +734,12 @@ test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_de
   );
 
   await fc.assert(
-    fc.asyncProperty(deliveryDayArb, deliveryDayArb, async (minDays, maxDays) => {
+    fc.asyncProperty(deliveryDayArb, deliveryDayArb, async (rawMinDays, rawMaxDays) => {
+      const [minDays, maxDays] =
+        typeof rawMinDays === 'number' && typeof rawMaxDays === 'number' && rawMinDays > rawMaxDays
+          ? [rawMaxDays, rawMinDays]
+          : [rawMinDays, rawMaxDays];
+
       const baseInput: Record<string, unknown> = {
         team_slug: TEAM_SLUG,
         name: 'Sponsored Feature',
@@ -738,6 +769,7 @@ test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_de
       );
       assert.equal(updateRes.isError, false);
       assert.equal(updateRes.calls.length, 1);
+      assert.equal(updateRes.calls[0]?.method, 'PATCH');
       const updateBody = JSON.parse(String(updateRes.calls[0]?.body)) as Record<string, unknown>;
       if (minDays === undefined) {
         assert.equal(Object.hasOwn(updateBody, 'min_delivery_days'), false);
@@ -749,6 +781,30 @@ test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_de
       } else {
         assert.equal(updateBody.max_delivery_days, maxDays);
       }
+    }),
+    { numRuns: 25 },
+  );
+
+  // Inverted min_delivery_days > max_delivery_days must be rejected before calling the API
+  const invertedDeliveryPairArb = fc
+    .integer({ min: 0, max: 364 })
+    .chain(maxDays => fc.integer({ min: maxDays + 1, max: 365 }).map(minDays => [minDays, maxDays] as const));
+
+  await fc.assert(
+    fc.asyncProperty(invertedDeliveryPairArb, async ([minDays, maxDays]) => {
+      const invertedRes = await callMcpTool(
+        'update_product',
+        {
+          team_slug: TEAM_SLUG,
+          product_id: PRODUCT_ID,
+          min_delivery_days: minDays,
+          max_delivery_days: maxDays,
+        },
+        () => jsonResponse({ id: PRODUCT_ID }),
+      );
+      assert.equal(invertedRes.isError, true);
+      assert.equal(invertedRes.calls.length, 0);
+      assert.match(invertedRes.text, /min_delivery_days cannot exceed max_delivery_days/);
     }),
     { numRuns: 25 },
   );

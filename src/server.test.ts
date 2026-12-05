@@ -24,16 +24,23 @@ const LEGACY_TOOL_NAMES = [
   'list_teams',
   'get_team',
   'list_profiles',
+  'get_profile',
   'update_profile',
   'list_folders',
   'create_folder',
   'rename_folder',
   'archive_folder',
   'upload_files',
+  'list_files',
+  'get_file',
+  'delete_file',
+  'move_files',
+  'delete_attachment',
   'list_outlets',
   'get_outlet',
   'create_outlet',
   'update_outlet',
+  'update_outlet_niche_offer',
   'get_outlet_statistics',
   'start_outlet_domain_verification',
   'verify_outlet_domain',
@@ -59,12 +66,17 @@ const LEGACY_TOOL_NAMES = [
   'get_order',
   'list_order_items',
   'list_profile_orders',
+  'get_team_credits',
+  'get_order_approval',
+  'list_profile_order_items',
   'create_campaign',
   'list_campaigns',
   'get_campaign',
   'update_campaign',
   'list_campaign_articles',
   'add_order_items_to_campaign',
+  'assign_order_items_to_campaign',
+  'move_order_items_to_campaign',
   'get_campaign_article_status',
   'list_comments',
   'create_comment',
@@ -76,6 +88,9 @@ const LEGACY_TOOL_NAMES = [
   'list_questionnaire_templates',
   'upload_campaign_questionnaire',
   'list_publisher_articles',
+  'get_article',
+  'get_article_order_line_items',
+  'rename_article',
   'upload_article',
   'replace_article_file',
   'get_article_compliance_check',
@@ -83,6 +98,7 @@ const LEGACY_TOOL_NAMES = [
   'submit_article',
   'request_article_writing',
   'get_publisher_agreement_status',
+  'get_publisher_onboarding_status',
 ];
 
 const EXPECTED_ANNOTATIONS = {
@@ -103,8 +119,8 @@ function directoryServer(profileId: (typeof DIRECTORY_PROFILE_IDS)[number]) {
   });
 }
 
-test('legacy server still lists exactly the current 63 tools', async () => {
-  assert.equal(LEGACY_TOOL_NAMES.length, 63);
+test('legacy server still lists exactly the current 79 tools', async () => {
+  assert.equal(LEGACY_TOOL_NAMES.length, 79);
   const { client, close } = await connectInMemoryClient(createPresscartMcpServer({}));
   try {
     const { tools } = await client.listTools();
@@ -122,6 +138,7 @@ for (const profileId of DIRECTORY_PROFILE_IDS) {
     const { client, close } = await connectInMemoryClient(directoryServer(profileId));
     try {
       const { tools } = await client.listTools();
+      assert.equal(tools.length, 10);
       assert.deepEqual(
         tools.map(tool => tool.name),
         [...DIRECTORY_PROFILES[profileId].tools],
