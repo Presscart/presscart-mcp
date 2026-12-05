@@ -3,10 +3,18 @@ import { createServer } from 'node:http';
 import { after, before, test } from 'node:test';
 
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server';
 
 import { closeServer, listenOnLoopbackPort } from './http-app.fixtures.js';
 import { startTestJwks, type TestJwks } from './oauth-jwks.fixtures.js';
 import { createSupabaseJwkSet, SupabaseOAuthVerifier } from './supabase-oauth.js';
+
+function isInvalidTokenError(pattern: RegExp) {
+  return (error: unknown) =>
+    error instanceof OAuthError &&
+    error.code === OAuthErrorCode.InvalidToken &&
+    pattern.test(error.message);
+}
 
 const canonical = new URL('https://mcp.presscart.com/mcp');
 const legacy = new URL('https://mcp.presscart.com');
@@ -36,7 +44,10 @@ test('accepts a configured legacy audience but still reports the canonical resou
 test('rejects the legacy audience when compatibility is not configured', async () => {
   const verifier = new SupabaseOAuthVerifier({ issuerUrl: issuer, audiences: [canonical], resource: canonical });
   const signed = await jwks.sign(legacy.href.replace(/\/$/, ''));
-  await assert.rejects(() => verifier.verifyAccessToken(signed), /Invalid or expired token/);
+  await assert.rejects(
+    () => verifier.verifyAccessToken(signed),
+    isInvalidTokenError(/Invalid or expired token/),
+  );
 });
 
 test('a directory verifier accepts only its own audience', async () => {
@@ -44,14 +55,21 @@ test('a directory verifier accepts only its own audience', async () => {
   assert.equal((await verifier.verifyAccessToken(await jwks.sign(openai.href))).resource?.href, openai.href);
   for (const audience of [canonical.href, legacy.href.replace(/\/$/, '')]) {
     const signed = await jwks.sign(audience);
-    await assert.rejects(() => verifier.verifyAccessToken(signed), /Invalid or expired token/, audience);
+    await assert.rejects(
+      () => verifier.verifyAccessToken(signed),
+      isInvalidTokenError(/Invalid or expired token/),
+      audience,
+    );
   }
 });
 
 test('the canonical verifier rejects a directory-audience token', async () => {
   const verifier = new SupabaseOAuthVerifier({ issuerUrl: issuer, audiences: [canonical], resource: canonical });
   const directoryToken = await jwks.sign(openai.href);
-  await assert.rejects(() => verifier.verifyAccessToken(directoryToken), /Invalid or expired token/);
+  await assert.rejects(
+    () => verifier.verifyAccessToken(directoryToken),
+    isInvalidTokenError(/Invalid or expired token/),
+  );
 });
 
 test('rejects non-expiring JWTs and unapproved signing algorithms', async () => {
@@ -83,7 +101,10 @@ test('rejects non-expiring JWTs and unapproved signing algorithms', async () => 
       .setAudience(canonical.href)
       .sign(privateKey);
 
-    await assert.rejects(() => verifier.verifyAccessToken(nonExpiringToken), /Invalid token claims/);
+    await assert.rejects(
+      () => verifier.verifyAccessToken(nonExpiringToken),
+      isInvalidTokenError(/Invalid token claims/),
+    );
 
     const hs256Token = await new SignJWT({
       client_id: 'client-1',
@@ -96,7 +117,10 @@ test('rejects non-expiring JWTs and unapproved signing algorithms', async () => 
       .setExpirationTime('5m')
       .sign(new TextEncoder().encode('symmetric-secret-must-be-rejected'));
 
-    await assert.rejects(() => verifier.verifyAccessToken(hs256Token), /Invalid or expired token/);
+    await assert.rejects(
+      () => verifier.verifyAccessToken(hs256Token),
+      isInvalidTokenError(/Invalid or expired token/),
+    );
   } finally {
     await closeServer(server);
   }
@@ -163,14 +187,14 @@ test('caches verified tokens within TTL, strictly enforces exp, and shares one J
     assert.equal(jwksRequests, 1);
     await assert.rejects(
       () => openaiVerifier.verifyAccessToken(shortLivedCanonical),
-      /Invalid or expired token/,
+      isInvalidTokenError(/Invalid or expired token/),
     );
 
     // Advancing clock past exp (5s < 15s cache max) must NOT serve a stale cached entry.
     nowMs += 5_000;
     await assert.rejects(
       () => canonicalVerifier.verifyAccessToken(shortLivedCanonical),
-      /Invalid or expired token/,
+      isInvalidTokenError(/Invalid or expired token/),
     );
   } finally {
     await closeServer(server);

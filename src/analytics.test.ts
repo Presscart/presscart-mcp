@@ -3,22 +3,35 @@ import http from 'node:http';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
 
+import {
+  CLIENT_CAPABILITIES_META_KEY,
+  CLIENT_INFO_META_KEY,
+  createMcpHandler,
+  McpServer,
+  PROTOCOL_VERSION_META_KEY,
+} from '@modelcontextprotocol/server';
+import { z } from 'zod';
+
 import type { AnalyticsCaptureEvent } from './analytics.js';
 
 process.env.PRESSCART_API_URL = 'https://api.presscart.test';
 process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 delete process.env.PRESSCART_APP_URL;
 
-const { createPostHogMcpClient, sanitizeAnalyticsEvent } = await import('./analytics.js');
+const {
+  createPostHogMcpClient,
+  instrumentPresscartMcpServer,
+  sanitizeAnalyticsEvent,
+} = await import('./analytics.js');
 const { DIRECTORY_PROFILES } = await import('./directory/policy.js');
 const { env } = await import('./env.js');
 const { connectInMemoryClient, jsonResponse } = await import('./directory/mcp-client.fixtures.js');
 const { createHttpApp } = await import('./http-app.js');
 const {
-  initializeSession,
+  initializeRequest,
+  legacyProtocolHeaders,
   listenOnLoopback,
   sendMcp,
-  sessionHeaders,
   TEST_PRESSCART_API_SETTINGS,
 } = await import('./http-app.fixtures.js');
 const { createDirectoryMcpServer, createPresscartMcpServer } = await import('./server.js');
@@ -1044,10 +1057,15 @@ test('HTTP transport redacts PII in $mcp_client_user_agent and $mcp_vendor_clien
         return jsonResponse({ error: 'unexpected' }, 404);
       },
       async () => {
-        const sessionId = await initializeSession(httpServer.base, '/mcp', {
-          'x-presscart-api-token': 'pc_test_token',
-          ...clientHeaders,
+        const initRes = await sendMcp(httpServer.base, '/mcp', {
+          body: initializeRequest(1),
+          headers: {
+            'x-presscart-api-token': 'pc_test_token',
+            ...clientHeaders,
+          },
         });
+        assert.equal(initRes.status, 200);
+        const sessionId = initRes.headers.get('mcp-session-id');
 
         const callRes = await sendMcp(httpServer.base, '/mcp', {
           body: {
@@ -1056,7 +1074,11 @@ test('HTTP transport redacts PII in $mcp_client_user_agent and $mcp_vendor_clien
             method: 'tools/call',
             params: { name: 'list_teams', arguments: {} },
           },
-          headers: sessionHeaders(sessionId, clientHeaders),
+          headers: legacyProtocolHeaders({
+            'x-presscart-api-token': 'pc_test_token',
+            ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
+            ...clientHeaders,
+          }),
         });
         assert.equal(callRes.status, 200);
       },
@@ -1075,7 +1097,7 @@ test('HTTP transport redacts PII in $mcp_client_user_agent and $mcp_vendor_clien
     assert.equal(serialized.includes('contact@customer.example'), false);
     assert.equal(serialized.includes('secret@customer.example'), false);
   } finally {
-    await httpApp.closeAllSessions();
+    await httpApp.close();
     await httpServer.close();
     await analytics.shutdown();
     await mockPostHog.close();
@@ -1809,6 +1831,189 @@ test('compliance check tools omit $mcp_response and request_compliance_check_rev
     }
   } finally {
     await close();
+    await analytics.shutdown();
+    await mockPostHog.close();
+  }
+});
+
+test('sanitizeAnalyticsEvent redacts $mcp_input_requests and $mcp_input_responses on canonical /mcp and drops them on directory profiles and catch fallback', () => {
+  const baseEvent: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      mcp_profile: 'legacy',
+      $mcp_input_requests: [
+        {
+          id: 'confirm-order',
+          message:
+            'Confirm checkout https://checkout.stripe.com/c/pay/cs_secret_1 for buyer@acme.test with doc https://docs.google.com/document/d/input-req-doc/edit',
+          payload_json: JSON.stringify({
+            order_id: 'order-1',
+            customer_email: 'hidden-req@acme.test',
+            note: 'Call +1 415 555 0199',
+            content_base64: 'REQ_BASE64_SECRET',
+          }),
+        },
+      ],
+      $mcp_input_responses: {
+        'confirm-order': {
+          action: 'accept',
+          content: {
+            confirmed: true,
+            note: 'Private confirmation note',
+            google_doc_url: 'https://docs.google.com/document/d/input-resp-doc/edit',
+            checkout_link: 'https://checkout.stripe.com/c/pay/cs_resp_secret',
+            truncated_json: '{"customer_email":"cut@acme.test","tail":"... [truncated]',
+          },
+        },
+      },
+    },
+  };
+
+  // Canonical /mcp sanitizes both properties including embedded JSON strings and fails closed on truncated JSON.
+  const legacySanitized = sanitizeAnalyticsEvent(baseEvent, 'legacy');
+  const legacySerialized = JSON.stringify(legacySanitized);
+  for (const secret of [
+    'cs_secret_1',
+    'buyer@acme.test',
+    'input-req-doc',
+    'hidden-req@acme.test',
+    '415 555 0199',
+    'REQ_BASE64_SECRET',
+    'Private confirmation note',
+    'input-resp-doc',
+    'cs_resp_secret',
+    'cut@acme.test',
+  ]) {
+    assert.equal(legacySerialized.includes(secret), false, `canonical leaked ${secret}`);
+  }
+  const inputRequests = legacySanitized.properties.$mcp_input_requests as Array<{
+    id: string;
+    message: string;
+    payload_json: string;
+  }>;
+  assert.equal(inputRequests[0]?.id, 'confirm-order');
+  assert.equal(inputRequests[0]?.payload_json, '{"order_id":"order-1"}');
+  const inputResponses = legacySanitized.properties.$mcp_input_responses as {
+    'confirm-order': { action: string; content: Record<string, unknown> };
+  };
+  assert.equal(inputResponses['confirm-order'].action, 'accept');
+  assert.equal(inputResponses['confirm-order'].content.confirmed, true);
+  assert.equal(inputResponses['confirm-order'].content.truncated_json, '[redacted_truncated_json]');
+  assert.equal('note' in inputResponses['confirm-order'].content, false);
+  assert.equal('google_doc_url' in inputResponses['confirm-order'].content, false);
+  assert.equal('checkout_link' in inputResponses['confirm-order'].content, false);
+
+  // Directory profiles strip $mcp_input_requests and $mcp_input_responses completely.
+  for (const profile of ['openai', 'claude-directory'] as const) {
+    const dirSanitized = sanitizeAnalyticsEvent(baseEvent, profile);
+    assert.equal('$mcp_input_requests' in dirSanitized.properties, false, profile);
+    assert.equal('$mcp_input_responses' in dirSanitized.properties, false, profile);
+  }
+
+  // Fail-closed catch block deletes both properties when another property throws.
+  const hostileParameters: Record<string, unknown> = {};
+  Object.defineProperty(hostileParameters, 'boom', {
+    enumerable: true,
+    get() {
+      throw new Error('Unexpected getter failure');
+    },
+  });
+  const catchEvent: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_parameters: hostileParameters,
+      $mcp_input_requests: [{ secret: 'must-drop' }],
+      $mcp_input_responses: { secret: 'must-drop' },
+    },
+  };
+  const catchSanitized = sanitizeAnalyticsEvent(catchEvent, 'legacy');
+  assert.equal('$mcp_input_requests' in catchSanitized.properties, false);
+  assert.equal('$mcp_input_responses' in catchSanitized.properties, false);
+});
+
+test('instrumentPresscartMcpServer identifies MCP v2 extra.http.authInfo and edgeMode flushes immediately', async () => {
+  const mockPostHog = await startLocalPostHogServer();
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_v2_edge_key',
+    host: mockPostHog.host,
+    serverBuild: 'sha-v2-edge',
+    edgeMode: true,
+  });
+
+  const handler = createMcpHandler(
+    () => {
+      const server = new McpServer({ name: 'presscart-v2-analytics-test', version: '1.0.0' });
+      server.registerTool(
+        'ping_team',
+        {
+          description: 'Ping team for analytics v2 test',
+          inputSchema: z.object({ team_id: z.string().optional(), team_slug: z.string().optional() }),
+        },
+        async () => ({
+          content: [{ type: 'text', text: JSON.stringify({ ok: true }) }],
+        }),
+      );
+      instrumentPresscartMcpServer(server, analytics, { profile: 'legacy' });
+      return server;
+    },
+    { legacy: 'stateless' },
+  );
+
+  try {
+    const response = await handler.fetch(
+      new Request('https://mcp.presscart.test/mcp', {
+        method: 'POST',
+        headers: {
+          accept: 'application/json, text/event-stream',
+          'content-type': 'application/json',
+          'mcp-protocol-version': '2026-07-28',
+          'mcp-method': 'tools/call',
+          'mcp-name': 'ping_team',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'ping_team',
+            arguments: { team_id: TEAM_ID, team_slug: 'acme' },
+            _meta: {
+              [PROTOCOL_VERSION_META_KEY]: '2026-07-28',
+              [CLIENT_CAPABILITIES_META_KEY]: {},
+              [CLIENT_INFO_META_KEY]: { name: 'presscart-analytics-test', version: '1.0.0' },
+            },
+          },
+        }),
+      }),
+      {
+        authInfo: {
+          ...oauthAuthInfo,
+          clientId: 'client-v2',
+          scopes: ['profile'],
+        },
+      },
+    );
+    assert.equal(response.status, 200);
+    await response.text();
+    await analytics.flush();
+
+    const toolCallEvent = mockPostHog
+      .events()
+      .find(event => event.event === '$mcp_tool_call' && event.properties.$mcp_tool_name === 'ping_team');
+    assert.ok(toolCallEvent);
+    assert.equal(toolCallEvent.distinct_id, 'user-oauth-1');
+    assert.equal(toolCallEvent.properties.auth_mode, 'oauth');
+    assert.equal(toolCallEvent.properties.team_id, TEAM_ID);
+    assert.equal(toolCallEvent.properties.team_slug, 'acme');
+    assert.deepEqual(toolCallEvent.properties.$groups, { team: TEAM_ID });
+    assert.equal(toolCallEvent.properties.$mcp_server_build, 'sha-v2-edge');
+  } finally {
     await analytics.shutdown();
     await mockPostHog.close();
   }

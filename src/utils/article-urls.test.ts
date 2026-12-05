@@ -10,6 +10,7 @@ const {
   containsGoogleDocUrl,
   CONTROL_CHAR_PATTERN,
   getArticleLiveUrl,
+  getPresscartAppUrl,
   omitInternalArticleUrls,
   parseSafeHttpUrl,
   redactGoogleDocUrls,
@@ -544,4 +545,47 @@ test('jsonResult produces compact JSON text while preserving structuredContent',
   const result = jsonResult(payload);
   assert.equal(result.content[0].text, '{"id":"a1","nested":{"ok":true,"count":2}}');
   assert.deepEqual(result.structuredContent, payload);
+});
+
+test('explicit AppUrlConfig injection overrides process.env and never serves stale cached origins', () => {
+  const stagingConfig = { presscartApiUrl: 'https://staging-api.presscart.com' };
+  const customConfig = {
+    presscartApiUrl: 'https://api.presscart.com',
+    presscartAppUrl: 'https://custom-app.presscart.test',
+  };
+
+  assert.equal(getPresscartAppUrl(stagingConfig), 'https://staging.presscart.com');
+  assert.equal(
+    buildPublisherArticlePageUrl('article-1', stagingConfig),
+    'https://staging.presscart.com/publisher/articles/article-1',
+  );
+  assert.equal(
+    safeBuildPublisherArticlePageUrl('article-1', customConfig),
+    'https://custom-app.presscart.test/publisher/articles/article-1',
+  );
+
+  // Rapidly switching origins on identical campaign segments must not hit a stale prefix cache.
+  const campaignParams = {
+    teamSlug: 'acme',
+    profileId: 'p1',
+    campaignId: 'c1',
+    articleId: 'a1',
+  };
+  assert.equal(
+    buildCampaignArticlePageUrl(campaignParams, stagingConfig),
+    'https://staging.presscart.com/acme/profiles/p1/campaigns/c1/articles/a1',
+  );
+  assert.equal(
+    buildCampaignArticlePageUrl(campaignParams, customConfig),
+    'https://custom-app.presscart.test/acme/profiles/p1/campaigns/c1/articles/a1',
+  );
+  assert.equal(
+    safeBuildCampaignArticlePageUrl(campaignParams, stagingConfig),
+    'https://staging.presscart.com/acme/profiles/p1/campaigns/c1/articles/a1',
+  );
+  // Falling back to process.env (omitted config) still resolves to the env-derived origin.
+  assert.equal(
+    buildCampaignArticlePageUrl(campaignParams),
+    'https://app.presscart.test/acme/profiles/p1/campaigns/c1/articles/a1',
+  );
 });

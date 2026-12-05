@@ -1,6 +1,11 @@
-import { env } from '../env.js';
+import { getProcessEnv } from '../env.js';
 import { isPlainObject } from './is-record.js';
 import { encodePathSegment } from './url-segments.js';
+
+export type AppUrlConfig = {
+  presscartApiUrl: string;
+  presscartAppUrl?: string;
+};
 
 const OMITTED_ARTICLE_URL_FIELDS = new Set([
   'brief_google_doc_url',
@@ -48,9 +53,17 @@ let lastCampaignProfileId = '';
 let lastCampaignId = '';
 let lastCampaignPrefix = '';
 
-function resolveAppUrl(): CachedAppUrl {
-  const envAppUrl = env.PRESSCART_APP_URL;
-  const envApiUrl = env.PRESSCART_API_URL;
+function resolveAppUrl(config?: AppUrlConfig): CachedAppUrl {
+  let envAppUrl: string | undefined;
+  let envApiUrl: string;
+  if (config !== undefined) {
+    envAppUrl = config.presscartAppUrl;
+    envApiUrl = config.presscartApiUrl;
+  } else {
+    const processEnv = getProcessEnv();
+    envAppUrl = processEnv.PRESSCART_APP_URL;
+    envApiUrl = processEnv.PRESSCART_API_URL;
+  }
   if (
     cachedAppUrl !== null &&
     cachedAppUrl.envAppUrl === envAppUrl &&
@@ -96,8 +109,8 @@ function resolveAppUrl(): CachedAppUrl {
   return cachedAppUrl;
 }
 
-export function buildPublisherArticlePageUrl(articleId: string) {
-  const resolved = resolveAppUrl();
+export function buildPublisherArticlePageUrl(articleId: string, config?: AppUrlConfig) {
+  const resolved = resolveAppUrl(config);
   if (resolved.canUseOriginFastPath && SAFE_UNRESERVED_SEGMENT.test(articleId)) {
     return `${resolved.origin}/publisher/articles/${articleId}`;
   }
@@ -116,13 +129,16 @@ export function buildPublisherArticlePageUrl(articleId: string) {
   return built.toString();
 }
 
-export function buildCampaignArticlePageUrl(params: {
-  teamSlug: string;
-  profileId: string;
-  campaignId: string;
-  articleId: string;
-}) {
-  const resolved = resolveAppUrl();
+export function buildCampaignArticlePageUrl(
+  params: {
+    teamSlug: string;
+    profileId: string;
+    campaignId: string;
+    articleId: string;
+  },
+  config?: AppUrlConfig,
+) {
+  const resolved = resolveAppUrl(config);
   if (resolved.canUseOriginFastPath && SAFE_UNRESERVED_SEGMENT.test(params.articleId)) {
     if (
       resolved.origin === lastCampaignOrigin &&
@@ -167,32 +183,39 @@ export function buildCampaignArticlePageUrl(params: {
 }
 
 export function safeBuildPublisherArticlePageUrl(
-  articleId: string | null | undefined
+  articleId: string | null | undefined,
+  config?: AppUrlConfig,
 ): string | null {
   if (!articleId) return null;
   try {
-    return buildPublisherArticlePageUrl(articleId);
+    return buildPublisherArticlePageUrl(articleId, config);
   } catch {
     return null;
   }
 }
 
-export function safeBuildCampaignArticlePageUrl(params: {
-  teamSlug: string | null | undefined;
-  profileId?: string | null;
-  campaignId: string | null | undefined;
-  articleId?: string | null;
-}): string | null {
+export function safeBuildCampaignArticlePageUrl(
+  params: {
+    teamSlug: string | null | undefined;
+    profileId?: string | null;
+    campaignId: string | null | undefined;
+    articleId?: string | null;
+  },
+  config?: AppUrlConfig,
+): string | null {
   if (!params.teamSlug || !params.profileId || !params.campaignId || !params.articleId) {
     return null;
   }
   try {
-    return buildCampaignArticlePageUrl({
-      teamSlug: params.teamSlug,
-      profileId: params.profileId,
-      campaignId: params.campaignId,
-      articleId: params.articleId,
-    });
+    return buildCampaignArticlePageUrl(
+      {
+        teamSlug: params.teamSlug,
+        profileId: params.profileId,
+        campaignId: params.campaignId,
+        articleId: params.articleId,
+      },
+      config,
+    );
   } catch {
     return null;
   }
@@ -398,6 +421,6 @@ export function omitInternalArticleUrls(value: unknown): unknown {
   });
 }
 
-export function getPresscartAppUrl() {
-  return resolveAppUrl().appUrl;
+export function getPresscartAppUrl(config?: AppUrlConfig) {
+  return resolveAppUrl(config).appUrl;
 }

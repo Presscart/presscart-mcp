@@ -1,6 +1,5 @@
 import { createRemoteJWKSet, errors as joseErrors, jwtVerify, type JWTPayload } from 'jose';
-import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
+import { OAuthError, OAuthErrorCode, type AuthInfo } from '@modelcontextprotocol/server';
 
 import { setBoundedTtlEntry } from './utils/bounded-cache.js';
 
@@ -76,9 +75,9 @@ export class SupabaseOAuthVerifier {
 
       return authInfo;
     } catch (error) {
-      if (error instanceof InvalidTokenError) throw error;
+      if (error instanceof OAuthError) throw error;
       if (error instanceof joseErrors.JOSEError) {
-        throw new InvalidTokenError('Invalid or expired token');
+        throw new OAuthError(OAuthErrorCode.InvalidToken, 'Invalid or expired token');
       }
 
       throw error;
@@ -116,7 +115,7 @@ function toAuthInfo(
   const exp = payload.exp;
 
   if (!clientId || !grantId || !subject || typeof exp !== 'number' || !Number.isFinite(exp)) {
-    throw new InvalidTokenError('Invalid token claims');
+    throw new OAuthError(OAuthErrorCode.InvalidToken, 'Invalid token claims');
   }
 
   return {

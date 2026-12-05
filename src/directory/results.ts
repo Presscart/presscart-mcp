@@ -1,4 +1,8 @@
-import { parseSafeHttpUrl, safeBuildCampaignArticlePageUrl } from '../utils/article-urls.js';
+import {
+  parseSafeHttpUrl,
+  safeBuildCampaignArticlePageUrl,
+  type AppUrlConfig,
+} from '../utils/article-urls.js';
 import type { AuthInfoLike } from '../utils/tool-context.js';
 import type {
   GetCampaignArticleStatusResult,
@@ -177,7 +181,8 @@ export function buildGetCampaignResult(response: unknown): GetCampaignResult {
 
 export function buildListCampaignArticlesResult(
   response: unknown,
-  context: CampaignArticleUrlContext
+  context: CampaignArticleUrlContext,
+  appUrlConfig?: AppUrlConfig
 ): ListCampaignArticlesResult {
   const envelope = asRecord(response);
   return {
@@ -190,7 +195,7 @@ export function buildListCampaignArticlesResult(
         id: articleId,
         name: readString(article, 'name'),
         live_url: readHttpUrl(article, 'live_url'),
-        article_page_url: safeBuildCampaignArticlePageUrl({ ...context, articleId }),
+        article_page_url: safeBuildCampaignArticlePageUrl({ ...context, articleId }, appUrlConfig),
         status:
           firstStatus === undefined
             ? null

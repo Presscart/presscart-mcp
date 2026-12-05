@@ -1,4 +1,4 @@
-import { Buffer } from 'node:buffer';
+import { decodeStrictBase64 } from './base64.js';
 
 export const ACCEPTED_UPLOAD_MIME_TYPES = [
   'image/jpeg',
@@ -27,8 +27,6 @@ const MAX_UPLOAD_FILES = 5;
 const MAX_DOCUMENT_BYTES = 50 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const DATA_URL_BASE64_PREFIX = /^data:[^;,]+(?:;[^;,=]+=[^;,]+)*;base64,/i;
-const STRICT_BASE64_PATTERN =
-  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const UNSAFE_FILE_NAME_PATTERN = /[/\\\u0000-\u001f\u007f]|\.\./;
 
@@ -120,7 +118,7 @@ function validateUploadFile(file: UploadFileInput, size: number) {
   }
 }
 
-function decodeBase64File(contentBase64: string) {
+function decodeBase64File(contentBase64: string): Uint8Array<ArrayBuffer> {
   const trimmed = contentBase64.trim();
   let payload: string;
 
@@ -139,13 +137,14 @@ function decodeBase64File(contentBase64: string) {
     throw new Error('content_base64 must contain file data.');
   }
 
-  if (!STRICT_BASE64_PATTERN.test(compact)) {
+  let bytes: Uint8Array<ArrayBuffer>;
+  try {
+    bytes = decodeStrictBase64(compact);
+  } catch {
     throw new Error('content_base64 must be valid base64.');
   }
 
-  const bytes = Buffer.from(compact, 'base64');
-
-  if (!bytes.length) {
+  if (!bytes.byteLength) {
     throw new Error('content_base64 must contain file data.');
   }
 

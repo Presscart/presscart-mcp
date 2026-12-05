@@ -1,4 +1,4 @@
-import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
+import type { ToolAnnotations } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import type { ServerOptions, ToolExtraLike } from '../../utils/tool-context.js';
@@ -39,7 +39,7 @@ export type DirectoryToolDefinition = Readonly<{
   name: DirectoryToolName;
   title: string;
   description: string;
-  inputSchema: z.ZodRawShape;
+  inputSchema: z.ZodObject<z.ZodRawShape>;
   outputSchema: DirectoryResultSchema;
   annotations: ToolAnnotations;
   annotationReason: string;
@@ -66,7 +66,7 @@ export function defineDirectoryTool<
     name: config.name,
     title: config.title,
     description: config.description,
-    inputSchema: config.inputSchema,
+    inputSchema: inputObject,
     outputSchema: config.outputSchema,
     annotations: DIRECTORY_READ_ONLY_ANNOTATIONS,
     annotationReason: DIRECTORY_READ_ONLY_ANNOTATION_REASON,
