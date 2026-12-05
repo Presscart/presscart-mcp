@@ -116,7 +116,11 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
           : undefined
       );
 
-      if (isRecord(response) && response.status === 'pending_approval') {
+      if (
+        isRecord(response) &&
+        typeof response.status === 'string' &&
+        response.status.trim().toUpperCase() === 'PENDING_APPROVAL'
+      ) {
         return jsonResult(sanitizeSensitiveFields(normalizePriceFields(response)));
       }
 
@@ -320,6 +324,8 @@ const SETTLED_ORDER_STATUSES = new Set([
   'VOID',
   'EXPIRED',
   'FAILED',
+  'PENDING_APPROVAL',
+  'DECLINED',
 ]);
 
 const ORDER_TOTAL_PATTERN = /^(?:\$\s*-?|-?\$\s*|-?)\d+(?:\.\d+)?$/;

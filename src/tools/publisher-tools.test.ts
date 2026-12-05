@@ -1030,6 +1030,9 @@ test('update_outlet_niche omits offered from its schema, documents informational
     const description = tool.description ?? '';
     assert.match(description, /informational editorial topic restriction/i);
     assert.match(description, /cannot offer paid niche add-ons or change pricing via MCP/i);
+    assert.match(description, /NO or null/i);
+    assert.match(description, /offered:\s*false/i);
+    assert.match(description, /repricing.*unpaid orders/i);
 
     const schema = tool.inputSchema as {
       properties?: Record<string, unknown>;
@@ -1354,15 +1357,40 @@ test('get_publisher_onboarding_status reports pending application, zero outlets,
   );
 });
 
-test('update_product rejects non-URL example_links locally', async () => {
-  const { result, calls } = await callTool('update_product', {
-    team_slug: TEAM_SLUG,
-    product_id: PRODUCT_ID,
-    example_links: [{ url: 'not-a-valid-url' }],
-  });
+test('update_product accepts schemeless example_links while rejecting empty or whitespace URLs locally', async () => {
+  for (const invalidUrl of ['', '   ']) {
+    const { result, calls } = await callTool('update_product', {
+      team_slug: TEAM_SLUG,
+      product_id: PRODUCT_ID,
+      example_links: [{ url: invalidUrl }],
+    });
 
-  assert.equal(result.isError, true);
-  assert.equal(calls.length, 0);
+    assert.equal(result.isError, true, JSON.stringify(invalidUrl));
+    assert.equal(calls.length, 0, JSON.stringify(invalidUrl));
+  }
+
+  const { result, calls } = await callTool(
+    'update_product',
+    {
+      team_slug: TEAM_SLUG,
+      product_id: PRODUCT_ID,
+      example_links: [
+        { id: 'link-1', url: '  example.com/article  ' },
+        { url: 'example.com/feature' },
+      ],
+    },
+    () => jsonResponse({ id: PRODUCT_ID })
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.method, 'PATCH');
+  assert.deepEqual(getJsonBody(calls[0]), {
+    example_links: [
+      { id: 'link-1', url: 'example.com/article' },
+      { url: 'example.com/feature' },
+    ],
+  });
 });
 
 test('update_product rejects one-sided numeric delivery bounds locally while allowing paired, null, and omitted combinations', async () => {
@@ -1640,4 +1668,46 @@ test('get_publisher_onboarding_status requires explicit null or valid ISO agreem
   assert.equal(unsigned.signature_check, 'complete');
   assert.equal(unsigned.is_accepted, false);
   assert.equal(unsigned.status, 'unsigned');
+});
+
+test('get_publisher_onboarding_status does not mark onboarding complete when an active publisher still has PENDING_AGREEMENT outlets', async () => {
+  const { result } = await callTool(
+    'get_publisher_onboarding_status',
+    { team_slug: TEAM_SLUG },
+    call => {
+      if (call.url.pathname === `/teams/slug/${TEAM_SLUG}`) {
+        return jsonResponse({
+          id: TEAM_ID,
+          slug: TEAM_SLUG,
+          name: 'Acme Media',
+          is_publisher: true,
+          applied_at: '2026-09-01T10:00:00.000Z',
+          agreement_signed_at: '2026-09-10T12:00:00.000Z',
+          publisher_pending_outlet_cap: 10,
+        });
+      }
+      if (call.url.pathname === '/agreements/publisher_agreement') {
+        return jsonResponse(unsignedAgreement);
+      }
+      if (call.url.pathname === `/teams/${TEAM_SLUG}/outlets/stats`) {
+        return jsonResponse({
+          total_records: 2,
+          status_counts: {
+            ACTIVE: 1,
+            PENDING_AGREEMENT: 1,
+            DRAFT: 0,
+            PENDING_REVIEW: 0,
+            PENDING_VERIFICATION: 0,
+          },
+        });
+      }
+      return jsonResponse({ message: 'unexpected' }, 404);
+    }
+  );
+
+  assert.notEqual(result.isError, true);
+  const nextStep = String(result.structuredContent?.next_step);
+  assert.match(nextStep, /active with live outlets/i);
+  assert.match(nextStep, /remaining draft or pending outlets/i);
+  assert.doesNotMatch(nextStep, /onboarding is complete/i);
 });

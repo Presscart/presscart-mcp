@@ -132,8 +132,10 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
           .number()
           .int()
           .min(1800)
-          .max(new Date().getFullYear())
           .nullable()
+          .refine(year => year === null || year <= new Date().getFullYear(), {
+            message: 'founded_year cannot be in the future.',
+          })
           .optional()
           .describe(
             'Four-digit founding year between 1800 and the current year, or null to clear it.'

@@ -196,7 +196,7 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Update Outlet Niche Topic Restriction',
       description:
-        'Update an informational editorial topic restriction (acceptance and notes) for a niche on an outlet owned by the selected publisher team (PATCH). Sets informational topic restrictions only — publishers cannot offer paid niche add-ons or change pricing via MCP. Always provide both acceptance (YES, MAYBE, NO, or null to clear) and notes (trimmed 1-2000 chars without null bytes, or null to clear).',
+        'Update an informational editorial topic restriction (acceptance and notes) for a niche on an outlet owned by the selected publisher team (PATCH). Sets informational topic restrictions only — publishers can only submit acceptance and notes and cannot offer paid niche add-ons or change pricing via MCP (nor enable paid niche add-ons). Side effect: setting acceptance to NO or null automatically withdraws (offered: false) any existing Presscart-configured paid add-on for that niche and queues repricing for unpaid orders. Always provide both acceptance (YES, MAYBE, NO, or null to clear) and notes (trimmed 1-2000 chars without null bytes, or null to clear).',
       inputSchema: {
         team_slug: teamSlugSchema,
         outlet_id: z.string().uuid(),

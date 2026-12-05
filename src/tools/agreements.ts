@@ -333,7 +333,7 @@ function resolveOnboardingNextStep(params: {
   const draft = counts.DRAFT ?? 0;
 
   if (active > 0) {
-    if (pendingVerification > 0 || pendingReview > 0 || draft > 0) {
+    if (pendingVerification > 0 || pendingReview > 0 || pendingAgreement > 0 || draft > 0) {
       return 'Publisher onboarding is active with live outlets. Continue managing live listings or finish verifying and submitting remaining draft or pending outlets.';
     }
     return 'Publisher onboarding is complete and outlets are live.';

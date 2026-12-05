@@ -443,3 +443,27 @@ test('toSnakeCase handles delimited/padded keys and runs in linear time on long 
   assert.equal(normalized, 'a'.repeat(32_768));
   assert.ok(elapsedMs < 100, `expected linear-time toSnakeCase (<100ms), took ${elapsedMs.toFixed(1)}ms`);
 });
+
+test('preserves exact customer_retention_strategy key while stripping customer identifiers, emails, and Stripe fields', () => {
+  assert.deepEqual(
+    sanitizeSensitiveFields({
+      id: 'profile-1',
+      additional_information: {
+        customer_retention_strategy: 'Quarterly business reviews and dedicated onboarding.',
+        customerRetentionStrategy: 'Annual renewal workshops.',
+        customer_id: 'cus_123',
+        stripe_customer_id: 'cus_stripe_123',
+        customer_email: 'customer@example.com',
+        customers: ['cus_1'],
+        customer_retention_strategy_email: 'leak@example.com',
+      },
+    }),
+    {
+      id: 'profile-1',
+      additional_information: {
+        customer_retention_strategy: 'Quarterly business reviews and dedicated onboarding.',
+        customerRetentionStrategy: 'Annual renewal workshops.',
+      },
+    }
+  );
+});

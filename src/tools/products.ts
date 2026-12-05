@@ -12,16 +12,17 @@ import {
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
 import { additiveWriteTool, readOnlyTool, updateTool } from './metadata.js';
-import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
+import {
+  channelTypeSchema,
+  paginationSchema,
+  placementTypeSchema,
+  sortSchema,
+  teamSlugSchema,
+} from './schemas.js';
 
 const exampleLinkSchema = z.object({
   id: z.string().optional().describe('Existing example-link ID. Use this when updating a link.'),
   url: z.string().trim().min(1),
-});
-
-const updateExampleLinkSchema = z.object({
-  id: z.string().optional().describe('Existing example-link ID. Use this when updating a link.'),
-  url: z.string().trim().url(),
 });
 
 const nullableCountSchema = z.number().int().nonnegative().nullable();
@@ -202,22 +203,8 @@ const productListingsFiltersSchema = z
       ])
       .optional()
       .describe('Product listing publication status (defaults to ACTIVE)'),
-    channel_type: z
-      .enum([
-        'WEBSITE',
-        'NEWSLETTER',
-        'INSTAGRAM',
-        'LINKEDIN',
-        'YOUTUBE',
-        'TIKTOK',
-        'TWITTER_X',
-        'PODCAST',
-        'OTHER',
-      ])
-      .optional(),
-    placement_type: z
-      .enum(['FULL_FEATURE', 'PRESS_RELEASE', 'MENTION', 'QUOTE', 'LISTICLE'])
-      .optional(),
+    channel_type: channelTypeSchema.optional(),
+    placement_type: placementTypeSchema.optional(),
     is_do_follow: z.boolean().optional(),
     is_indexed: z.boolean().optional(),
     disclaimer: z.string().optional(),
@@ -374,7 +361,7 @@ const updateProductInputSchema = {
     .optional()
     .describe('Outlet channel IDs. Use list_outlet_channels before updating linked channels.'),
   example_links: z
-    .array(updateExampleLinkSchema)
+    .array(exampleLinkSchema)
     .optional()
     .describe('Replacement list of example links ({ id?, url }). Omit to keep existing links unchanged.'),
 };

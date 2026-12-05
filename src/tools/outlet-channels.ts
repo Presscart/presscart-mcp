@@ -9,31 +9,18 @@ import {
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
 import { additiveWriteTool, readOnlyTool, replaceTool, updateTool } from './metadata.js';
-import { teamSlugSchema } from './schemas.js';
+import { channelTypeSchema, placementTypeSchema, teamSlugSchema } from './schemas.js';
 
-const channelTypeSchema = z
-  .enum([
-    'WEBSITE',
-    'NEWSLETTER',
-    'INSTAGRAM',
-    'LINKEDIN',
-    'YOUTUBE',
-    'TIKTOK',
-    'TWITTER_X',
-    'PODCAST',
-    'OTHER',
-  ])
-  .describe('Distribution channel type.');
+const outletChannelTypeSchema = channelTypeSchema.describe('Distribution channel type.');
 
-const placementTypeSchema = z
-  .enum(['FULL_FEATURE', 'PRESS_RELEASE', 'MENTION', 'QUOTE', 'LISTICLE'])
+const outletPlacementTypeSchema = placementTypeSchema
   .nullable()
   .optional()
   .describe('Website placement type. Use null for non-website channels.');
 
 const channelPayloadSchema = {
-  channel_type: channelTypeSchema,
-  placement_type: placementTypeSchema,
+  channel_type: outletChannelTypeSchema,
+  placement_type: outletPlacementTypeSchema,
   channel_handle: z.string().trim().nullable().optional(),
   channel_url: z.string().trim().nullable().optional(),
   example_links: z.array(z.string().trim().min(1)).optional(),
@@ -98,8 +85,8 @@ export function registerOutletChannelTools(server: McpServer, options: ServerOpt
         team_slug: teamSlugSchema,
         outlet_id: z.string().uuid(),
         channel_id: z.string().uuid(),
-        channel_type: channelTypeSchema.optional(),
-        placement_type: placementTypeSchema,
+        channel_type: outletChannelTypeSchema.optional(),
+        placement_type: outletPlacementTypeSchema,
         channel_handle: z.string().trim().nullable().optional(),
         channel_url: z.string().trim().nullable().optional(),
         example_links: z.array(z.string().trim().min(1)).optional(),
