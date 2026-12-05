@@ -2,24 +2,31 @@ import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { afterEach, test } from 'node:test';
 
-import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import type { OAuthTokenVerifier } from '@modelcontextprotocol/sdk/server/auth/provider.js';
-import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
+import {
+  OAuthError,
+  OAuthErrorCode,
+  type AuthInfo,
+  type OAuthTokenVerifier,
+} from '@modelcontextprotocol/server';
+import { decodeSessionId } from '@posthog/mcp';
 
 process.env.PRESSCART_API_URL = 'https://api.presscart.test';
 process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 
+const { createPostHogMcpClient } = await import('./analytics.js');
 const { createHttpApp } = await import('./http-app.js');
 const { LEGACY_TOOL_COUNT } = await import('./legacy-tools.fixtures.js');
+const { MODERN_PROTOCOL_VERSION, SERVER_CARD_WELL_KNOWN_PATH } = await import('./server-card.js');
 const { pruneAndEvictCache, setBoundedTtlEntry } = await import('./utils/bounded-cache.js');
 const {
   apiJson,
   initializeRequest,
-  initializeSession,
+  legacyProtocolHeaders,
   listToolNames,
   listenOnLoopback,
+  readResult,
   sendMcp,
-  sessionHeaders,
+  sendModernMcp,
   stubPresscartApi,
   TEST_PRESSCART_API_SETTINGS,
 } = await import('./http-app.fixtures.js');
@@ -30,6 +37,7 @@ const API_TOKEN = 'api-token-placeholder';
 const TEAM_ID = '0b6b1a52-7c0e-4a39-9d55-1f6a3c0f0a01';
 const MCP_SERVER_URL = new URL('https://mcp.presscart.test/mcp');
 const ALLOWED_ORIGIN = 'https://mcp.presscart.test';
+const CLIENT_ONLY_TOOL_COUNT = LEGACY_TOOL_COUNT - 23;
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
@@ -41,7 +49,6 @@ function baseConfig(overrides: Partial<HttpAppConfig> = {}): HttpAppConfig {
     host: '127.0.0.1',
     mcpServerUrl: MCP_SERVER_URL,
     allowedOrigins: [ALLOWED_ORIGIN],
-    sessionIdleTtlMs: 60_000,
     ...TEST_PRESSCART_API_SETTINGS,
     ...overrides,
   };
@@ -49,9 +56,9 @@ function baseConfig(overrides: Partial<HttpAppConfig> = {}): HttpAppConfig {
 
 async function start(config: HttpAppConfig) {
   const httpApp = createHttpApp(config);
-  const server = await listenOnLoopback(httpApp.app);
+  const server = await listenOnLoopback(httpApp);
   cleanups.push(async () => {
-    await httpApp.closeAllSessions();
+    await httpApp.close();
     await server.close();
   });
   return { httpApp, base: server.base };
@@ -75,21 +82,35 @@ function stubApi() {
   return api;
 }
 
-function oauthAuthInfo(token: string): AuthInfo {
+function oauthAuthInfo(
+  token: string,
+  extraOverrides: Record<string, unknown> = {},
+): AuthInfo {
   return {
     token,
     clientId: 'client-1',
     scopes: ['profile'],
     expiresAt: Math.floor(Date.now() / 1000) + 3_600,
-    extra: { source: 'mcp', sub: 'user-1', oauth_grant_id: 'grant-1' },
+    resource: MCP_SERVER_URL,
+    extra: {
+      source: 'mcp',
+      sub: 'user-1',
+      oauth_grant_id: 'grant-1',
+      ...extraOverrides,
+    },
   };
 }
 
-function oauthConfig(verifiedTokens: string[] = ['access-good']): NonNullable<HttpAppConfig['oauth']> {
+function oauthConfig(
+  tokens: Record<string, Record<string, unknown>> = { 'access-good': {} },
+): NonNullable<HttpAppConfig['oauth']> {
   const verifier: OAuthTokenVerifier = {
     async verifyAccessToken(token) {
-      if (!verifiedTokens.includes(token)) throw new InvalidTokenError('Invalid or expired token');
-      return oauthAuthInfo(token);
+      const extra = tokens[token];
+      if (extra === undefined) {
+        throw new OAuthError(OAuthErrorCode.InvalidToken, 'Invalid or expired token');
+      }
+      return oauthAuthInfo(token, extra);
     },
   };
   return {
@@ -102,68 +123,132 @@ function oauthConfig(verifiedTokens: string[] = ['access-good']): NonNullable<Ht
   };
 }
 
-test(`legacy /mcp initializes, lists ${LEGACY_TOOL_COUNT} tools, calls a tool, streams, and deletes with an API token`, async () => {
+test(`stateless /mcp serves 2025-11-25 initialize, lists ${LEGACY_TOOL_COUNT} tools, calls a tool with per-request API token, and answers GET/DELETE with 405`, async () => {
   const api = stubApi();
-  const { base, httpApp } = await start(baseConfig());
+  const { base } = await start(baseConfig());
   const tokenHeader = { 'x-presscart-api-token': API_TOKEN };
 
-  const sessionId = await initializeSession(base, '/mcp', tokenHeader);
-  assert.equal(httpApp.sessions.size, 1);
-  assert.equal((await listToolNames(base, '/mcp', sessionId)).length, LEGACY_TOOL_COUNT);
+  const init = await sendMcp(base, '/mcp', { body: initializeRequest(), headers: tokenHeader });
+  assert.equal(init.status, 200);
+  // Without analytics enabled, stateless mode emits no synthetic Mcp-Session-Id.
+  assert.equal(init.headers.get('mcp-session-id'), null);
+
+  assert.equal((await listToolNames(base, '/mcp', tokenHeader)).length, LEGACY_TOOL_COUNT);
 
   const call = await sendMcp(base, '/mcp', {
     body: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_teams', arguments: {} } },
-    headers: sessionHeaders(sessionId),
+    headers: legacyProtocolHeaders(tokenHeader),
   });
   assert.equal(call.status, 200);
   const teamsCall = api.calls.find(entry => entry.url.pathname === '/teams');
   assert.ok(teamsCall);
   assert.equal(teamsCall.headers.get('authorization'), `Bearer ${API_TOKEN}`);
 
-  const controller = new AbortController();
-  const stream = await fetch(`${base}/mcp`, {
-    headers: { accept: 'text/event-stream', ...sessionHeaders(sessionId) },
-    signal: controller.signal,
+  // Calling a tool without X-Presscart-API-Token returns an actionable error.
+  const missingTokenCall = await sendMcp(base, '/mcp', {
+    body: { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'list_teams', arguments: {} } },
+    headers: legacyProtocolHeaders(),
   });
-  assert.equal(stream.status, 200);
-  assert.match(stream.headers.get('content-type') ?? '', /text\/event-stream/);
-  controller.abort();
+  assert.equal(missingTokenCall.status, 200);
+  const result = (missingTokenCall.body as { result: { isError: boolean; content: Array<{ text: string }> } }).result;
+  assert.equal(result.isError, true);
+  assert.match(result.content[0]?.text ?? '', /X-Presscart-API-Token/);
 
-  const deleted = await sendMcp(base, '/mcp', { method: 'DELETE', headers: sessionHeaders(sessionId) });
-  assert.equal(deleted.status, 200);
-  assert.equal(httpApp.sessions.size, 0);
-
-  const afterDelete = await sendMcp(base, '/mcp', {
-    body: { jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} },
-    headers: sessionHeaders(sessionId),
-  });
-  assert.equal(afterDelete.status, 404);
-  assert.deepEqual(afterDelete.body, {
-    jsonrpc: '2.0',
-    error: { code: -32001, message: 'Session not found' },
-    id: null,
-  });
+  // Stateless transport answers standalone GET and DELETE with 405 Method Not Allowed.
+  const get = await sendMcp(base, '/mcp', { method: 'GET', headers: tokenHeader });
+  assert.equal(get.status, 405);
+  const del = await sendMcp(base, '/mcp', { method: 'DELETE', headers: tokenHeader });
+  assert.equal(del.status, 405);
 });
 
-test('legacy /mcp keeps its request validation errors', async () => {
+test('MCP 2026-07-28 serves server/discover, role-filtered tools/list (63 vs 86), Skills over MCP, and cacheHints', async () => {
+  const api = stubApi();
+  const { base } = await start(
+    baseConfig({
+      oauth: oauthConfig({
+        'buyer-only': { has_publisher_team: false },
+        'publisher-user': { has_publisher_team: true },
+        'legacy-claimless': {},
+      }),
+    }),
+  );
+
+  // server/discover with public cacheHints and 2026-07-28 support
+  const discover = await sendModernMcp(base, '/mcp', 'server/discover', {}, {
+    authorization: 'Bearer buyer-only',
+  });
+  assert.equal(discover.status, 200);
+  assert.equal(discover.headers.get('mcp-session-id'), null);
+  const discoverResult = (discover.body as { result: Record<string, unknown> }).result;
+  assert.ok(Array.isArray(discoverResult.supportedVersions));
+  assert.ok((discoverResult.supportedVersions as string[]).includes(MODERN_PROTOCOL_VERSION));
+  assert.equal(discoverResult.ttlMs, 300_000);
+  assert.equal(discoverResult.cacheScope, 'public');
+
+  // Buyer-only user sees 63 tools with private cacheHints
+  const buyerToolsResp = await sendModernMcp(base, '/mcp', 'tools/list', {}, {
+    authorization: 'Bearer buyer-only',
+  });
+  assert.equal(buyerToolsResp.status, 200);
+  const buyerTools = readResult(buyerToolsResp.body, 'tools') as Array<{ name: string }>;
+  assert.equal(buyerTools.length, CLIENT_ONLY_TOOL_COUNT);
+  assert.equal(buyerTools.some(t => t.name === 'list_outlets'), false);
+  assert.equal(buyerTools.some(t => t.name === 'list_tags'), true);
+  const buyerToolsResult = (buyerToolsResp.body as { result: { ttlMs?: number; cacheScope?: string } }).result;
+  assert.equal(buyerToolsResult.ttlMs, 60_000);
+  assert.equal(buyerToolsResult.cacheScope, 'private');
+
+  // Publisher user and claimless token see all 86 tools
+  for (const token of ['publisher-user', 'legacy-claimless']) {
+    const allToolsResp = await sendModernMcp(base, '/mcp', 'tools/list', {}, {
+      authorization: `Bearer ${token}`,
+    });
+    assert.equal(allToolsResp.status, 200, token);
+    const allTools = readResult(allToolsResp.body, 'tools') as Array<{ name: string }>;
+    assert.equal(allTools.length, LEGACY_TOOL_COUNT, token);
+    assert.equal(allTools.some(t => t.name === 'list_outlets'), true, token);
+  }
+
+  // Skills over MCP: buyer-only gets 4 client skills, publisher gets all 6 skills
+  const buyerSkillsResp = await sendModernMcp(base, '/mcp', 'skills/list', {}, {
+    authorization: 'Bearer buyer-only',
+  });
+  assert.equal(buyerSkillsResp.status, 200);
+  const buyerSkills = readResult(buyerSkillsResp.body, 'skills') as Array<{ uri: string }>;
+  assert.equal(buyerSkills.length, 4);
+  assert.equal(
+    buyerSkills.some(s => s.uri === 'skill://presscart/manage-publisher-catalog/SKILL.md'),
+    false,
+  );
+
+  const publisherSkillsResp = await sendModernMcp(base, '/mcp', 'skills/list', {}, {
+    authorization: 'Bearer publisher-user',
+  });
+  assert.equal(publisherSkillsResp.status, 200);
+  const publisherSkills = readResult(publisherSkillsResp.body, 'skills') as Array<{ uri: string }>;
+  assert.equal(publisherSkills.length, 6);
+  assert.equal(
+    publisherSkills.some(s => s.uri === 'skill://presscart/manage-publisher-catalog/SKILL.md'),
+    true,
+  );
+
+  // Modern 2026-07-28 tools/call reaches backend with internal OAuth grant auth
+  const call = await sendModernMcp(
+    base,
+    '/mcp',
+    'tools/call',
+    { name: 'list_teams', arguments: {} },
+    { authorization: 'Bearer buyer-only' },
+  );
+  assert.equal(call.status, 200);
+  const teamsCall = api.calls.find(entry => entry.url.pathname === '/teams');
+  assert.ok(teamsCall);
+  assert.equal(teamsCall.headers.get('x-presscart-oauth-grant-id'), 'grant-1');
+});
+
+test('canonical /mcp keeps its request validation errors and health/404 responses', async () => {
   stubApi();
   const { base } = await start(baseConfig());
-
-  const noSession = await sendMcp(base, '/mcp', {
-    body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
-  });
-  assert.equal(noSession.status, 400);
-  assert.deepEqual(noSession.body, {
-    jsonrpc: '2.0',
-    error: { code: -32000, message: 'Bad Request: Mcp-Session-Id header is required' },
-    id: null,
-  });
-
-  const unknownSession = await sendMcp(base, '/mcp', {
-    body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
-    headers: sessionHeaders('00000000-0000-4000-8000-000000000000'),
-  });
-  assert.equal(unknownSession.status, 404);
 
   const bearerWithoutOAuth = await sendMcp(base, '/mcp', {
     body: initializeRequest(),
@@ -180,9 +265,6 @@ test('legacy /mcp keeps its request validation errors', async () => {
     id: null,
   });
 
-  const getWithoutSession = await sendMcp(base, '/mcp', { method: 'GET' });
-  assert.equal(getWithoutSession.status, 400);
-
   const put = await sendMcp(base, '/mcp', { method: 'PUT', body: {} });
   assert.equal(put.status, 405);
   assert.deepEqual(put.body, {
@@ -192,46 +274,77 @@ test('legacy /mcp keeps its request validation errors', async () => {
   });
 
   const health = await fetch(`${base}/health`);
+  assert.equal(health.status, 200);
   assert.deepEqual(await health.json(), { ok: true });
   assert.equal((await fetch(`${base}/elsewhere`)).status, 404);
 });
 
-test('legacy /mcp explains a request body over the size limit', async () => {
+test('canonical /mcp explains a request body over the 100 KB size limit', async () => {
   stubApi();
   const { base } = await start(baseConfig());
 
-  const request = initializeRequest();
+  const req = initializeRequest();
   const response = await sendMcp(base, '/mcp', {
-    body: { ...request, params: { ...request.params, padding: 'x'.repeat(150_000) } },
+    body: { ...req, params: { ...req.params, padding: 'x'.repeat(150_000) } },
   });
 
   assert.equal(response.status, 413);
   const body = response.body as { error: { message: string } };
   assert.match(body.error.message, /100 KB/);
+  assert.match(body.error.message, /dashboard/);
 });
 
-test('legacy /mcp keeps CORS preflight and origin validation', async () => {
+test('canonical /mcp keeps full CORS headers (Expose-Headers & Vary) and origin validation', async () => {
   stubApi();
-  const { base } = await start(baseConfig());
+  const { base } = await start(baseConfig({ oauth: oauthConfig() }));
 
   const preflight = await fetch(`${base}/mcp`, {
     method: 'OPTIONS',
     headers: {
       origin: ALLOWED_ORIGIN,
       'access-control-request-method': 'POST',
-      'access-control-request-headers': 'content-type, mcp-session-id',
+      'access-control-request-headers': 'content-type, mcp-method, mcp-name, mcp-session-id',
     },
   });
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get('access-control-allow-origin'), ALLOWED_ORIGIN);
   assert.equal(preflight.headers.get('access-control-allow-methods'), 'GET, POST, DELETE, OPTIONS');
-  assert.equal(preflight.headers.get('access-control-allow-headers'), 'content-type, mcp-session-id');
+  assert.equal(
+    preflight.headers.get('access-control-allow-headers'),
+    'content-type, mcp-method, mcp-name, mcp-session-id',
+  );
+  assert.equal(
+    preflight.headers.get('access-control-expose-headers'),
+    'mcp-protocol-version, mcp-session-id, www-authenticate',
+  );
+  assert.equal(
+    preflight.headers.get('vary'),
+    'Origin, Access-Control-Request-Method, Access-Control-Request-Headers',
+  );
 
+  // Even 401 responses from an allowed Origin carry full MCP CORS headers so browsers can read WWW-Authenticate.
+  const unauthenticated = await sendMcp(base, '/mcp', {
+    body: initializeRequest(),
+    headers: { origin: ALLOWED_ORIGIN },
+  });
+  assert.equal(unauthenticated.status, 401);
+  assert.equal(unauthenticated.headers.get('access-control-allow-origin'), ALLOWED_ORIGIN);
+  assert.equal(
+    unauthenticated.headers.get('access-control-expose-headers'),
+    'mcp-protocol-version, mcp-session-id, www-authenticate',
+  );
+  assert.equal(
+    unauthenticated.headers.get('vary'),
+    'Origin, Access-Control-Request-Method, Access-Control-Request-Headers',
+  );
+
+  // Disallowed Origin returns 403 without ACAO.
   const blocked = await sendMcp(base, '/mcp', {
     body: initializeRequest(),
-    headers: { origin: 'https://attacker.example', 'x-presscart-api-token': API_TOKEN },
+    headers: { origin: 'https://attacker.example', authorization: 'Bearer access-good' },
   });
   assert.equal(blocked.status, 403);
+  assert.equal(blocked.headers.get('access-control-allow-origin'), null);
   assert.deepEqual(blocked.body, {
     jsonrpc: '2.0',
     error: { code: -32000, message: 'Invalid Origin header' },
@@ -239,28 +352,30 @@ test('legacy /mcp keeps CORS preflight and origin validation', async () => {
   });
 });
 
-test('cleanupExpiredState closes sessions idle past the TTL', async () => {
-  stubApi();
-  const { base, httpApp } = await start(baseConfig({ sessionIdleTtlMs: 1_000 }));
-  await initializeSession(base, '/mcp', { 'x-presscart-api-token': API_TOKEN });
-  assert.equal(httpApp.sessions.size, 1);
-
-  httpApp.cleanupExpiredState(Date.now() + 500);
-  assert.equal(httpApp.sessions.size, 1);
-  httpApp.cleanupExpiredState(Date.now() + 5_000);
-  assert.equal(httpApp.sessions.size, 0);
-});
-
-test('legacy /mcp with OAuth challenges with the canonical metadata URL and accepts verified tokens', async () => {
+test('canonical /mcp with OAuth challenges unauthenticated POST/GET/DELETE with canonical metadata and answers authenticated GET/DELETE with 405', async () => {
   stubApi();
   const { base } = await start(baseConfig({ oauth: oauthConfig() }));
 
-  const unauthenticated = await sendMcp(base, '/mcp', { body: initializeRequest() });
-  assert.equal(unauthenticated.status, 401);
-  assert.match(
-    unauthenticated.headers.get('www-authenticate') ?? '',
-    /resource_metadata="https:\/\/mcp\.presscart\.test\/\.well-known\/oauth-protected-resource\/mcp"/,
-  );
+  for (const method of ['POST', 'GET', 'DELETE'] as const) {
+    const unauthenticated = await sendMcp(base, '/mcp', {
+      method,
+      body: method === 'POST' ? initializeRequest() : undefined,
+    });
+    assert.equal(unauthenticated.status, 401, `unauthenticated ${method}`);
+    assert.match(
+      unauthenticated.headers.get('www-authenticate') ?? '',
+      /resource_metadata="https:\/\/mcp\.presscart\.test\/\.well-known\/oauth-protected-resource\/mcp"/,
+      `unauthenticated ${method}`,
+    );
+  }
+
+  for (const method of ['GET', 'DELETE'] as const) {
+    const authenticated = await sendMcp(base, '/mcp', {
+      method,
+      headers: { authorization: 'Bearer access-good' },
+    });
+    assert.equal(authenticated.status, 405, `authenticated ${method}`);
+  }
 
   const legacyHeader = await sendMcp(base, '/mcp', {
     body: initializeRequest(),
@@ -268,9 +383,8 @@ test('legacy /mcp with OAuth challenges with the canonical metadata URL and acce
   });
   assert.equal(legacyHeader.status, 400);
 
-  const sessionId = await initializeSession(base, '/mcp', { authorization: 'Bearer access-good' });
   assert.equal(
-    (await listToolNames(base, '/mcp', sessionId, { authorization: 'Bearer access-good' })).length,
+    (await listToolNames(base, '/mcp', { authorization: 'Bearer access-good' })).length,
     LEGACY_TOOL_COUNT,
   );
 
@@ -299,7 +413,9 @@ function getWithHeaders(url: string, headers: Record<string, string>) {
 }
 
 test('serves the OpenAI apps challenge token as exact plain text without OAuth', async () => {
-  const { base } = await start(baseConfig({ oauth: oauthConfig(), openaiAppsChallengeToken: CHALLENGE_TOKEN }));
+  const { base } = await start(
+    baseConfig({ oauth: oauthConfig(), openaiAppsChallengeToken: CHALLENGE_TOKEN }),
+  );
 
   const challenge = await fetch(`${base}${CHALLENGE_PATH}`);
   assert.equal(challenge.status, 200);
@@ -316,10 +432,12 @@ test('serves the OpenAI apps challenge token as exact plain text without OAuth',
 });
 
 test('serves the OpenAI apps challenge on allowlisted hosts regardless of Origin', async () => {
-  const { base } = await start(baseConfig({
-    allowedHosts: ['mcp.presscart.test'],
-    openaiAppsChallengeToken: CHALLENGE_TOKEN,
-  }));
+  const { base } = await start(
+    baseConfig({
+      allowedHosts: ['mcp.presscart.test'],
+      openaiAppsChallengeToken: CHALLENGE_TOKEN,
+    }),
+  );
 
   const publicHost = await getWithHeaders(`${base}${CHALLENGE_PATH}`, {
     host: 'mcp.presscart.test',
@@ -328,7 +446,9 @@ test('serves the OpenAI apps challenge on allowlisted hosts regardless of Origin
   assert.equal(publicHost.status, 200);
   assert.equal(publicHost.body, CHALLENGE_TOKEN);
 
-  const otherHost = await getWithHeaders(`${base}${CHALLENGE_PATH}`, { host: 'other.presscart.test' });
+  const otherHost = await getWithHeaders(`${base}${CHALLENGE_PATH}`, {
+    host: 'other.presscart.test',
+  });
   assert.equal(otherHost.status, 403);
 });
 
@@ -356,28 +476,47 @@ test('serves the OpenAI apps challenge only on GET and HEAD at the exact path', 
   }
 });
 
-test('serves the MCP Server Card publicly at /mcp/server-card, with caching and open CORS, even with OAuth on', async () => {
+test('serves the MCP Server Card publicly at both /mcp/server-card and /.well-known/mcp/server-card.json even with OAuth on', async () => {
   const { base } = await start(baseConfig({ oauth: oauthConfig() }));
 
-  const response = await fetch(`${base}/mcp/server-card`, {
-    headers: { accept: 'application/mcp-server-card+json', origin: 'https://not-allowed.example' },
-  });
-  assert.equal(response.status, 200);
-  assert.match(response.headers.get('content-type') ?? '', /^application\/mcp-server-card\+json/);
-  assert.equal(response.headers.get('access-control-allow-origin'), '*');
-  assert.equal(response.headers.get('cache-control'), 'public, max-age=3600');
-  const card = (await response.json()) as { name: string; remotes: Array<{ url: string }> };
-  assert.equal(card.name, 'com.presscart/presscart');
-  assert.deepEqual(card.remotes.map(remote => remote.url), [MCP_SERVER_URL.href]);
+  const bodies: string[] = [];
+  const etags: string[] = [];
 
-  const etag = response.headers.get('etag');
-  assert.ok(etag);
-  const revalidated = await fetch(`${base}/mcp/server-card`, { headers: { 'if-none-match': etag } });
-  assert.equal(revalidated.status, 304);
+  for (const path of ['/mcp/server-card', SERVER_CARD_WELL_KNOWN_PATH]) {
+    const response = await fetch(`${base}${path}`, {
+      headers: { accept: 'application/mcp-server-card+json', origin: 'https://not-allowed.example' },
+    });
+    assert.equal(response.status, 200, path);
+    assert.match(response.headers.get('content-type') ?? '', /^application\/mcp-server-card\+json/, path);
+    assert.equal(response.headers.get('access-control-allow-origin'), '*', path);
+    assert.equal(response.headers.get('cache-control'), 'public, max-age=3600', path);
+    const text = await response.text();
+    bodies.push(text);
+    const card = JSON.parse(text) as {
+      name: string;
+      remotes: Array<{ url: string; supportedProtocolVersions: string[] }>;
+    };
+    assert.equal(card.name, 'com.presscart/presscart', path);
+    assert.deepEqual(card.remotes.map(remote => remote.url), [MCP_SERVER_URL.href], path);
+    assert.ok(card.remotes[0]?.supportedProtocolVersions.includes(MODERN_PROTOCOL_VERSION), path);
 
-  const preflight = await fetch(`${base}/mcp/server-card`, { method: 'OPTIONS', headers: { origin: 'https://not-allowed.example' } });
-  assert.equal(preflight.status, 204);
-  assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
+    const etag = response.headers.get('etag');
+    assert.ok(etag, path);
+    etags.push(etag);
+
+    const revalidated = await fetch(`${base}${path}`, { headers: { 'if-none-match': etag } });
+    assert.equal(revalidated.status, 304, path);
+
+    const preflight = await fetch(`${base}${path}`, {
+      method: 'OPTIONS',
+      headers: { origin: 'https://not-allowed.example' },
+    });
+    assert.equal(preflight.status, 204, path);
+    assert.equal(preflight.headers.get('access-control-allow-origin'), '*', path);
+  }
+
+  assert.equal(bodies[0], bodies[1]);
+  assert.equal(etags[0], etags[1]);
 });
 
 test('the Server Card route does not open the MCP endpoint itself', async () => {
@@ -387,9 +526,11 @@ test('the Server Card route does not open the MCP endpoint itself', async () => 
 });
 
 test('host header validation rejects userinfo, path, obfuscated IPv4, and accepts case-insensitive hosts', async () => {
-  const { base } = await start(baseConfig({
-    allowedHosts: ['MCP.Presscart.Test', '::1'],
-  }));
+  const { base } = await start(
+    baseConfig({
+      allowedHosts: ['MCP.Presscart.Test', '::1'],
+    }),
+  );
 
   for (const host of ['mcp.presscart.test', 'MCP.PRESSCART.TEST:443', '[::1]:8080']) {
     const ok = await getWithHeaders(`${base}/health`, { host });
@@ -412,13 +553,15 @@ test('host header validation rejects userinfo, path, obfuscated IPv4, and accept
   }
 });
 
-test('OAuth register and token parsers are not shadowed by the MCP JSON body parser', async () => {
-  const { base } = await start(baseConfig({
-    oauth: {
-      ...oauthConfig(),
-      translatorEnabled: true,
-    },
-  }));
+test('OAuth register and token parsers enforce their own caps and CORS headers without MCP body-parser shadowing', async () => {
+  const { base } = await start(
+    baseConfig({
+      oauth: {
+        ...oauthConfig(),
+        translatorEnabled: true,
+      },
+    }),
+  );
 
   const malformedRegister = await fetch(`${base}/oauth/register`, {
     method: 'POST',
@@ -426,6 +569,11 @@ test('OAuth register and token parsers are not shadowed by the MCP JSON body par
     body: '{"redirect_uris":',
   });
   assert.equal(malformedRegister.status, 400);
+  assert.equal(malformedRegister.headers.get('access-control-allow-origin'), '*');
+  assert.equal(
+    malformedRegister.headers.get('access-control-expose-headers'),
+    'WWW-Authenticate, Retry-After',
+  );
   assert.deepEqual(await malformedRegister.json(), {
     error: 'invalid_request',
     error_description: 'request body is invalid',
@@ -455,10 +603,20 @@ test('OAuth register and token parsers are not shadowed by the MCP JSON body par
     }),
   });
   assert.equal(jsonToken.status, 400);
+  assert.equal(jsonToken.headers.get('access-control-allow-origin'), '*');
+  assert.equal(
+    jsonToken.headers.get('access-control-expose-headers'),
+    'WWW-Authenticate, Retry-After',
+  );
   assert.deepEqual(await jsonToken.json(), {
     error: 'invalid_request',
     error_description: 'token request is invalid',
   });
+
+  // Unregistered /.well-known path returns 404 with zero CORS headers.
+  const unknownWellKnown = await fetch(`${base}/.well-known/not-a-route`, { method: 'OPTIONS' });
+  assert.equal(unknownWellKnown.status, 404);
+  assert.equal(unknownWellKnown.headers.get('access-control-allow-origin'), null);
 });
 
 test('malformed JSON on /mcp returns HTTP 400 JSON-RPC -32700 instead of 500', async () => {
@@ -481,7 +639,7 @@ test('malformed JSON on /mcp returns HTTP 400 JSON-RPC -32700 instead of 500', a
   });
 });
 
-test('CORS preflight intersects requested headers with an explicit allowlist', async () => {
+test('CORS preflight intersects requested headers with an explicit allowlist including MCP 2.0 headers', async () => {
   stubApi();
   const legacyApp = await start(baseConfig());
 
@@ -490,13 +648,14 @@ test('CORS preflight intersects requested headers with an explicit allowlist', a
     headers: {
       origin: ALLOWED_ORIGIN,
       'access-control-request-method': 'POST',
-      'access-control-request-headers': 'X-Evil-Header, Content-Type, X-Presscart-API-Token, Mcp-Session-Id',
+      'access-control-request-headers':
+        'X-Evil-Header, Content-Type, X-Presscart-API-Token, Mcp-Session-Id, Mcp-Method, Mcp-Name',
     },
   });
   assert.equal(filteredLegacy.status, 204);
   assert.equal(
     filteredLegacy.headers.get('access-control-allow-headers'),
-    'content-type, x-presscart-api-token, mcp-session-id',
+    'content-type, x-presscart-api-token, mcp-session-id, mcp-method, mcp-name',
   );
 
   const onlyDisallowed = await fetch(`${legacyApp.base}/mcp`, {
@@ -533,215 +692,40 @@ test('PUT /mcp/ and PUT /MCP return 405 Method not allowed consistently', async 
   for (const path of ['/mcp/', '/MCP', '/MCP/']) {
     const put = await sendMcp(base, path, { method: 'PUT', body: {} });
     assert.equal(put.status, 405, path);
-    assert.deepEqual(put.body, {
-      jsonrpc: '2.0',
-      error: { code: -32000, message: 'Method not allowed' },
-      id: null,
-    }, path);
+    assert.deepEqual(
+      put.body,
+      {
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Method not allowed' },
+        id: null,
+      },
+      path,
+    );
   }
 });
 
-test('bounded sessions and tokenCache evict least-recently-used and oldest entries', async () => {
-  const api = stubApi();
-  const { base, httpApp } = await start(baseConfig({
-    maxSessions: 2,
-    maxTokenCacheEntries: 2,
-  }));
-
-  const s1 = await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-1' });
-  const s2 = await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-2' });
-  assert.equal(httpApp.sessions.size, 2);
-
-  // Touch s1 so s2 becomes the least-recently-used session.
-  await listToolNames(base, '/mcp', s1);
-
-  const s3 = await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-3' });
-  assert.equal(httpApp.sessions.size, 2);
-  assert.equal(httpApp.sessions.has(s1), true);
-  assert.equal(httpApp.sessions.has(s2), false);
-  assert.equal(httpApp.sessions.has(s3), true);
-
-  // token-1 was evicted when token-3 was cached, so verifying token-1 again calls /auth/token.
-  const authCallsBefore = api.calls.filter(call => call.url.pathname === '/auth/token').length;
-  assert.equal(authCallsBefore, 3);
-  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-1' });
-  const authCallsAfter = api.calls.filter(call => call.url.pathname === '/auth/token').length;
-  assert.equal(authCallsAfter, 4);
-});
-
-function createDeferred() {
-  let resolve: () => void = () => {};
-  const promise = new Promise<void>(res => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
-
-test('legacy request awaiting token verification does not reinsert an evicted session', async () => {
-  const slowPostStarted = createDeferred();
-  const releaseSlowPost = createDeferred();
-  const slowDeleteStarted = createDeferred();
-  const releaseSlowDelete = createDeferred();
-
-  const api = stubPresscartApi(async call => {
-    if (call.url.pathname === '/auth/token') {
-      const auth = call.headers.get('authorization');
-      if (auth === 'Bearer slow-post-token') {
-        slowPostStarted.resolve();
-        await releaseSlowPost.promise;
-      } else if (auth === 'Bearer slow-delete-token') {
-        slowDeleteStarted.resolve();
-        await releaseSlowDelete.promise;
-      }
-      return apiJson({
-        source: 'api_token',
-        team_id: TEAM_ID,
-        token_type: 'api_token',
-        scopes: ['teams.lists'],
-        pro_pricing_enabled: false,
-      });
-    }
-    return apiJson({ error: 'unexpected' }, 404);
-  });
-  cleanups.push(api.restore);
-
-  const { base, httpApp } = await start(baseConfig({ maxSessions: 1 }));
-
-  // Initialize session 1 without an API token so the follow-up request verifies against /auth/token.
-  const s1 = await initializeSession(base, '/mcp');
-  assert.equal(httpApp.sessions.size, 1);
-
-  const stalePostPromise = sendMcp(base, '/mcp', {
-    body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
-    headers: sessionHeaders(s1, { 'x-presscart-api-token': 'slow-post-token' }),
-  });
-
-  await slowPostStarted.promise;
-
-  // Evict s1 by creating s2 while s1's /auth/token verification is still in flight.
-  const s2 = await initializeSession(base, '/mcp');
-  assert.equal(httpApp.sessions.size, 1);
-  assert.equal(httpApp.sessions.has(s1), false);
-  assert.equal(httpApp.sessions.has(s2), true);
-
-  releaseSlowPost.resolve();
-  const stalePost = await stalePostPromise;
-  assert.equal(stalePost.status, 404);
-  assert.deepEqual(stalePost.body, {
-    jsonrpc: '2.0',
-    error: { code: -32001, message: 'Session not found' },
-    id: null,
-  });
-  assert.equal(httpApp.sessions.size, 1);
-  assert.equal(httpApp.sessions.has(s1), false);
-  assert.equal(httpApp.sessions.has(s2), true);
-
-  // Also verify handleSessionRequest (DELETE) rejects an evicted session after slow verification.
-  const staleDeletePromise = sendMcp(base, '/mcp', {
-    method: 'DELETE',
-    headers: sessionHeaders(s2, { 'x-presscart-api-token': 'slow-delete-token' }),
-  });
-
-  await slowDeleteStarted.promise;
-
-  const s3 = await initializeSession(base, '/mcp');
-  assert.equal(httpApp.sessions.size, 1);
-  assert.equal(httpApp.sessions.has(s2), false);
-  assert.equal(httpApp.sessions.has(s3), true);
-
-  releaseSlowDelete.resolve();
-  const staleDelete = await staleDeletePromise;
-  assert.equal(staleDelete.status, 404);
-  assert.deepEqual(staleDelete.body, {
-    jsonrpc: '2.0',
-    error: { code: -32001, message: 'Session not found' },
-    id: null,
-  });
-  assert.equal(httpApp.sessions.size, 1);
-  assert.equal(httpApp.sessions.has(s2), false);
-  assert.equal(httpApp.sessions.has(s3), true);
-});
-
-test('stopAcceptingNewSessions and closeAllSessions reject new initialize requests with 503', async () => {
-  const api = stubApi();
+test('httpApp.close rejects subsequent MCP requests with 503 Server is shutting down', async () => {
+  stubApi();
   const { base, httpApp } = await start(baseConfig());
 
-  await initializeSession(base, '/mcp', { 'x-presscart-api-token': API_TOKEN });
-  assert.equal(httpApp.sessions.size, 1);
-  const authCallsBeforeStop = api.calls.filter(call => call.url.pathname === '/auth/token').length;
-
-  httpApp.stopAcceptingNewSessions();
-
-  const rejectedAfterStop = await sendMcp(base, '/mcp', {
+  const ok = await sendMcp(base, '/mcp', {
     body: initializeRequest(),
-    headers: { 'x-presscart-api-token': 'another-token' },
+    headers: { 'x-presscart-api-token': API_TOKEN },
   });
-  assert.equal(rejectedAfterStop.status, 503);
-  assert.deepEqual(rejectedAfterStop.body, {
+  assert.equal(ok.status, 200);
+
+  await httpApp.close();
+
+  const afterClose = await sendMcp(base, '/mcp', {
+    body: initializeRequest(),
+    headers: { 'x-presscart-api-token': API_TOKEN },
+  });
+  assert.equal(afterClose.status, 503);
+  assert.deepEqual(afterClose.body, {
     jsonrpc: '2.0',
     error: { code: -32000, message: 'Server is shutting down' },
     id: null,
   });
-  assert.equal(httpApp.sessions.size, 1);
-  assert.equal(
-    api.calls.filter(call => call.url.pathname === '/auth/token').length,
-    authCallsBeforeStop,
-  );
-
-  await httpApp.closeAllSessions();
-  assert.equal(httpApp.sessions.size, 0);
-
-  const rejectedAfterClose = await sendMcp(base, '/mcp', {
-    body: initializeRequest(),
-  });
-  assert.equal(rejectedAfterClose.status, 503);
-  assert.deepEqual(rejectedAfterClose.body, {
-    jsonrpc: '2.0',
-    error: { code: -32000, message: 'Server is shutting down' },
-    id: null,
-  });
-  assert.equal(httpApp.sessions.size, 0);
-});
-
-test('in-flight initialize request is rejected with 503 if closeAllSessions runs before completion', async () => {
-  const authStarted = createDeferred();
-  const releaseAuth = createDeferred();
-
-  const api = stubPresscartApi(async call => {
-    if (call.url.pathname === '/auth/token') {
-      authStarted.resolve();
-      await releaseAuth.promise;
-      return apiJson({
-        source: 'api_token',
-        team_id: TEAM_ID,
-        token_type: 'api_token',
-        scopes: ['teams.lists'],
-        pro_pricing_enabled: false,
-      });
-    }
-    return apiJson({ error: 'unexpected' }, 404);
-  });
-  cleanups.push(api.restore);
-
-  const { base, httpApp } = await start(baseConfig());
-
-  const initPromise = sendMcp(base, '/mcp', {
-    body: initializeRequest(),
-    headers: { 'x-presscart-api-token': 'slow-init-token' },
-  });
-
-  await authStarted.promise;
-  await httpApp.closeAllSessions();
-  releaseAuth.resolve();
-
-  const response = await initPromise;
-  assert.equal(response.status, 503);
-  assert.deepEqual(response.body, {
-    jsonrpc: '2.0',
-    error: { code: -32000, message: 'Server is shutting down' },
-    id: null,
-  });
-  assert.equal(httpApp.sessions.size, 0);
 });
 
 test('bounded TTL cache helper sweeps exact-boundary expired entries before FIFO eviction', () => {
@@ -749,31 +733,26 @@ test('bounded TTL cache helper sweeps exact-boundary expired entries before FIFO
   let nowMs = 1_000;
   const isExpired = (entry: { expiresAt: number }) => nowMs >= entry.expiresAt;
 
-  // Insert an older long-lived entry and a newer short-lived entry.
   setBoundedTtlEntry(cache, 'long', { expiresAt: 10_000 }, 2, isExpired);
   setBoundedTtlEntry(cache, 'short', { expiresAt: 5_000 }, 2, isExpired);
   assert.deepEqual([...cache.keys()], ['long', 'short']);
 
-  // At the exact expiry boundary of 'short', sweeping removes 'short' and preserves 'long'.
   nowMs = 5_000;
   setBoundedTtlEntry(cache, 'next', { expiresAt: 15_000 }, 2, isExpired);
   assert.deepEqual([...cache.keys()], ['long', 'next']);
 
-  // When all entries are valid and full, oldest key ('long') is FIFO-evicted.
   setBoundedTtlEntry(cache, 'newest', { expiresAt: 20_000 }, 2, isExpired);
   assert.deepEqual([...cache.keys()], ['next', 'newest']);
 
-  // Updating an existing key refreshes its position without evicting the sibling.
   setBoundedTtlEntry(cache, 'next', { expiresAt: 25_000 }, 2, isExpired);
   assert.deepEqual([...cache.keys()], ['newest', 'next']);
 
-  // Direct pruneAndEvictCache respects exact boundary too.
   nowMs = 20_000;
   pruneAndEvictCache(cache, 2, isExpired);
   assert.deepEqual([...cache.keys()], ['next']);
 });
 
-test('tokenCache enforces exact TTL boundary in lookup/cleanup and eagerly deletes expired entries on lookup', async () => {
+test('tokenCache enforces max entries, exact 60s TTL boundary, and eager deletion on expiry', async () => {
   let nowMs = 1_000;
   let rejectTokenA = false;
   const api = stubPresscartApi(call => {
@@ -794,23 +773,25 @@ test('tokenCache enforces exact TTL boundary in lookup/cleanup and eagerly delet
   });
   cleanups.push(api.restore);
 
-  const { base, httpApp } = await start(baseConfig({
-    maxTokenCacheEntries: 2,
-    now: () => nowMs,
-  }));
+  const { base, httpApp } = await start(
+    baseConfig({
+      maxTokenCacheEntries: 2,
+      now: () => nowMs,
+    }),
+  );
   const countAuthCalls = (token: string) =>
     api.calls.filter(
       call => call.url.pathname === '/auth/token' && call.headers.get('authorization') === `Bearer ${token}`,
     ).length;
 
-  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-a' });
-  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-b' });
+  await sendMcp(base, '/mcp', { body: initializeRequest(), headers: { 'x-presscart-api-token': 'token-a' } });
+  await sendMcp(base, '/mcp', { body: initializeRequest(), headers: { 'x-presscart-api-token': 'token-b' } });
   assert.equal(countAuthCalls('token-a'), 1);
   assert.equal(countAuthCalls('token-b'), 1);
 
   // 1ms before the 60_000ms TTL boundary is still a cache hit.
   nowMs = 60_999;
-  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-a' });
+  await sendMcp(base, '/mcp', { body: initializeRequest(), headers: { 'x-presscart-api-token': 'token-a' } });
   assert.equal(countAuthCalls('token-a'), 1);
 
   // At the exact 60_000ms boundary, lookup misses, rejects revoked token, and eagerly deletes it.
@@ -826,13 +807,17 @@ test('tokenCache enforces exact TTL boundary in lookup/cleanup and eagerly delet
   // Confirm eager deletion: even if clock is 1ms before TTL, token-a is no longer cached.
   nowMs = 60_999;
   rejectTokenA = false;
-  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-a' });
+  await sendMcp(base, '/mcp', { body: initializeRequest(), headers: { 'x-presscart-api-token': 'token-a' } });
   assert.equal(countAuthCalls('token-a'), 3);
 
-  // cleanupExpiredState also evicts at the exact 60_000ms boundary (not 60_001ms).
-  httpApp.cleanupExpiredState(61_000);
-  await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-b' });
-  assert.equal(countAuthCalls('token-b'), 2);
+  // FIFO eviction when inserting a 3rd token while 2 are live.
+  await sendMcp(base, '/mcp', { body: initializeRequest(), headers: { 'x-presscart-api-token': 'token-c' } });
+  assert.equal(countAuthCalls('token-c'), 1);
+
+  // cleanupExpiredState also evicts at the exact 60_000ms boundary.
+  httpApp.cleanupExpiredState(121_000);
+  await sendMcp(base, '/mcp', { body: initializeRequest(), headers: { 'x-presscart-api-token': 'token-c' } });
+  assert.equal(countAuthCalls('token-c'), 2);
 });
 
 test('empty or whitespace-only allowedOrigins fails closed instead of allowing all origins', async () => {
@@ -867,13 +852,95 @@ test('empty or whitespace-only allowedOrigins fails closed instead of allowing a
 });
 
 test('host header validation brackets bare IPv6 addresses without miswrapping host:port entries', async () => {
-  const { base } = await start(baseConfig({
-    allowedHosts: ['2001:DB8::1', 'mcp.presscart.test:8080'],
-  }));
+  const { base } = await start(
+    baseConfig({
+      allowedHosts: ['2001:DB8::1', 'mcp.presscart.test:8080'],
+    }),
+  );
 
   const ipv6 = await getWithHeaders(`${base}/health`, { host: '[2001:db8::1]:443' });
   assert.equal(ipv6.status, 200);
 
-  const miswrappedHostPort = await getWithHeaders(`${base}/health`, { host: '[mcp.presscart.test:8080]' });
+  const miswrappedHostPort = await getWithHeaders(`${base}/health`, {
+    host: '[mcp.presscart.test:8080]',
+  });
   assert.equal(miswrappedHostPort.status, 403);
+});
+
+test('PostHog analytics stamps stateless Mcp-Session-Id ONLY on canonical 2025 initialize, never on 2026-07-28 or directory routes, and flushes via onBackgroundWork', async () => {
+  const { createServer } = await import('node:http');
+  const { gunzipSync } = await import('node:zlib');
+  const { DIRECTORY_PROFILES } = await import('./directory/policy.js');
+  const { closeServer, listenOnLoopbackPort } = await import('./http-app.fixtures.js');
+
+  const posthogBatches: Array<Array<{ event: string; properties?: Record<string, unknown> }>> = [];
+  const posthogServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks);
+      const bodyText =
+        req.headers['content-encoding'] === 'gzip'
+          ? gunzipSync(raw).toString('utf8')
+          : raw.toString('utf8');
+      if (bodyText.length > 0) {
+        const parsed = JSON.parse(bodyText) as {
+          batch?: Array<{ event: string; properties?: Record<string, unknown> }>;
+        };
+        if (Array.isArray(parsed.batch)) {
+          posthogBatches.push(parsed.batch);
+        }
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 1, results: {} }));
+    });
+  });
+  const posthogPort = await listenOnLoopbackPort(posthogServer);
+  cleanups.push(() => closeServer(posthogServer));
+
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_placeholder',
+    host: `http://127.0.0.1:${posthogPort}`,
+    edgeMode: true,
+  });
+  cleanups.push(() => analytics.shutdown(1_000));
+
+  const backgroundPromises: Promise<void>[] = [];
+  const { base } = await start(
+    baseConfig({
+      directoryProfiles: [DIRECTORY_PROFILES.openai],
+      analytics,
+      onBackgroundWork: promise => {
+        backgroundPromises.push(promise);
+      },
+    }),
+  );
+
+  // 1. Canonical 2025-11-25 initialize gets a decodable stateless Mcp-Session-Id header.
+  const legacyInit = await sendMcp(base, '/mcp', { body: initializeRequest() });
+  assert.equal(legacyInit.status, 200);
+  const stampedSession = legacyInit.headers.get('mcp-session-id');
+  assert.ok(stampedSession, 'expected Mcp-Session-Id on canonical 2025 initialize');
+  const decoded = decodeSessionId(stampedSession);
+  assert.ok(decoded, 'expected valid @posthog/mcp session token');
+  assert.equal(decoded.clientName, 'presscart-http-test');
+  assert.equal(decoded.clientVersion, '1.0.0');
+
+  // 2. Modern 2026-07-28 server/discover NEVER gets Mcp-Session-Id.
+  const modernDiscover = await sendModernMcp(base, '/mcp', 'server/discover');
+  assert.equal(modernDiscover.status, 200);
+  assert.equal(modernDiscover.headers.get('mcp-session-id'), null);
+
+  // 3. Directory 2025-11-25 initialize NEVER gets Mcp-Session-Id.
+  const directoryInit = await sendMcp(base, '/mcp/openai', { body: initializeRequest() });
+  assert.equal(directoryInit.status, 200);
+  assert.equal(directoryInit.headers.get('mcp-session-id'), null);
+
+  // 4. All scheduled background flush promises settle cleanly and deliver PostHog events.
+  assert.ok(backgroundPromises.length >= 3);
+  await Promise.all(backgroundPromises);
+  const allEvents = posthogBatches.flat();
+  assert.ok(allEvents.length >= 1, 'expected at least one PostHog event flushed via onBackgroundWork');
 });

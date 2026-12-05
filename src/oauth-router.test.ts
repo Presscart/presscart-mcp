@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
-import { createServer, type Server } from 'node:http';
+import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { afterEach, test } from 'node:test';
 
-import express from 'express';
+import { getRequestListener } from '@hono/node-server';
+import { Hono } from 'hono';
 
-import { createOAuthRouter } from './oauth-router.js';
+import {
+  createOAuthRouter,
+  isLoopbackIpAddress,
+  type OAuthRateLimiter,
+} from './oauth-router.js';
 
 const servers: Server[] = [];
 const canonicalResource = 'https://mcp.presscart.com/mcp';
@@ -20,6 +25,8 @@ type StartRouterOptions = {
   remoteAddress?: string;
   translatorEnabled?: boolean;
   now?: () => number;
+  rateLimiter?: OAuthRateLimiter;
+  resolveClientIp?: (request: Request) => string | undefined;
 };
 
 async function startRouter({
@@ -28,19 +35,11 @@ async function startRouter({
   remoteAddress,
   translatorEnabled = true,
   now,
+  rateLimiter,
+  resolveClientIp,
 }: StartRouterOptions = {}) {
-  const app = express();
-  app.set('trust proxy', 1);
-  if (remoteAddress !== undefined) {
-    app.use((req, _res, next) => {
-      Object.defineProperty(req.socket, 'remoteAddress', {
-        configurable: true,
-        value: remoteAddress,
-      });
-      next();
-    });
-  }
-  app.use(createOAuthRouter({
+  const incomingByRequest = new WeakMap<Request, IncomingMessage>();
+  const oauthRouter = createOAuthRouter({
     resources: [new URL(canonicalResource), ...directoryResources.map(value => new URL(value))],
     authorizationServer: new URL('https://mcp.presscart.com'),
     upstreamIssuer: new URL('https://project.supabase.co/auth/v1'),
@@ -48,11 +47,45 @@ async function startRouter({
     upstreamTimeoutMs: 1_000,
     fetchImpl,
     now,
-  }));
-  app.get('/unrelated', (_req, res) => {
-    res.json({ ok: true });
+    rateLimiter,
+    resolveClientIp:
+      resolveClientIp ??
+      (request => {
+        const xff = request.headers.get('x-forwarded-for');
+        if (xff) {
+          const hop = xff.split(',').at(-1)?.trim();
+          if (hop) return hop;
+        }
+        return remoteAddress ?? incomingByRequest.get(request)?.socket.remoteAddress;
+      }),
+    isSecureRequest: request => {
+      const forwardedProto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+      if (forwardedProto === 'https') return true;
+      const peerAddress = remoteAddress ?? incomingByRequest.get(request)?.socket.remoteAddress;
+      return isLoopbackIpAddress(peerAddress);
+    },
   });
-  const server = createServer(app);
+
+  const app = new Hono();
+  app.all('*', async (c, next) => {
+    const incoming = incomingByRequest.get(c.req.raw);
+    const response = await oauthRouter.handle(c.req.raw, incoming?.url);
+    if (response !== undefined) return response;
+    return next();
+  });
+  app.get('/unrelated', c => c.json({ ok: true }));
+
+  const listener = getRequestListener(
+    (request, bindings) => {
+      if ('incoming' in bindings && 'socket' in bindings.incoming) {
+        incomingByRequest.set(request, bindings.incoming as IncomingMessage);
+      }
+      return app.fetch(request);
+    },
+    { overrideGlobalObjects: false },
+  );
+
+  const server = createServer(listener);
   servers.push(server);
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -1450,5 +1483,182 @@ test('emits redacted structured JSON logs on rate limits and upstream 5xx withou
   const combined = [...warnLogs, ...errorLogs].join('\n');
   for (const secret of ['super-secret-refresh-token', 'super-secret-client-credential', 'upstream-secret-body']) {
     assert.equal(combined.includes(secret), false, secret);
+  }
+});
+
+test('attaches route-scoped CORS to registered discovery, register, and token routes only', async () => {
+  const base = await startRouter({
+    directoryResources: [openaiResource],
+    fetchImpl: async () => jsonResponse(tokenResponse()),
+  });
+
+  // Discovery routes get GET/HEAD/OPTIONS CORS + public cache-control.
+  for (const path of [
+    '/.well-known/oauth-protected-resource',
+    '/.well-known/oauth-protected-resource/mcp',
+    '/.well-known/oauth-protected-resource/mcp/openai',
+    '/.well-known/oauth-authorization-server',
+    '/.well-known/oauth-authorization-server/mcp/openai',
+    '/.well-known/openid-configuration/mcp/openai',
+  ]) {
+    const get = await fetch(`${base}${path}`);
+    assert.equal(get.status, 200, `GET ${path}`);
+    assert.equal(get.headers.get('access-control-allow-origin'), '*', `GET ${path}`);
+    assert.equal(get.headers.get('access-control-allow-methods'), 'GET, HEAD, OPTIONS', `GET ${path}`);
+    assert.equal(get.headers.get('access-control-allow-headers'), 'content-type, accept', `GET ${path}`);
+    assert.equal(get.headers.get('cache-control'), 'public, max-age=300', `GET ${path}`);
+
+    const head = await fetch(`${base}${path}`, { method: 'HEAD' });
+    assert.equal(head.status, 200, `HEAD ${path}`);
+    assert.equal(head.headers.get('access-control-allow-origin'), '*', `HEAD ${path}`);
+    assert.equal(await head.text(), '', `HEAD ${path}`);
+
+    const options = await fetch(`${base}${path}`, { method: 'OPTIONS' });
+    assert.equal(options.status, 204, `OPTIONS ${path}`);
+    assert.equal(options.headers.get('access-control-allow-origin'), '*', `OPTIONS ${path}`);
+    assert.equal(options.headers.get('access-control-allow-methods'), 'GET, HEAD, OPTIONS', `OPTIONS ${path}`);
+    assert.equal(options.headers.get('access-control-allow-headers'), 'content-type, accept', `OPTIONS ${path}`);
+  }
+
+  // Invalid / disabled / encoded discovery aliases return 404 with ZERO CORS headers.
+  for (const invalidPath of [
+    '/.well-known/oauth-protected-resource/mcp/claude-directory',
+    '/.well-known/oauth-protected-resource/mcp/OpenAI',
+    '/.well-known/oauth-protected-resource/mcp/open%61i',
+    '/.well-known/oauth-protected-resource/mcp/openai/',
+    '/.well-known/oauth-authorization-server/mcp/claude-directory',
+    '/.well-known/something-else',
+  ]) {
+    const get = await fetch(`${base}${invalidPath}`);
+    assert.equal(get.status, 404, `GET ${invalidPath}`);
+    assert.equal(get.headers.get('access-control-allow-origin'), null, `GET ${invalidPath}`);
+
+    const options = await fetch(`${base}${invalidPath}`, { method: 'OPTIONS' });
+    assert.equal(options.status, 404, `OPTIONS ${invalidPath}`);
+    assert.equal(options.headers.get('access-control-allow-origin'), null, `OPTIONS ${invalidPath}`);
+  }
+
+  // /oauth/register and /oauth/token get POST/OPTIONS CORS exposing WWW-Authenticate and Retry-After.
+  for (const path of ['/oauth/register', '/oauth/token']) {
+    const preflight = await fetch(`${base}${path}`, { method: 'OPTIONS' });
+    assert.equal(preflight.status, 204, `OPTIONS ${path}`);
+    assert.equal(preflight.headers.get('access-control-allow-origin'), '*', `OPTIONS ${path}`);
+    assert.equal(preflight.headers.get('access-control-allow-methods'), 'POST, OPTIONS', `OPTIONS ${path}`);
+    assert.equal(preflight.headers.get('access-control-allow-headers'), 'authorization, content-type', `OPTIONS ${path}`);
+    assert.equal(preflight.headers.get('access-control-expose-headers'), 'WWW-Authenticate, Retry-After', `OPTIONS ${path}`);
+    assert.equal(preflight.headers.get('access-control-max-age'), '86400', `OPTIONS ${path}`);
+  }
+
+  const tokenOk = await fetch(`${base}/oauth/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: refreshTokenForm(),
+  });
+  assert.equal(tokenOk.status, 200);
+  assert.equal(tokenOk.headers.get('access-control-allow-origin'), '*');
+  assert.equal(tokenOk.headers.get('access-control-expose-headers'), 'WWW-Authenticate, Retry-After');
+
+  // /oauth/authorize stays a top-level GET redirect with NO XHR CORS headers.
+  const authorize = await fetch(`${base}/oauth/authorize?${authorizationQuery()}`, { redirect: 'manual' });
+  assert.equal(authorize.status, 302);
+  assert.equal(authorize.headers.get('access-control-allow-origin'), null);
+  const authorizeOptions = await fetch(`${base}/oauth/authorize`, { method: 'OPTIONS' });
+  assert.equal(authorizeOptions.status, 404);
+  assert.equal(authorizeOptions.headers.get('access-control-allow-origin'), null);
+
+  // When translator is disabled, /oauth/* OPTIONS also 404 with zero CORS.
+  const disabledBase = await startRouter({ translatorEnabled: false });
+  for (const path of ['/oauth/register', '/oauth/token']) {
+    const preflight = await fetch(`${disabledBase}${path}`, { method: 'OPTIONS' });
+    assert.equal(preflight.status, 404, `disabled OPTIONS ${path}`);
+    assert.equal(preflight.headers.get('access-control-allow-origin'), null);
+  }
+});
+
+test('custom OAuthRateLimiter enforces unknown-IP bucketing, 429 CORS headers, and fail-closed 503 on throw', async () => {
+  const seenKeys: Array<{ endpoint: string; key: string }> = [];
+  let mode: 'allow' | 'limit' | 'throw' = 'limit';
+
+  const rateLimiter: OAuthRateLimiter = {
+    async limit(endpoint, key) {
+      seenKeys.push({ endpoint, key });
+      if (mode === 'throw') {
+        throw new Error('rate-limiter-backend-down-secret-ip-203.0.113.9');
+      }
+      if (mode === 'limit') {
+        return { success: false, retryAfterSeconds: 60 };
+      }
+      return { success: true, retryAfterSeconds: 0 };
+    },
+  };
+
+  const errorLogs: string[] = [];
+  const originalError = console.error;
+  const originalWarn = console.warn;
+  console.error = (...values: unknown[]) => { errorLogs.push(values.map(String).join(' ')); };
+  console.warn = () => {};
+
+  try {
+    const base = await startRouter({
+      rateLimiter,
+      resolveClientIp: () => undefined,
+    });
+
+    const limited = await fetch(`${base}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: refreshTokenForm(),
+    });
+    assert.equal(limited.status, 429);
+    assert.equal(limited.headers.get('retry-after'), '60');
+    assert.equal(limited.headers.get('cache-control'), 'no-store');
+    assert.equal(limited.headers.get('pragma'), 'no-cache');
+    assert.equal(limited.headers.get('access-control-allow-origin'), '*');
+    assert.equal(limited.headers.get('access-control-expose-headers'), 'WWW-Authenticate, Retry-After');
+    assert.deepEqual(await limited.json(), {
+      error: 'temporarily_unavailable',
+      error_description: 'request rate limit exceeded',
+    });
+
+    mode = 'throw';
+    const unavailable = await fetch(`${base}/oauth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(registrationRequest()),
+    });
+    assert.equal(unavailable.status, 503);
+    assert.equal(unavailable.headers.get('cache-control'), 'no-store');
+    assert.equal(unavailable.headers.get('pragma'), 'no-cache');
+    assert.equal(unavailable.headers.get('access-control-allow-origin'), '*');
+    assert.deepEqual(await unavailable.json(), {
+      error: 'temporarily_unavailable',
+      error_description: 'rate limiter unavailable',
+    });
+  } finally {
+    console.error = originalError;
+    console.warn = originalWarn;
+  }
+
+  assert.deepEqual(seenKeys, [
+    { endpoint: 'token', key: 'unknown' },
+    { endpoint: 'register', key: 'unknown' },
+  ]);
+  assert.equal(errorLogs.length, 1);
+  assert.equal(errorLogs[0]?.includes('203.0.113.9'), false);
+});
+
+test('rejects strict non-object JSON primitives on /oauth/register', async () => {
+  const base = await startRouter();
+  for (const body of ['"hello"', '123', 'true', 'null']) {
+    const response = await fetch(`${base}/oauth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+    });
+    assert.equal(response.status, 400, body);
+    assert.deepEqual(await response.json(), {
+      error: 'invalid_request',
+      error_description: 'request body is invalid',
+    });
   }
 });
