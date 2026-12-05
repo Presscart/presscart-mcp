@@ -8,8 +8,11 @@ process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 
 const { buildAddOrderItemsToCampaignResult, buildCampaignArticlesResult, collectPendingBaseOrderItemIds } =
   await import('./campaigns.js');
+const { createPresscartMcpServer } = await import('../server.js');
 const { callTool, getJsonBody } = await import('../directory/mcp-tool-call.fixtures.js');
-const { jsonResponse, readTextContent } = await import('../directory/mcp-client.fixtures.js');
+const { connectInMemoryClient, jsonResponse, readTextContent } = await import(
+  '../directory/mcp-client.fixtures.js'
+);
 
 test('returns app and live article URLs without brief or draft document URLs', () => {
   const result = buildCampaignArticlesResult(
@@ -1092,4 +1095,102 @@ test('add_order_items_to_campaign validates duplicate and invalid top-level orde
   assert.equal(badItemResult.isError, true);
   assert.match(readTextContent(badItemResult), /not unassigned placements/i);
   assert.equal(postCalls(badItemCalls).length, 0);
+});
+
+test('add_order_items_to_campaign rejects partial subsets in top-level order_item_ids and groups before POSTing', async () => {
+  const BASE_ITEM_3 = 'c1f27c87-7d8f-4237-bb0d-502b24983944';
+  const threePendingOrder = {
+    line_items: [
+      {
+        name: 'Presscart Newswire Press Release',
+        is_add_on: false,
+        order_items: [
+          { id: BASE_ITEM, campaign_id: null },
+          { id: BASE_ITEM_2, campaign_id: null },
+          { id: BASE_ITEM_3, campaign_id: null },
+        ],
+      },
+    ],
+  };
+
+  // Single-campaign top-level order_item_ids omitting 1 pending placement
+  const singlePartial = await callTool(
+    'add_order_items_to_campaign',
+    {
+      team_slug: TEAM_SLUG,
+      profile_id: PROFILE_ID,
+      order_id: ORDER_ID,
+      campaign_name: 'Launch',
+      order_item_ids: [BASE_ITEM],
+    },
+    call => respondForUpload(call)
+  );
+  assert.equal(singlePartial.result.isError, true);
+  const singleText = readTextContent(singlePartial.result);
+  assert.match(singleText, /1 unassigned base placement/i);
+  assert.match(singleText, new RegExp(BASE_ITEM_2));
+  assert.match(singleText, /assign_order_items_to_campaign/);
+  assert.equal(singlePartial.calls.length, 1);
+  assert.equal(singlePartial.calls[0]?.method, 'GET');
+  assert.equal(postCalls(singlePartial.calls).length, 0);
+
+  // Multi-group omitting 2 pending placements
+  const groupsPartial = await callTool(
+    'add_order_items_to_campaign',
+    {
+      team_slug: TEAM_SLUG,
+      profile_id: PROFILE_ID,
+      order_id: ORDER_ID,
+      groups: [{ campaign_id: CAMPAIGN_ID, order_item_ids: [BASE_ITEM] }],
+    },
+    call => respondForUpload(call, threePendingOrder)
+  );
+  assert.equal(groupsPartial.result.isError, true);
+  const groupsText = readTextContent(groupsPartial.result);
+  assert.match(groupsText, /2 unassigned base placements/i);
+  assert.match(groupsText, new RegExp(BASE_ITEM_2));
+  assert.match(groupsText, new RegExp(BASE_ITEM_3));
+  assert.match(groupsText, /assign_order_items_to_campaign/);
+  assert.equal(groupsPartial.calls.length, 1);
+  assert.equal(groupsPartial.calls[0]?.method, 'GET');
+  assert.equal(postCalls(groupsPartial.calls).length, 0);
+
+  // Full coverage with uppercase UUIDs succeeds and sends canonical lowercase IDs
+  const fullUpper = await callTool(
+    'add_order_items_to_campaign',
+    {
+      team_slug: TEAM_SLUG,
+      profile_id: PROFILE_ID,
+      order_id: ORDER_ID,
+      campaign_name: 'Launch',
+      order_item_ids: [BASE_ITEM.toUpperCase(), BASE_ITEM_2.toUpperCase()],
+    },
+    call => respondForUpload(call)
+  );
+  assert.notEqual(fullUpper.result.isError, true);
+  assert.deepEqual(getJsonBody(postCalls(fullUpper.calls)[0]), {
+    order_id: ORDER_ID,
+    groups: [{ campaign_name: 'Launch', order_item_ids: [BASE_ITEM, BASE_ITEM_2] }],
+  });
+});
+
+test('add_order_items_to_campaign description states complete coverage and directs partial subsets to assign_order_items_to_campaign', async () => {
+  const { client, close } = await connectInMemoryClient(createPresscartMcpServer({}));
+  try {
+    const { tools } = await client.listTools();
+    const tool = tools.find(entry => entry.name === 'add_order_items_to_campaign');
+    assert.ok(tool);
+    assert.match(tool.description ?? '', /all unassigned base placements/i);
+    assert.match(tool.description ?? '', /every pending base placement/i);
+    assert.match(tool.description ?? '', /assign_order_items_to_campaign/);
+
+    const props = (tool.inputSchema as { properties?: Record<string, { description?: string }> })
+      .properties;
+    assert.match(props?.order_item_ids?.description ?? '', /every pending base placement/i);
+    assert.match(props?.order_item_ids?.description ?? '', /assign_order_items_to_campaign/);
+    assert.match(props?.groups?.description ?? '', /every unassigned base placement/i);
+    assert.match(props?.groups?.description ?? '', /assign_order_items_to_campaign/);
+  } finally {
+    await close();
+  }
 });

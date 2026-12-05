@@ -395,7 +395,7 @@ test('redacts expanded token, SaaS key, DB URI, and query-secret patterns from 4
 
   for (const message of secretMessages) {
     const error = await rejectedApiError(t, 400, { name: 'BadRequestError', message });
-    assert.equal(error.message, 'Presscart API request failed: 400 ', `leaked: ${message}`);
+    assert.equal(error.message, 'Presscart API request failed: 400 Bad Request', `leaked: ${message}`);
   }
 
   for (const safeMessage of [
@@ -403,7 +403,7 @@ test('redacts expanded token, SaaS key, DB URI, and query-secret patterns from 4
     'Invalid webhook URL https://example.com/hook?status=active',
   ]) {
     const error = await rejectedApiError(t, 400, { name: 'BadRequestError', message: safeMessage });
-    assert.equal(error.message, `Presscart API request failed: 400 : ${safeMessage}`);
+    assert.equal(error.message, `Presscart API request failed: 400 Bad Request: ${safeMessage}`);
   }
 });
 
@@ -624,7 +624,7 @@ test('strips unsafe or non-finite 402 meta values and ignores non-allowlisted 40
     meta: { required: 100, available: 0, shortfall: 100 },
   });
 
-  assert.equal(other402Error.message, 'Presscart API request failed: 402 ');
+  assert.equal(other402Error.message, 'Presscart API request failed: 402 Payment Required');
   assert.doesNotMatch(other402Error.message, /CARD_DECLINED_INTERNAL|Stripe|required/);
 });
 
@@ -646,7 +646,7 @@ test('surfaces 409 idempotency_key_in_flight with retry hint and strips raw meta
   assert.doesNotMatch(error.message, /0f9f6c55|NXT0D6VV|sk_test_leak|Bearer|SQL|secret_col/);
 });
 
-test('surfaces 422 idempotency_key_reused explanation and safe 422 messages without leaking secrets', async t => {
+test('surfaces only allowlisted 422 responses and never passes through arbitrary backend 422 messages', async t => {
   const reusedError = await rejectedApiError(t, 422, {
     code: 'idempotency_key_reused',
     message: 'Payload hash mismatch with secret sk_live_abc123',
@@ -654,30 +654,40 @@ test('surfaces 422 idempotency_key_reused explanation and safe 422 messages with
   });
 
   assert.equal(reusedError.status, 422);
+  assert.match(reusedError.message, /^Presscart API request failed: 422 Unprocessable Entity: /);
   assert.match(reusedError.message, /code idempotency_key_reused/);
   assert.match(reusedError.message, /different request payload/i);
   assert.doesNotMatch(reusedError.message, /sk_live_abc123|secret_value|hash mismatch/);
 
-  const couponError = await rejectedApiError(t, 422, {
-    code: 'COUPON_INVALID',
-    message: 'Coupon SAVE20 cannot be applied to these line items.',
+  const exactCouponError = await rejectedApiError(t, 422, {
+    code: 'COUPON_REQUIRED',
+    message: '  Discounts are applied with a coupon.  ',
     meta: { secret: 'hidden' },
   });
 
-  assert.match(couponError.message, /Coupon SAVE20 cannot be applied to these line items\./);
-  assert.doesNotMatch(couponError.message, /COUPON_INVALID|hidden/);
+  assert.equal(
+    exactCouponError.message,
+    'Presscart API request failed: 422 Unprocessable Entity: Discounts are applied with a coupon.'
+  );
+  assert.doesNotMatch(exactCouponError.message, /COUPON_REQUIRED|hidden/);
 
-  const long422Error = await rejectedApiError(t, 422, {
-    message: `Discount rejected. ${'y'.repeat(400)}`,
-  });
-  assert.ok(long422Error.message.length <= 'Presscart API request failed: 422 : '.length + 300);
-  assert.match(long422Error.message, /\.\.\.$/);
-
-  const secret422Error = await rejectedApiError(t, 422, {
-    message: 'Invalid coupon with Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
-  });
-  assert.equal(secret422Error.message, 'Presscart API request failed: 422 ');
-  assert.doesNotMatch(secret422Error.message, /Bearer|eyJ/);
+  for (const arbitraryMessage of [
+    'Coupon SAVE20 cannot be applied to these line items.',
+    'Discounts are applied with a coupon. Extra internal detail.',
+    `Discount rejected. ${'y'.repeat(400)}`,
+    'Invalid coupon with Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+  ]) {
+    const arbitrary422Error = await rejectedApiError(t, 422, {
+      code: 'ARBITRARY_422',
+      message: arbitraryMessage,
+      meta: { secret: 'hidden' },
+    });
+    assert.equal(
+      arbitrary422Error.message,
+      'Presscart API request failed: 422 Unprocessable Entity',
+      `arbitrary 422 message leaked: ${arbitraryMessage}`
+    );
+  }
 });
 
 test('allowlists only exact 503 APPROVAL_EMAIL_FAILED and APPROVAL_EMAIL_PENDING with static messages', async t => {
@@ -690,7 +700,7 @@ test('allowlists only exact 503 APPROVAL_EMAIL_FAILED and APPROVAL_EMAIL_PENDING
     });
 
     assert.equal(error.status, 503);
-    assert.match(error.message, new RegExp(`code ${code}`));
+    assert.match(error.message, new RegExp(`^Presscart API request failed: 503 Service Unavailable: code ${code}`));
     assert.match(error.message, /approval notification email/i);
     assert.doesNotMatch(
       error.message,
@@ -705,7 +715,47 @@ test('allowlists only exact 503 APPROVAL_EMAIL_FAILED and APPROVAL_EMAIL_PENDING
     });
 
     assert.equal(error.status, 503);
-    assert.equal(error.message, 'Presscart API request failed: 503 ');
+    assert.equal(error.message, 'Presscart API request failed: 503 Service Unavailable');
     assert.doesNotMatch(error.message, /Database|postgres|UPSTREAM_DOWN|approval_email_failed/);
+  }
+});
+
+test('ignores hostile upstream statusText and emits static RFC reason phrases', async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const cases: Array<{ status: number; expectedPhrase: string }> = [
+    { status: 400, expectedPhrase: 'Bad Request' },
+    { status: 401, expectedPhrase: 'Unauthorized' },
+    { status: 402, expectedPhrase: 'Payment Required' },
+    { status: 403, expectedPhrase: 'Forbidden' },
+    { status: 404, expectedPhrase: 'Not Found' },
+    { status: 409, expectedPhrase: 'Conflict' },
+    { status: 422, expectedPhrase: 'Unprocessable Entity' },
+    { status: 429, expectedPhrase: 'Too Many Requests' },
+    { status: 500, expectedPhrase: 'Internal Server Error' },
+    { status: 502, expectedPhrase: 'Bad Gateway' },
+    { status: 503, expectedPhrase: 'Service Unavailable' },
+    { status: 504, expectedPhrase: 'Gateway Timeout' },
+    { status: 418, expectedPhrase: 'Error' },
+  ];
+
+  const client = new PresscartApiClient('https://api.presscart.test', 'token', 1_000);
+  for (const { status, expectedPhrase } of cases) {
+    globalThis.fetch = (() =>
+      Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status,
+          statusText: `${status} secret=sk_live_abc`,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )) as typeof fetch;
+
+    const error = await client.post('/teams/acme/orders/checkout', {}).catch((caught: unknown) => caught);
+    assert.ok(error instanceof PresscartApiError);
+    assert.equal(error.message, `Presscart API request failed: ${status} ${expectedPhrase}`);
+    assert.doesNotMatch(error.message, /sk_live_abc|secret=/);
   }
 });

@@ -872,12 +872,26 @@ test('update_product accepts zero internal_cost and rejects null or negative int
   assert.deepEqual(getJsonBody(zeroCost.calls[0]), { internal_cost: 0 });
 });
 
-test('update_product description states partial PATCH semantics and USD dollars internal_cost', async () => {
-  const description = await getToolDescription('update_product');
-  assert.match(description, /PATCH/);
-  assert.match(description, /only the fields you want to change/i);
-  assert.match(description, /internal_cost/);
-  assert.match(description, /USD dollars/);
+test('update_product description states partial PATCH semantics, paired delivery bounds, and USD dollars internal_cost', async () => {
+  const { client, close } = await connectInMemoryClient(createPresscartMcpServer({}));
+  try {
+    const { tools } = await client.listTools();
+    const tool = tools.find(entry => entry.name === 'update_product');
+    assert.ok(tool);
+    const description = tool.description ?? '';
+    assert.match(description, /PATCH/);
+    assert.match(description, /only the fields you want to change/i);
+    assert.match(description, /min_delivery_days and max_delivery_days together/i);
+    assert.match(description, /internal_cost/);
+    assert.match(description, /USD dollars/);
+
+    const props = (tool.inputSchema as { properties?: Record<string, { description?: string }> })
+      .properties;
+    assert.match(props?.min_delivery_days?.description ?? '', /max_delivery_days together/i);
+    assert.match(props?.max_delivery_days?.description ?? '', /min_delivery_days together/i);
+  } finally {
+    await close();
+  }
 });
 
 test('update_outlet handles editorial_requirements object, null, omission, and strict validation', async () => {
@@ -1056,6 +1070,7 @@ test('get_publisher_onboarding_status reports an unsigned publisher with agreeme
 
   const agreement = result.structuredContent?.agreement as Record<string, unknown>;
   assert.equal(agreement.is_accepted, false);
+  assert.equal(agreement.status, 'unsigned');
   assert.equal(agreement.signature_check, 'complete');
   assert.equal(agreement.agreement_page_url, 'https://app.presscart.test/publisher/settings');
   assert.match(String(result.structuredContent?.next_step), /agreement_page_url/);
@@ -1098,6 +1113,7 @@ test('get_publisher_onboarding_status reports a signed publisher with active out
   assert.equal(calls.length, 3);
   const agreement = result.structuredContent?.agreement as Record<string, unknown>;
   assert.equal(agreement.is_accepted, true);
+  assert.equal(agreement.status, 'accepted');
   assert.equal(agreement.signed_via, 'recorded_by_presscart');
   assert.equal(agreement.signed_at, '2026-09-10T12:00:00.000Z');
   assert.deepEqual(result.structuredContent?.outlets, {
@@ -1136,6 +1152,8 @@ test('get_publisher_onboarding_status reports incomplete_checks on parallel fail
   assert.equal(result.structuredContent?.outlets, null);
 
   const agreement = result.structuredContent?.agreement as Record<string, unknown>;
+  assert.equal(agreement.is_accepted, null);
+  assert.equal(agreement.status, 'unknown');
   assert.equal(agreement.signature_check, 'incomplete');
   assert.match(String(result.structuredContent?.next_step), /could not be confirmed/i);
   assert.match(String(result.structuredContent?.next_step), /agreement_page_url/);
@@ -1273,4 +1291,174 @@ test('update_product rejects non-URL example_links locally', async () => {
 
   assert.equal(result.isError, true);
   assert.equal(calls.length, 0);
+});
+
+test('update_product rejects one-sided numeric delivery bounds locally while allowing paired, null, and omitted combinations', async () => {
+  for (const invalidArgs of [
+    { min_delivery_days: 5 },
+    { max_delivery_days: 3 },
+    { name: 'Updated', min_delivery_days: 0 },
+    { name: 'Updated', max_delivery_days: 0 },
+  ]) {
+    const { result, calls } = await callTool('update_product', {
+      team_slug: TEAM_SLUG,
+      product_id: PRODUCT_ID,
+      ...invalidArgs,
+    });
+    assert.equal(result.isError, true, JSON.stringify(invalidArgs));
+    assert.equal(calls.length, 0, JSON.stringify(invalidArgs));
+    assert.match(
+      readTextContent(result),
+      /Provide both min_delivery_days and max_delivery_days together/i
+    );
+  }
+
+  const validCases: Array<{ args: Record<string, unknown>; expectedBody: Record<string, unknown> }> = [
+    {
+      args: { min_delivery_days: 3, max_delivery_days: 5 },
+      expectedBody: { min_delivery_days: 3, max_delivery_days: 5 },
+    },
+    {
+      args: { min_delivery_days: null },
+      expectedBody: { min_delivery_days: null },
+    },
+    {
+      args: { max_delivery_days: null },
+      expectedBody: { max_delivery_days: null },
+    },
+    {
+      args: { min_delivery_days: null, max_delivery_days: null },
+      expectedBody: { min_delivery_days: null, max_delivery_days: null },
+    },
+    {
+      args: { min_delivery_days: 3, max_delivery_days: null },
+      expectedBody: { min_delivery_days: 3, max_delivery_days: null },
+    },
+    {
+      args: { min_delivery_days: null, max_delivery_days: 5 },
+      expectedBody: { min_delivery_days: null, max_delivery_days: 5 },
+    },
+    {
+      args: { name: 'Name Only Update' },
+      expectedBody: { name: 'Name Only Update' },
+    },
+  ];
+
+  for (const testCase of validCases) {
+    const { result, calls } = await callTool('update_product', {
+      team_slug: TEAM_SLUG,
+      product_id: PRODUCT_ID,
+      ...testCase.args,
+    });
+    assert.notEqual(result.isError, true, JSON.stringify(testCase.args));
+    assert.equal(calls.length, 1, JSON.stringify(testCase.args));
+    assert.equal(calls[0]?.method, 'PATCH');
+    assert.deepEqual(getJsonBody(calls[0]), testCase.expectedBody);
+  }
+});
+
+test('get_publisher_onboarding_status returns explicit unknown agreement state when agreement lookup fails', async () => {
+  const { result } = await callTool(
+    'get_publisher_onboarding_status',
+    { team_slug: TEAM_SLUG },
+    call => {
+      if (call.url.pathname === `/teams/slug/${TEAM_SLUG}`) {
+        return jsonResponse({
+          id: TEAM_ID,
+          slug: TEAM_SLUG,
+          name: 'Acme Media',
+          is_publisher: true,
+          applied_at: '2026-09-01T10:00:00.000Z',
+          agreement_signed_at: null,
+          publisher_pending_outlet_cap: 5,
+        });
+      }
+      if (call.url.pathname === '/agreements/publisher_agreement') {
+        return jsonResponse({ message: 'agreement service down' }, 503);
+      }
+      return jsonResponse({ total_records: 0, status_counts: { DRAFT: 0 } });
+    }
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.deepEqual(result.structuredContent?.incomplete_checks, ['publisher_agreement']);
+  const agreement = result.structuredContent?.agreement as Record<string, unknown>;
+  assert.equal(agreement.is_accepted, null);
+  assert.equal(agreement.status, 'unknown');
+  assert.equal(agreement.signature_check, 'incomplete');
+  assert.match(String(result.structuredContent?.next_step), /could not be confirmed/i);
+  assert.doesNotMatch(String(result.structuredContent?.next_step), /ask the publisher to read and sign/i);
+});
+
+test('agreement tools treat a 200 payload missing boolean is_accepted as incomplete and never confirmed unsigned', async () => {
+  const malformedPayload = { template: { name: 'Publisher Agreement' } };
+
+  const onboarding = await callTool(
+    'get_publisher_onboarding_status',
+    { team_slug: TEAM_SLUG },
+    call => {
+      if (call.url.pathname === `/teams/slug/${TEAM_SLUG}`) {
+        return jsonResponse({
+          id: TEAM_ID,
+          slug: TEAM_SLUG,
+          name: 'Acme Media',
+          is_publisher: true,
+          applied_at: '2026-09-01T10:00:00.000Z',
+          agreement_signed_at: null,
+          publisher_pending_outlet_cap: 5,
+        });
+      }
+      if (call.url.pathname === '/agreements/publisher_agreement') {
+        return jsonResponse(malformedPayload);
+      }
+      return jsonResponse({ total_records: 0, status_counts: { DRAFT: 0 } });
+    }
+  );
+
+  assert.notEqual(onboarding.result.isError, true);
+  assert.deepEqual(onboarding.result.structuredContent?.incomplete_checks, ['publisher_agreement']);
+  const onboardingAgreement = onboarding.result.structuredContent?.agreement as Record<string, unknown>;
+  assert.equal(onboardingAgreement.is_accepted, null);
+  assert.equal(onboardingAgreement.status, 'unknown');
+  assert.equal(onboardingAgreement.signature_check, 'incomplete');
+  assert.match(String(onboardingAgreement.next_step), /could not be checked/i);
+  assert.match(String(onboarding.result.structuredContent?.next_step), /could not be confirmed/i);
+  assert.doesNotMatch(
+    String(onboarding.result.structuredContent?.next_step),
+    /ask the publisher to read and sign/i
+  );
+
+  const directUnsignedTeam = await callTool(
+    'get_publisher_agreement_status',
+    { team_id: TEAM_ID },
+    call =>
+      call.url.pathname === `/teams/${TEAM_ID}`
+        ? jsonResponse({ id: TEAM_ID, agreement_signed_at: null })
+        : jsonResponse(malformedPayload)
+  );
+
+  assert.notEqual(directUnsignedTeam.result.isError, true);
+  assert.equal(directUnsignedTeam.result.structuredContent?.is_accepted, null);
+  assert.equal(directUnsignedTeam.result.structuredContent?.status, 'unknown');
+  assert.equal(directUnsignedTeam.result.structuredContent?.signature_check, 'incomplete');
+  assert.match(String(directUnsignedTeam.result.structuredContent?.next_step), /could not be checked/i);
+  assert.doesNotMatch(
+    String(directUnsignedTeam.result.structuredContent?.next_step),
+    /ask the publisher to read and sign/i
+  );
+
+  const directStaffSignedTeam = await callTool(
+    'get_publisher_agreement_status',
+    { team_id: TEAM_ID },
+    call =>
+      call.url.pathname === `/teams/${TEAM_ID}`
+        ? jsonResponse({ id: TEAM_ID, agreement_signed_at: '2026-09-15T12:00:00.000Z' })
+        : jsonResponse(malformedPayload)
+  );
+
+  assert.notEqual(directStaffSignedTeam.result.isError, true);
+  assert.equal(directStaffSignedTeam.result.structuredContent?.is_accepted, true);
+  assert.equal(directStaffSignedTeam.result.structuredContent?.status, 'accepted');
+  assert.equal(directStaffSignedTeam.result.structuredContent?.signed_via, 'recorded_by_presscart');
+  assert.equal(directStaffSignedTeam.result.structuredContent?.signature_check, 'complete');
 });

@@ -5,6 +5,8 @@ const OMITTED_ARTICLE_URL_FIELDS = new Set([
   'brief_google_doc_url',
   'draft_google_doc_url',
   'google_doc_url',
+  'staged_brief_google_doc_url',
+  'staged_draft_google_doc_url',
 ]);
 
 export const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
@@ -162,16 +164,60 @@ export function parseSafeHttpUrl(value: unknown): string | null {
   }
 }
 
-export function getArticleLiveUrl(article: Record<string, unknown>) {
-  return parseSafeHttpUrl(article.live_url);
+function isGoogleDocsHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/\.+$/, '');
+  return normalized === 'docs.google.com' || normalized.endsWith('.docs.google.com');
 }
 
-export function omitInternalArticleUrls(article: Record<string, unknown>) {
+function isOmittedArticleUrlKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  if (OMITTED_ARTICLE_URL_FIELDS.has(lower) || lower.includes('google_doc_url')) return true;
+  return lower.replace(/[^a-z0-9]/g, '').includes('googledocurl');
+}
+
+export function getArticleLiveUrl(article: Record<string, unknown>) {
+  const safeUrl = parseSafeHttpUrl(article.live_url);
+  if (!safeUrl) return null;
+
+  try {
+    const parsed = new URL(safeUrl);
+    if (isGoogleDocsHostname(parsed.hostname)) return null;
+    return safeUrl;
+  } catch {
+    return null;
+  }
+}
+
+function omitInternalArticleUrlsValue(value: unknown, seen: WeakSet<object>): unknown {
+  if (typeof value !== 'object' || value === null) return value;
+
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return undefined;
+    seen.add(value);
+    const cleaned = value.map(item => omitInternalArticleUrlsValue(item, seen));
+    seen.delete(value);
+    return cleaned;
+  }
+
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    return value;
+  }
+
+  if (seen.has(value)) return undefined;
+  return omitInternalArticleUrlsRecord(value as Record<string, unknown>, seen);
+}
+
+function omitInternalArticleUrlsRecord(
+  record: Record<string, unknown>,
+  seen: WeakSet<object>
+): Record<string, unknown> {
+  seen.add(record);
   const result: Record<string, unknown> = {};
-  for (const key in article) {
-    if (!Object.hasOwn(article, key)) continue;
-    if (key === '__proto__' || OMITTED_ARTICLE_URL_FIELDS.has(key)) continue;
-    result[key] = article[key];
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    if (key === '__proto__' || isOmittedArticleUrlKey(key)) continue;
+    result[key] = omitInternalArticleUrlsValue(record[key], seen);
   }
 
   // The compliance view can use the private Google Docs URL as its display name.
@@ -182,7 +228,13 @@ export function omitInternalArticleUrls(article: Record<string, unknown>) {
   ) {
     result.document_name = null;
   }
+
+  seen.delete(record);
   return result;
+}
+
+export function omitInternalArticleUrls(article: Record<string, unknown>) {
+  return omitInternalArticleUrlsRecord(article, new WeakSet<object>());
 }
 
 export function getPresscartAppUrl() {

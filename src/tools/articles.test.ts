@@ -244,7 +244,7 @@ test('list_publisher_articles strips internal URLs and unsafe live_url even when
 const PROFILE_ID = '11111111-1111-4111-8111-111111111111';
 const CAMPAIGN_ID = '22222222-2222-4222-8222-222222222222';
 
-test('get_article returns sanitized buyer view with campaign article_page_url and strips Google Doc URLs', async () => {
+test('get_article returns sanitized buyer view with campaign article_page_url and strips files and Google Doc URLs', async () => {
   const tool = getTool('get_article');
   assert.equal(tool.config.annotations.readOnlyHint, true);
   assert.match(tool.config.description, /article_page_url/);
@@ -254,8 +254,11 @@ test('get_article returns sanitized buyer view with campaign article_page_url an
   const draftFiles = [{ id: 'file-1', name: 'Draft.docx', file_url: 'https://files.example/draft.docx' }];
 
   await withStubbedFetch(
-    () =>
-      jsonResponse({
+    call => {
+      if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+        return jsonResponse({ id: 'team-buyer', slug: article.team_slug, is_publisher: false });
+      }
+      return jsonResponse({
         id: article.article_id,
         name: 'Launch Feature',
         profile_id: PROFILE_ID,
@@ -263,46 +266,71 @@ test('get_article returns sanitized buyer view with campaign article_page_url an
         brief_google_doc_url: docUrl,
         draft_google_doc_url: docUrl,
         google_doc_url: docUrl,
+        staged_brief_google_doc_url: docUrl,
+        staged_draft_google_doc_url: docUrl,
         brief_file: briefFile,
         files: draftFiles,
+        file_attachments: draftFiles,
+        unknown_internal_doc: 'https://files.example/secret.docx',
+        order_item: {
+          id: 'order-item-1',
+          brief_file: briefFile,
+          files: draftFiles,
+          file_attachments: draftFiles,
+          staged_draft_google_doc_url: docUrl,
+        },
         live_url: 'https://outlet.example/launch-feature',
         writer: { id: 'writer-1', first_name: 'Alex', email: 'alex@example.com' },
         stripe_customer_id: 'cus_secret',
         status: { name: 'Draft Ready for Review', prefix: 'draft-ready-for-review' },
-      }),
+      });
+    },
     async calls => {
       const result = await tool.handler(article, extra);
-      assert.equal(calls.length, 1);
-      assert.equal(calls[0]?.method, 'GET');
-      assert.equal(calls[0]?.url.pathname, `/teams/${article.team_slug}/articles/${article.article_id}`);
+      assert.equal(calls.length, 2);
+      const paths = calls.map(call => call.url.pathname).sort();
+      assert.deepEqual(paths, [
+        `/teams/${article.team_slug}/articles/${article.article_id}`,
+        `/teams/slug/${article.team_slug}`,
+      ]);
 
       const data = result.structuredContent;
       assert.equal(
         data.article_page_url,
         `https://app.presscart.test/${article.team_slug}/profiles/${PROFILE_ID}/campaigns/${CAMPAIGN_ID}/articles/${article.article_id}`
       );
+      assert.equal(data.campaign_id, CAMPAIGN_ID);
+      assert.equal(data.profile_id, PROFILE_ID);
       assert.equal(data.live_url, 'https://outlet.example/launch-feature');
       assert.equal('brief_google_doc_url' in data, false);
       assert.equal('draft_google_doc_url' in data, false);
       assert.equal('google_doc_url' in data, false);
+      assert.equal('staged_brief_google_doc_url' in data, false);
+      assert.equal('staged_draft_google_doc_url' in data, false);
+      assert.equal('brief_file' in data, false);
+      assert.equal('files' in data, false);
+      assert.equal('file_attachments' in data, false);
+      assert.equal('unknown_internal_doc' in data, false);
       assert.equal('stripe_customer_id' in data, false);
       assert.deepEqual(data.writer, { id: 'writer-1', first_name: 'Alex' });
-      assert.deepEqual(data.brief_file, briefFile);
-      assert.deepEqual(data.files, draftFiles);
+      assert.deepEqual(data.order_item, { id: 'order-item-1' });
     }
   );
 });
 
-test('get_article buyer view nullifies unsafe live_url and omits article_page_url when campaign context is missing', async () => {
+test('get_article buyer view nullifies unsafe or Google Doc live_url, strips files, and omits article_page_url when campaign context is missing', async () => {
   const tool = getTool('get_article');
   await withStubbedFetch(
-    () =>
-      jsonResponse({
+    call => {
+      if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+        return jsonResponse({ id: 'team-buyer', slug: article.team_slug, is_publisher: false });
+      }
+      return jsonResponse({
         id: article.article_id,
         name: 'Untitled',
         profile_id: '',
         campaign_id: CAMPAIGN_ID,
-        live_url: 'javascript:alert(1)',
+        live_url: 'https://docs.google.com/document/d/abc/edit',
         draft_google_doc_url: docUrl,
         live_article_check: {
           status: 'passed',
@@ -313,20 +341,23 @@ test('get_article buyer view nullifies unsafe live_url and omits article_page_ur
         },
         brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
         files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
-      }),
+        file_attachments: [{ id: 'att-1', file_url: 'https://files.example/att.docx' }],
+      });
+    },
     async () => {
       const result = await tool.handler(article, extra);
       assert.equal(result.structuredContent.article_page_url, null);
       assert.equal(result.structuredContent.live_url, null);
+      assert.equal(result.structuredContent.campaign_id, CAMPAIGN_ID);
       assert.equal('draft_google_doc_url' in result.structuredContent, false);
-      // Client live_article_check must NOT misclassify the response as publisher view.
-      assert.ok(result.structuredContent.brief_file);
-      assert.ok(result.structuredContent.files);
+      assert.equal('brief_file' in result.structuredContent, false);
+      assert.equal('files' in result.structuredContent, false);
+      assert.equal('file_attachments' in result.structuredContent, false);
     }
   );
 });
 
-test('get_article strips brief_file, files, and Google Doc URLs for publisher views detected via publisher_payout or live_article_check', async () => {
+test('get_article strips brief_file, files, campaign/profile IDs, unknown fields, and Google Doc URLs for publisher views detected via payout or live_article_check', async () => {
   const tool = getTool('get_article');
   const publisherResponses = [
     {
@@ -340,8 +371,12 @@ test('get_article strips brief_file, files, and Google Doc URLs for publisher vi
         brief_google_doc_url: docUrl,
         draft_google_doc_url: docUrl,
         google_doc_url: docUrl,
+        staged_brief_google_doc_url: docUrl,
+        staged_draft_google_doc_url: docUrl,
         brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
         files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
+        file_attachments: [{ id: 'att-1', file_url: 'https://files.example/att.docx' }],
+        unknown_future_doc_field: 'https://files.example/future.pdf',
         live_url: 'https://outlet.example/published',
       },
     },
@@ -356,7 +391,23 @@ test('get_article strips brief_file, files, and Google Doc URLs for publisher vi
         draft_google_doc_url: docUrl,
         brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
         files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
+        unknown_future_doc_field: 'https://files.example/future.pdf',
         live_url: 'javascript:alert(1)',
+      },
+    },
+    {
+      label: 'publisher_payout_article_count',
+      payload: {
+        id: article.article_id,
+        name: 'Publisher Payout Count Story',
+        profile_id: PROFILE_ID,
+        campaign_id: CAMPAIGN_ID,
+        publisher_payout_article_count: 3,
+        staged_draft_google_doc_url: docUrl,
+        brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
+        files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
+        unknown_future_doc_field: 'https://files.example/future.pdf',
+        live_url: 'https://docs.google.com/document/d/abc/edit',
       },
     },
     {
@@ -378,6 +429,7 @@ test('get_article strips brief_file, files, and Google Doc URLs for publisher vi
         google_doc_url: docUrl,
         brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
         files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
+        unknown_future_doc_field: 'https://files.example/future.pdf',
         live_url: 'https://outlet.example/live',
       },
     },
@@ -385,7 +437,12 @@ test('get_article strips brief_file, files, and Google Doc URLs for publisher vi
 
   for (const testCase of publisherResponses) {
     await withStubbedFetch(
-      () => jsonResponse(testCase.payload),
+      call => {
+        if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+          return jsonResponse({ id: 'team-pub', slug: article.team_slug, is_publisher: true });
+        }
+        return jsonResponse(testCase.payload);
+      },
       async () => {
         const result = await tool.handler(article, extra);
         const data = result.structuredContent;
@@ -397,16 +454,234 @@ test('get_article strips brief_file, files, and Google Doc URLs for publisher vi
         assert.equal('brief_google_doc_url' in data, false, testCase.label);
         assert.equal('draft_google_doc_url' in data, false, testCase.label);
         assert.equal('google_doc_url' in data, false, testCase.label);
+        assert.equal('staged_brief_google_doc_url' in data, false, testCase.label);
+        assert.equal('staged_draft_google_doc_url' in data, false, testCase.label);
         assert.equal('brief_file' in data, false, testCase.label);
         assert.equal('files' in data, false, testCase.label);
+        assert.equal('file_attachments' in data, false, testCase.label);
+        assert.equal('campaign_id' in data, false, testCase.label);
+        assert.equal('profile_id' in data, false, testCase.label);
+        assert.equal('unknown_future_doc_field' in data, false, testCase.label);
         assert.equal(
           data.live_url,
-          testCase.payload.live_url.startsWith('https://') ? testCase.payload.live_url : null,
+          testCase.payload.live_url.startsWith('https://outlet.example/')
+            ? testCase.payload.live_url
+            : null,
           testCase.label
         );
       }
     );
   }
+});
+
+test('get_article in publisher workspace without publisher_payout or live_article_check fails closed to publisher view', async () => {
+  const tool = getTool('get_article');
+  await withStubbedFetch(
+    call => {
+      if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+        return jsonResponse({ id: 'team-pub', slug: article.team_slug, is_publisher: true });
+      }
+      return jsonResponse({
+        id: article.article_id,
+        name: 'Staff Publisher Workspace Story',
+        status: { name: 'Pending Publishing', prefix: 'pending-publishing' },
+        campaign_id: CAMPAIGN_ID,
+        profile_id: PROFILE_ID,
+        brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
+        files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
+        file_attachments: [{ id: 'att-1', file_url: 'https://files.example/att.docx' }],
+        staged_brief_google_doc_url: docUrl,
+        staged_draft_google_doc_url: docUrl,
+        internal_editorial_blob: 'https://docs.google.com/document/d/leak/edit',
+        order_item: {
+          id: 'oi-1',
+          brief_file: { id: 'nested-brief' },
+          files: [{ id: 'nested-file' }],
+          draft_google_doc_url: docUrl,
+          document_source: 'google_doc',
+          document_name: docUrl,
+        },
+        live_url: 'https://docs.google.com/document/d/abc/edit',
+      });
+    },
+    async () => {
+      const result = await tool.handler(article, extra);
+      const data = result.structuredContent;
+      assert.equal(
+        data.article_page_url,
+        `https://app.presscart.test/publisher/articles/${article.article_id}`
+      );
+      assert.equal(data.live_url, null);
+      assert.equal(data.name, 'Staff Publisher Workspace Story');
+      assert.equal('campaign_id' in data, false);
+      assert.equal('profile_id' in data, false);
+      assert.equal('brief_file' in data, false);
+      assert.equal('files' in data, false);
+      assert.equal('file_attachments' in data, false);
+      assert.equal('staged_brief_google_doc_url' in data, false);
+      assert.equal('staged_draft_google_doc_url' in data, false);
+      assert.equal('internal_editorial_blob' in data, false);
+      assert.deepEqual(data.order_item, {
+        id: 'oi-1',
+        document_source: 'google_doc',
+        document_name: null,
+      });
+    }
+  );
+});
+
+test('get_article fails closed when team lookup fails (403/500) and audience is ambiguous', async () => {
+  const tool = getTool('get_article');
+  for (const status of [403, 500]) {
+    await withStubbedFetch(
+      call => {
+        if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+          return jsonResponse({ message: 'team lookup denied' }, status);
+        }
+        return jsonResponse({
+          id: article.article_id,
+          name: 'Ambiguous Audience Story',
+          campaign_id: CAMPAIGN_ID,
+          profile_id: PROFILE_ID,
+          brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
+          files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
+          file_attachments: [{ id: 'att-1', file_url: 'https://files.example/att.docx' }],
+          staged_draft_google_doc_url: docUrl,
+          unknown_backend_field: 'secret-value',
+          live_url: 'https://outlet.example/story',
+        });
+      },
+      async () => {
+        const result = await tool.handler(article, extra);
+        const data = result.structuredContent;
+        assert.equal(data.id, article.article_id);
+        assert.equal(data.name, 'Ambiguous Audience Story');
+        assert.equal(data.article_page_url, null, `status ${status} should not guess article_page_url`);
+        assert.equal(data.live_url, 'https://outlet.example/story');
+        assert.equal('campaign_id' in data, false, `status ${status}`);
+        assert.equal('profile_id' in data, false, `status ${status}`);
+        assert.equal('brief_file' in data, false, `status ${status}`);
+        assert.equal('files' in data, false, `status ${status}`);
+        assert.equal('file_attachments' in data, false, `status ${status}`);
+        assert.equal('staged_draft_google_doc_url' in data, false, `status ${status}`);
+        assert.equal('unknown_backend_field' in data, false, `status ${status}`);
+      }
+    );
+  }
+});
+
+test('list_publisher_articles and rename_article strip nested doc URLs, brief_file/files/file_attachments, Google Docs live_url, and unknown fields', async () => {
+  const listTool = getTool('list_publisher_articles');
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        total_records: 1,
+        records: [
+          {
+            id: article.article_id,
+            title: 'Publisher Row',
+            status: 'pending-publishing',
+            publisher_payout: 300,
+            campaign_id: CAMPAIGN_ID,
+            profile_id: PROFILE_ID,
+            brief_file: { id: 'b1' },
+            files: [{ id: 'f1' }],
+            file_attachments: [{ id: 'a1' }],
+            staged_brief_google_doc_url: docUrl,
+            staged_draft_google_doc_url: docUrl,
+            unknown_document_blob: 'https://files.example/secret.pdf',
+            order_item: {
+              id: 'oi-1',
+              draft_google_doc_url: docUrl,
+              staged_draft_google_doc_url: docUrl,
+              brief_file: { id: 'nested-b' },
+              files: [{ id: 'nested-f' }],
+              file_attachments: [{ id: 'nested-a' }],
+              document_source: 'google_doc',
+              document_name: docUrl,
+            },
+            live_url: 'https://docs.google.com/document/d/abc/edit',
+          },
+        ],
+      }),
+    async () => {
+      const result = await listTool.handler({ team_slug: article.team_slug }, extra);
+      const records = result.structuredContent.records as Array<Record<string, unknown>>;
+      const row = records[0];
+      assert.ok(row);
+      assert.equal(row.id, article.article_id);
+      assert.equal(row.title, 'Publisher Row');
+      assert.equal(row.publisher_payout, 300);
+      assert.equal(row.live_url, null);
+      assert.equal(
+        row.article_page_url,
+        `https://app.presscart.test/publisher/articles/${article.article_id}`
+      );
+      for (const forbidden of [
+        'campaign_id',
+        'profile_id',
+        'brief_file',
+        'files',
+        'file_attachments',
+        'staged_brief_google_doc_url',
+        'staged_draft_google_doc_url',
+        'unknown_document_blob',
+      ]) {
+        assert.equal(forbidden in row, false, `list_publisher_articles leaked ${forbidden}`);
+      }
+      assert.deepEqual(row.order_item, {
+        id: 'oi-1',
+        document_source: 'google_doc',
+        document_name: null,
+      });
+    }
+  );
+
+  const renameTool = getTool('rename_article');
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        id: article.article_id,
+        name: 'Buyer Renamed Without Payout',
+        campaign_id: CAMPAIGN_ID,
+        profile_id: PROFILE_ID,
+        brief_file: { id: 'b1' },
+        files: [{ id: 'f1' }],
+        file_attachments: [{ id: 'a1' }],
+        staged_brief_google_doc_url: docUrl,
+        staged_draft_google_doc_url: docUrl,
+        unknown_document_blob: 'https://files.example/secret.pdf',
+        order_item: {
+          id: 'oi-2',
+          draft_google_doc_url: docUrl,
+          staged_brief_google_doc_url: docUrl,
+          brief_file: { id: 'nested-b' },
+          files: [{ id: 'nested-f' }],
+          file_attachments: [{ id: 'nested-a' }],
+        },
+        live_url: 'https://docs.google.com/document/d/abc/edit',
+      }),
+    async () => {
+      const result = await renameTool.handler({ ...article, name: 'Buyer Renamed Without Payout' }, extra);
+      const data = result.structuredContent;
+      assert.equal(data.id, article.article_id);
+      assert.equal(data.name, 'Buyer Renamed Without Payout');
+      assert.equal(data.live_url, null);
+      for (const forbidden of [
+        'campaign_id',
+        'profile_id',
+        'brief_file',
+        'files',
+        'file_attachments',
+        'staged_brief_google_doc_url',
+        'staged_draft_google_doc_url',
+        'unknown_document_blob',
+      ]) {
+        assert.equal(forbidden in data, false, `rename_article leaked ${forbidden}`);
+      }
+      assert.deepEqual(data.order_item, { id: 'oi-2' });
+    }
+  );
 });
 
 test('get_article_order_line_items fetches order line items, normalizes prices, and strips sensitive fields', async () => {

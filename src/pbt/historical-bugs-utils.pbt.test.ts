@@ -374,7 +374,30 @@ test('PBT [70704f1, 93ba24f] api.ts: HTTP 400 sanitization bounds length, strips
       { numRuns: 40 },
     );
 
-    // Property C: Non-400/409/422 statuses (including non-allowlisted 402/503) leak ZERO body text
+    const expectedStaticStatusText = (status: number): string => {
+      const map: Record<number, string> = {
+        400: 'Bad Request',
+        401: 'Unauthorized',
+        402: 'Payment Required',
+        403: 'Forbidden',
+        404: 'Not Found',
+        405: 'Method Not Allowed',
+        408: 'Request Timeout',
+        409: 'Conflict',
+        410: 'Gone',
+        413: 'Payload Too Large',
+        415: 'Unsupported Media Type',
+        422: 'Unprocessable Entity',
+        429: 'Too Many Requests',
+        500: 'Internal Server Error',
+        502: 'Bad Gateway',
+        503: 'Service Unavailable',
+        504: 'Gateway Timeout',
+      };
+      return map[status] ?? 'Error';
+    };
+
+    // Property C: Non-400/409/422 statuses (including non-allowlisted 402/503) leak ZERO body text or upstream statusText
     await fc.assert(
       fc.asyncProperty(
         fc.integer({ min: 401, max: 599 }).filter(s => s !== 409 && s !== 422),
@@ -392,7 +415,7 @@ test('PBT [70704f1, 93ba24f] api.ts: HTTP 400 sanitization bounds length, strips
           globalThis.fetch = (async () =>
             new Response(JSON.stringify(body), {
               status,
-              statusText: 'Error',
+              statusText: `HOSTILE_STATUS_${canary}`,
               headers: { 'content-type': 'application/json' },
             })) as typeof fetch;
 
@@ -405,15 +428,19 @@ test('PBT [70704f1, 93ba24f] api.ts: HTTP 400 sanitization bounds length, strips
           }
           assert.ok(caught instanceof PresscartApiError);
           assert.equal(caught.status, status);
-          assert.equal(caught.message, `Presscart API request failed: ${status} Error`);
+          assert.equal(
+            caught.message,
+            `Presscart API request failed: ${status} ${expectedStaticStatusText(status)}`,
+          );
           assert.equal(caught.message.includes(canary), false);
+          assert.equal(caught.message.includes('HOSTILE_STATUS_'), false);
           assert.equal(caught.message.includes('invalid fields'), false);
         },
       ),
       { numRuns: 30 },
     );
 
-    // Property D: 402/422/503 allowlisted and disallowed responses NEVER leak secrets, extra meta, or issues
+    // Property D: 402/422/503 allowlisted and disallowed responses NEVER leak secrets, arbitrary 422 text, hostile statusText, extra meta, or issues
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom(402, 422, 503),
@@ -433,7 +460,7 @@ test('PBT [70704f1, 93ba24f] api.ts: HTTP 400 sanitization bounds length, strips
           const code = useAllowlistedCode ? allowlistedCode : `DISALLOWED_${canary}`;
           const body = {
             code,
-            message: `Failure detail ${secret} ${canary}`,
+            message: `Arbitrary detail ${canary} ${secret}`,
             meta: {
               required: requiredAmount,
               available: `BAD_${secret}`,
@@ -445,7 +472,7 @@ test('PBT [70704f1, 93ba24f] api.ts: HTTP 400 sanitization bounds length, strips
           globalThis.fetch = (async () =>
             new Response(JSON.stringify(body), {
               status,
-              statusText: 'Error',
+              statusText: `${status} secret=${secret} ${canary}`,
               headers: { 'content-type': 'application/json' },
             })) as typeof fetch;
 
@@ -463,8 +490,11 @@ test('PBT [70704f1, 93ba24f] api.ts: HTTP 400 sanitization bounds length, strips
           assert.equal(caught.message.includes('secret_field'), false);
           assert.equal(caught.message.includes('invalid fields'), false);
 
+          const expectedPrefix = `Presscart API request failed: ${status} ${expectedStaticStatusText(status)}`;
+          assert.ok(caught.message.startsWith(expectedPrefix));
+
           if (!useAllowlistedCode) {
-            assert.equal(caught.message, `Presscart API request failed: ${status} Error`);
+            assert.equal(caught.message, expectedPrefix);
           } else {
             assert.ok(caught.message.includes(`code ${allowlistedCode}`));
             if (status === 402) {
@@ -476,6 +506,32 @@ test('PBT [70704f1, 93ba24f] api.ts: HTTP 400 sanitization bounds length, strips
         },
       ),
       { numRuns: 45 },
+    );
+
+    // Property E: Arbitrary clean 422 messages never pass through; only exact allowlisted coupon message passes through
+    await fc.assert(
+      fc.asyncProperty(
+        fc.string({ unit: fc.constantFrom(...ALPHA_NUM_CHARS, ' ', '.'), minLength: 1, maxLength: 60 })
+          .filter(s => s.trim() !== 'Discounts are applied with a coupon.'),
+        async arbitraryCleanMessage => {
+          globalThis.fetch = (async () =>
+            new Response(JSON.stringify({ message: arbitraryCleanMessage }), {
+              status: 422,
+              statusText: '422 secret=sk_live_abc',
+              headers: { 'content-type': 'application/json' },
+            })) as typeof fetch;
+          const client = new PresscartApiClient('https://api.presscart.test', 'tok_test');
+          let caught: unknown;
+          try {
+            await client.post('/orders/checkout', {});
+          } catch (error) {
+            caught = error;
+          }
+          assert.ok(caught instanceof PresscartApiError);
+          assert.equal(caught.message, 'Presscart API request failed: 422 Unprocessable Entity');
+        },
+      ),
+      { numRuns: 30 },
     );
   } finally {
     globalThis.fetch = originalFetch;
@@ -1065,7 +1121,7 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
     SAFE_SEGMENT_ARB.map(rest => `${prefix}${rest}`),
   );
 
-  // omitInternalArticleUrls
+  // omitInternalArticleUrls (recursive + staged doc URLs)
   fc.assert(
     fc.property(
       fc.constantFrom('google_doc', 'file_attachment', undefined),
@@ -1077,30 +1133,49 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
           brief_google_doc_url: `https://docs.google.com/brief/${extraUrl}`,
           draft_google_doc_url: `https://docs.google.com/draft/${extraUrl}`,
           google_doc_url: `https://docs.google.com/doc/${extraUrl}`,
+          staged_brief_google_doc_url: `https://docs.google.com/staged-brief/${extraUrl}`,
+          staged_draft_google_doc_url: `https://docs.google.com/staged-draft/${extraUrl}`,
           document_source: docSource,
           document_name: docName,
+          nested: {
+            draft_google_doc_url: `https://docs.google.com/nested-draft/${extraUrl}`,
+            staged_draft_google_doc_url: `https://docs.google.com/nested-staged/${extraUrl}`,
+            document_source: docSource,
+            document_name: docName,
+          },
         };
         const before = JSON.stringify(input);
         const out = omitInternalArticleUrls(input);
         assert.equal(JSON.stringify(input), before, 'must not mutate');
-        assert.equal(Object.hasOwn(out, 'brief_google_doc_url'), false);
-        assert.equal(Object.hasOwn(out, 'draft_google_doc_url'), false);
-        assert.equal(Object.hasOwn(out, 'google_doc_url'), false);
+        for (const forbidden of [
+          'brief_google_doc_url',
+          'draft_google_doc_url',
+          'google_doc_url',
+          'staged_brief_google_doc_url',
+          'staged_draft_google_doc_url',
+        ]) {
+          assert.equal(Object.hasOwn(out, forbidden), false);
+        }
+        const nested = out.nested as Record<string, unknown>;
+        assert.equal(Object.hasOwn(nested, 'draft_google_doc_url'), false);
+        assert.equal(Object.hasOwn(nested, 'staged_draft_google_doc_url'), false);
 
         const isUrlLike =
           typeof docName === 'string' &&
           /^(?:https?:\/\/|\/\/|docs\.google\.com(?:\/|\?|#|$))/i.test(docName.trim());
         if (docSource === 'google_doc' && isUrlLike) {
           assert.equal(out.document_name, null);
+          assert.equal(nested.document_name, null);
         } else {
           assert.equal(out.document_name, docName);
+          assert.equal(nested.document_name, docName);
         }
       },
     ),
     { numRuns: 100 },
   );
 
-  // getArticleLiveUrl
+  // getArticleLiveUrl (rejects hostile URLs and Google Docs hostnames)
   const hostileUrlArb = fc.constantFrom(
     'javascript:alert(1)',
     'JAVASCRIPT:void(0)',
@@ -1111,6 +1186,9 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
     'https://user@example.com/article',
     'https://example.com/a\r\nb',
     'https://example.com/a\u0000b',
+    'https://docs.google.com/document/d/private/edit',
+    'http://docs.google.com/document/d/private/edit',
+    'https://sub.docs.google.com/document/d/private/edit',
     '   ',
     '',
     '/relative/path',
@@ -1123,6 +1201,9 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
         fc.constantFrom('http://', 'https://').chain(scheme =>
           SAFE_SEGMENT_ARB.map(seg => `  ${scheme}news.example.com/${seg}  `),
         ),
+        fc.constantFrom('http://', 'https://').chain(scheme =>
+          SAFE_SEGMENT_ARB.map(seg => `${scheme}docs.google.com/document/d/${seg}/edit`),
+        ),
         fc.integer(),
         fc.constant(null),
       ),
@@ -1134,6 +1215,8 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
           assert.ok(parsed.protocol === 'http:' || parsed.protocol === 'https:');
           assert.equal(parsed.username, '');
           assert.equal(parsed.password, '');
+          const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+          assert.equal(host === 'docs.google.com' || host.endsWith('.docs.google.com'), false);
         }
       },
     ),
@@ -1144,6 +1227,8 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
     'data:text/html,x',
     'https://u:p@example.com/x',
     'https://example.com/\r\nx',
+    'https://docs.google.com/document/d/abc/edit',
+    'https://sub.docs.google.com/document/d/abc/edit',
     '   ',
   ]) {
     assert.equal(getArticleLiveUrl({ live_url: hostile }), null);

@@ -210,8 +210,9 @@ export class PresscartApiClient {
     const body = tryParseJson(text);
 
     if (!response.ok) {
+      const statusText = STATIC_HTTP_STATUS_TEXT.get(response.status) ?? 'Error';
       throw new PresscartApiError(
-        `Presscart API request failed: ${response.status} ${response.statusText}${getClientErrorReason(response.status, body)}`,
+        `Presscart API request failed: ${response.status} ${statusText}${getClientErrorReason(response.status, body)}`,
         response.status,
         body
       );
@@ -258,11 +259,34 @@ function ensureTrailingSlash(url: string) {
   return url.endsWith('/') ? url : `${url}/`;
 }
 
+const STATIC_HTTP_STATUS_TEXT = new Map<number, string>([
+  [400, 'Bad Request'],
+  [401, 'Unauthorized'],
+  [402, 'Payment Required'],
+  [403, 'Forbidden'],
+  [404, 'Not Found'],
+  [405, 'Method Not Allowed'],
+  [408, 'Request Timeout'],
+  [409, 'Conflict'],
+  [410, 'Gone'],
+  [413, 'Payload Too Large'],
+  [415, 'Unsupported Media Type'],
+  [422, 'Unprocessable Entity'],
+  [429, 'Too Many Requests'],
+  [500, 'Internal Server Error'],
+  [502, 'Bad Gateway'],
+  [503, 'Service Unavailable'],
+  [504, 'Gateway Timeout'],
+]);
+
 const MAX_INVALID_FIELDS = 5;
 const MAX_ERROR_REASON_LENGTH = 300;
 const FIELD_NAME_PATTERN = /^[A-Za-z0-9_]{1,64}$/;
 const ERROR_CODE_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
 const CREDIT_META_FIELDS = ['required', 'available', 'shortfall'] as const;
+const ALLOWLISTED_422_MESSAGES = new Set([
+  'Discounts are applied with a coupon.',
+]);
 const ALLOWLISTED_503_MESSAGES = new Map<string, string>([
   [
     'APPROVAL_EMAIL_FAILED',
@@ -312,8 +336,11 @@ function getClientErrorReason(status: number, body: unknown): string {
         'This Idempotency-Key was already used with a different request payload. Use a new Idempotency-Key for a different request.'
       );
     } else {
-      const message = getSafeErrorMessage(body);
-      if (message) parts.push(message);
+      const rawMessage = readErrorField(body, 'message');
+      const trimmedMessage = typeof rawMessage === 'string' ? rawMessage.trim() : '';
+      if (ALLOWLISTED_422_MESSAGES.has(trimmedMessage)) {
+        parts.push(trimmedMessage);
+      }
     }
   } else if (status === 503) {
     const allowlistedMessage = code ? ALLOWLISTED_503_MESSAGES.get(code) : undefined;

@@ -347,14 +347,18 @@ const updateProductInputSchema = {
     .nonnegative()
     .nullable()
     .optional()
-    .describe('Fastest turnaround in days (0 or more). Omit to keep unchanged, or pass null to clear.'),
+    .describe(
+      'Fastest turnaround in days (0 or more). When setting a numeric value, provide max_delivery_days together (or pass max_delivery_days=null for an open upper bound) so the saved delivery range cannot become inverted. Omit both to keep unchanged, or pass null to clear.'
+    ),
   max_delivery_days: z
     .number()
     .int()
     .nonnegative()
     .nullable()
     .optional()
-    .describe('Slowest turnaround in days (0 or more). Omit to keep unchanged, or pass null to clear.'),
+    .describe(
+      'Slowest turnaround in days (0 or more). When setting a numeric value, provide min_delivery_days together (or pass min_delivery_days=null for an open lower bound) so the saved delivery range cannot become inverted. Omit both to keep unchanged, or pass null to clear.'
+    ),
   is_featured: z.boolean().optional(),
   llm_aeo: z.enum(['YES', 'NO', 'MAYBE', 'DISCRETE']).nullable().optional(),
   internal_cost: z
@@ -578,7 +582,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
     {
       title: 'Update Product',
       description:
-        'Partially update a publisher-owned product (PATCH). Send only the fields you want to change; omitted fields remain unchanged. Pass null to clear nullable fields such as description, requirements, submission_requirements, or delivery days. Provide internal_cost as the publisher Your Cost in USD dollars only (non-negative number; cannot be null); the API automatically calculates marketplace Price and Pro Price. Do not send prices[], unit_amount, or Stripe-style cent amounts. Call get_product first when replacing example_links or submission_requirements so existing items you want to keep are preserved.',
+        'Partially update a publisher-owned product (PATCH). Send only the fields you want to change; omitted fields remain unchanged. Pass null to clear nullable fields such as description, requirements, submission_requirements, or delivery days. When setting a numeric turnaround bound, provide both min_delivery_days and max_delivery_days together (or pass null for an open bound) so the saved delivery range cannot become inverted. Provide internal_cost as the publisher Your Cost in USD dollars only (non-negative number; cannot be null); the API automatically calculates marketplace Price and Pro Price. Do not send prices[], unit_amount, or Stripe-style cent amounts. Call get_product first when replacing example_links or submission_requirements so existing items you want to keep are preserved.',
       inputSchema: updateProductInputSchema,
       annotations: updateTool,
     },
@@ -592,6 +596,15 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       if (Object.keys(body).length === 0) {
         throw new Error(
           'At least one editable product field is required. Provide only the fields you want to change.'
+        );
+      }
+
+      if (
+        (typeof input.min_delivery_days === 'number' && input.max_delivery_days === undefined) ||
+        (typeof input.max_delivery_days === 'number' && input.min_delivery_days === undefined)
+      ) {
+        throw new Error(
+          'Provide both min_delivery_days and max_delivery_days together when setting a numeric turnaround bound (or pass null for an open bound) so the saved delivery range cannot become inverted.'
         );
       }
 

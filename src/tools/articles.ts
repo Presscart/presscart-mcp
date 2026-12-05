@@ -18,7 +18,7 @@ import { isRecord } from '../utils/is-record.js';
 import { normalizePriceFields } from '../utils/price-fields.js';
 import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import { jsonResult } from '../utils/tool-result.js';
-import { teamRoute } from '../utils/team-routes.js';
+import { teamBySlugRoute, teamRoute } from '../utils/team-routes.js';
 import { readOnlyTool, replaceTool, updateTool } from './metadata.js';
 import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
 
@@ -109,7 +109,7 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
     {
       title: 'Get Article',
       description:
-        'Fetch status, metadata, compliance/live-check state, and the Presscart article_page_url for one article. Requires article_id; call list_campaign_articles or list_publisher_articles first if you do not have it. Publishers must review, approve, request revisions, decline, or publish articles directly in the Presscart web app at article_page_url; Google Doc links and publisher draft/brief files are never exposed through MCP.',
+        'Fetch status, metadata, compliance/live-check state, and the Presscart article_page_url for one article. Requires article_id; call list_campaign_articles or list_publisher_articles first if you do not have it. Publishers and buyers must review brief/draft documents directly in the Presscart web app at article_page_url; Google Doc links and draft/brief files are never exposed through MCP.',
       inputSchema: {
         team_slug: teamSlugSchema,
         article_id: z
@@ -122,10 +122,24 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
     async (input, extra) => {
       requirePermission(extra, options, 'articles.read');
       const api = createPresscartApiClient(extra, options);
-      const response = await api.get(
-        teamRoute(input.team_slug, `/articles/${input.article_id}`)
+      const [articleResult, teamResult] = await Promise.allSettled([
+        api.get(teamRoute(input.team_slug, `/articles/${input.article_id}`)),
+        api.get(teamBySlugRoute(input.team_slug)),
+      ]);
+      if (articleResult.status === 'rejected') {
+        throw articleResult.reason;
+      }
+      const teamIsPublisher = readTeamIsPublisher(
+        teamResult.status === 'fulfilled' ? teamResult.value : undefined
       );
-      return jsonResult(sanitizeArticleDetailResponse(response, input.team_slug, input.article_id));
+      return jsonResult(
+        sanitizeArticleDetailResponse(
+          articleResult.value,
+          input.team_slug,
+          input.article_id,
+          teamIsPublisher
+        )
+      );
     }
   );
 
@@ -380,6 +394,62 @@ function safeBuildCampaignArticlePageUrl(params: {
   }
 }
 
+const DISALLOWED_ARTICLE_FILE_FIELDS = new Set([
+  'brief_file',
+  'files',
+  'file_attachments',
+]);
+
+const PUBLISHER_ARTICLE_ALLOWED_FIELDS = new Set([
+  'id',
+  'name',
+  'title',
+  'description',
+  'status',
+  'content_status_id',
+  'product_id',
+  'product_name',
+  'product',
+  'outlet_id',
+  'outlet_name',
+  'outlet',
+  'submitted_at',
+  'expected_completion_date',
+  'expected_completion_date_title',
+  'due_date',
+  'published_at',
+  'updated_at',
+  'created_at',
+  'archived_at',
+  'live_article_check',
+  'publisher_payout',
+  'publisher_payout_article_count',
+  'addon',
+  'addons',
+  'writer',
+  'support_agent',
+  'is_client_own_draft',
+  'last_live_article_check_id',
+  'last_compliance_check_id',
+  'order_item_id',
+  'order_item',
+  'is_overdue',
+  'overdue',
+]);
+
+const BUYER_ARTICLE_ALLOWED_FIELDS = new Set([
+  ...PUBLISHER_ARTICLE_ALLOWED_FIELDS,
+  'campaign_id',
+  'profile_id',
+]);
+
+type ArticleAudience = 'publisher' | 'buyer' | 'ambiguous';
+
+function readTeamIsPublisher(team: unknown): boolean | null {
+  if (!isRecord(team)) return null;
+  return typeof team.is_publisher === 'boolean' ? team.is_publisher : null;
+}
+
 function hasPublisherLiveCheckAudience(record: Record<string, unknown>): boolean {
   const liveCheck = record.live_article_check;
   if (!isRecord(liveCheck)) return false;
@@ -393,43 +463,125 @@ function hasPublisherLiveCheckAudience(record: Record<string, unknown>): boolean
   );
 }
 
-function isPublisherArticleView(record: Record<string, unknown>): boolean {
-  return Object.hasOwn(record, 'publisher_payout') || hasPublisherLiveCheckAudience(record);
+function hasClientLiveCheckAudience(record: Record<string, unknown>): boolean {
+  const liveCheck = record.live_article_check;
+  if (!isRecord(liveCheck)) return false;
+  if (liveCheck.audience === 'client') return true;
+  const audienceMessages = liveCheck.audience_messages;
+  return (
+    isRecord(audienceMessages) &&
+    Object.hasOwn(audienceMessages, 'client') &&
+    audienceMessages.client !== undefined &&
+    audienceMessages.client !== null
+  );
 }
 
-function stripPublisherArticleFiles(record: Record<string, unknown>): Record<string, unknown> {
+function isPublisherArticleView(record: Record<string, unknown>): boolean {
+  return (
+    Object.hasOwn(record, 'publisher_payout') ||
+    Object.hasOwn(record, 'publisher_payout_article_count') ||
+    hasPublisherLiveCheckAudience(record)
+  );
+}
+
+function resolveArticleAudience(
+  record: Record<string, unknown>,
+  teamIsPublisher: boolean | null
+): ArticleAudience {
+  if (isPublisherArticleView(record)) {
+    return 'publisher';
+  }
+  if (teamIsPublisher === true && !hasClientLiveCheckAudience(record)) {
+    return 'publisher';
+  }
+  if (teamIsPublisher === false || hasClientLiveCheckAudience(record)) {
+    return 'buyer';
+  }
+  return 'ambiguous';
+}
+
+function isDisallowedArticleFileKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  if (DISALLOWED_ARTICLE_FILE_FIELDS.has(lower)) return true;
+  const compact = lower.replace(/[^a-z0-9]/g, '');
+  return compact === 'brieffile' || compact === 'files' || compact === 'fileattachments';
+}
+
+function stripArticleFileFields(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (typeof value !== 'object' || value === null) return value;
+
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return undefined;
+    seen.add(value);
+    const cleaned = value.map(item => stripArticleFileFields(item, seen));
+    seen.delete(value);
+    return cleaned;
+  }
+
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    return value;
+  }
+
+  if (seen.has(value)) return undefined;
+  seen.add(value);
+
+  const record = value as Record<string, unknown>;
   const result: Record<string, unknown> = {};
   for (const key in record) {
     if (!Object.hasOwn(record, key)) continue;
-    if (key === 'brief_file' || key === 'files') continue;
-    result[key] = record[key];
+    if (key === '__proto__' || isDisallowedArticleFileKey(key)) continue;
+    result[key] = stripArticleFileFields(record[key], seen);
   }
+
+  seen.delete(value);
   return result;
+}
+
+function sanitizeArticleValue(value: unknown): unknown {
+  const withoutInternalUrls = isRecord(value)
+    ? omitInternalArticleUrls(value)
+    : Array.isArray(value)
+      ? omitInternalArticleUrls({ items: value }).items
+      : value;
+  return sanitizeSensitiveFields(stripArticleFileFields(withoutInternalUrls));
+}
+
+function projectSanitizedArticleRecord(
+  record: Record<string, unknown>,
+  allowedFields: ReadonlySet<string>
+): Record<string, unknown> {
+  const projected: Record<string, unknown> = {};
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    if (key === '__proto__' || !allowedFields.has(key)) continue;
+    projected[key] = record[key];
+  }
+  const sanitized = sanitizeArticleValue(projected);
+  return isRecord(sanitized) ? sanitized : {};
 }
 
 function sanitizeArticleDetailResponse(
   data: unknown,
   teamSlug: string,
-  requestedArticleId: string
+  requestedArticleId: string,
+  teamIsPublisher: boolean | null
 ): unknown {
-  if (!isRecord(data)) return sanitizeSensitiveFields(data);
+  if (!isRecord(data)) return sanitizeArticleValue(data);
 
-  const isPublisherView = isPublisherArticleView(data);
-  const withoutInternalUrls = omitInternalArticleUrls(data);
-  const cleaned = isPublisherView
-    ? stripPublisherArticleFiles(withoutInternalUrls)
-    : withoutInternalUrls;
-  const sanitized = sanitizeSensitiveFields(cleaned);
-  if (!isRecord(sanitized)) return sanitized;
+  const audience = resolveArticleAudience(data, teamIsPublisher);
+  const allowedFields =
+    audience === 'buyer' ? BUYER_ARTICLE_ALLOWED_FIELDS : PUBLISHER_ARTICLE_ALLOWED_FIELDS;
+  const sanitized = projectSanitizedArticleRecord(data, allowedFields);
 
   const rawId = Object.hasOwn(data, 'id') ? data.id : requestedArticleId;
   const articleId = typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : null;
 
   let articlePageUrl: string | null = null;
   if (articleId) {
-    if (isPublisherView) {
+    if (audience === 'publisher') {
       articlePageUrl = safeBuildPublisherArticlePageUrl(articleId);
-    } else {
+    } else if (audience === 'buyer') {
       const profileId =
         typeof data.profile_id === 'string' && data.profile_id.trim().length > 0
           ? data.profile_id.trim()
@@ -457,15 +609,9 @@ function sanitizeArticleDetailResponse(
 }
 
 function sanitizeArticleMutationResponse(data: unknown): unknown {
-  if (!isRecord(data)) return sanitizeSensitiveFields(data);
+  if (!isRecord(data)) return sanitizeArticleValue(data);
 
-  const isPublisherView = isPublisherArticleView(data);
-  const withoutInternalUrls = omitInternalArticleUrls(data);
-  const cleaned = isPublisherView
-    ? stripPublisherArticleFiles(withoutInternalUrls)
-    : withoutInternalUrls;
-  const sanitized = sanitizeSensitiveFields(cleaned);
-  if (!isRecord(sanitized)) return sanitized;
+  const sanitized = projectSanitizedArticleRecord(data, PUBLISHER_ARTICLE_ALLOWED_FIELDS);
 
   return {
     ...sanitized,
@@ -474,24 +620,31 @@ function sanitizeArticleMutationResponse(data: unknown): unknown {
 }
 
 function withPublisherArticleUrls(data: unknown) {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
+  if (!isRecord(data) || !Array.isArray(data.records)) {
+    return sanitizeArticleValue(data);
+  }
 
-  const response = data as Record<string, unknown>;
-  if (!Array.isArray(response.records)) return data;
+  const envelope: Record<string, unknown> = {};
+  for (const key in data) {
+    if (!Object.hasOwn(data, key)) continue;
+    if (key === '__proto__' || key === 'records') continue;
+    envelope[key] = data[key];
+  }
+  const sanitizedEnvelope = sanitizeArticleValue(envelope);
+  const baseEnvelope = isRecord(sanitizedEnvelope) ? sanitizedEnvelope : {};
 
   return {
-    ...response,
-    records: response.records.map((record) => {
-      if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
+    ...baseEnvelope,
+    records: data.records.map((record) => {
+      if (!isRecord(record)) return sanitizeArticleValue(record);
 
-      const article = record as Record<string, unknown>;
       const articlePageUrl =
-        typeof article.id === 'string' ? safeBuildPublisherArticlePageUrl(article.id) : null;
+        typeof record.id === 'string' ? safeBuildPublisherArticlePageUrl(record.id) : null;
 
       return {
-        ...stripPublisherArticleFiles(omitInternalArticleUrls(article)),
+        ...projectSanitizedArticleRecord(record, PUBLISHER_ARTICLE_ALLOWED_FIELDS),
         article_page_url: articlePageUrl,
-        live_url: getArticleLiveUrl(article),
+        live_url: getArticleLiveUrl(record),
       };
     }),
   };

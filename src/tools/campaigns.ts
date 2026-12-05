@@ -202,7 +202,7 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
     {
       title: 'Add Order Items To Campaign',
       description:
-        'Add a paid order\'s pending placements (items not yet in a campaign) to one campaign or split them across multiple new or existing campaigns in a single atomic call; add-ons attach automatically. Do not call this tool for unpaid, pending, draft, or checkout-created orders; if an order is not paid, tell the user it must be paid before its items can be added to a campaign. For a single campaign, pass exactly one of campaign_id or campaign_name (optionally with order_item_ids; otherwise all pending placements of the order go into that campaign). For multiple campaigns, pass groups instead (cannot be combined with top-level campaign_id, campaign_name, or order_item_ids). To assign a subset of unassigned order items to an existing campaign without an order_id, use assign_order_items_to_campaign.',
+        'Assign all unassigned base placements (pending items not yet in a campaign) of a paid order to one campaign or split them across multiple new or existing campaigns in a single atomic call; add-ons attach automatically. Every pending base placement on the order must be covered exactly once across the call. Do not call this tool for unpaid, pending, draft, or checkout-created orders; if an order is not paid, tell the user it must be paid before its items can be added to a campaign. For a single campaign, pass exactly one of campaign_id or campaign_name (omit order_item_ids to assign all pending placements, or pass order_item_ids covering every pending base placement on the order). For multiple campaigns, pass groups covering every unassigned base placement across the groups (cannot be combined with top-level campaign_id, campaign_name, or order_item_ids). To assign only a partial subset of unassigned order items to an existing campaign, use assign_order_items_to_campaign instead.',
       inputSchema: {
         team_slug: teamSlugSchema,
         profile_id: z
@@ -219,14 +219,14 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
           .min(1)
           .optional()
           .describe(
-            'Optional unassigned base order item IDs for single-campaign assignment. Defaults to all pending placements on the order. Cannot be combined with groups.'
+            'Optional list of unassigned base order item IDs for single-campaign assignment. Must cover every pending base placement on the order (omit to default to all pending placements). To assign only a partial subset to an existing campaign, use assign_order_items_to_campaign instead. Cannot be combined with groups.'
           ),
         groups: z
           .array(uploadContentGroupInputSchema)
           .min(1)
           .optional()
           .describe(
-            'Multi-campaign assignment groups. Each group must specify either campaign_id or campaign_name (not both) plus unique order_item_ids. Cannot be combined with top-level campaign_id, campaign_name, or order_item_ids.'
+            'Multi-campaign assignment groups. Each group must specify either campaign_id or campaign_name (not both) plus unique order_item_ids, and the union across all groups must cover every unassigned base placement on the order exactly once. To assign only a partial subset to an existing campaign, use assign_order_items_to_campaign instead. Cannot be combined with top-level campaign_id, campaign_name, or order_item_ids.'
           ),
       },
       outputSchema: addOrderItemsToCampaignOutputSchema,
@@ -543,6 +543,24 @@ function resolvePendingOrderItemIds(
   return canonicalIds;
 }
 
+function assertAllPendingOrderItemsCovered(
+  coveredIds: readonly string[],
+  pendingOrderItemIds: readonly string[]
+): void {
+  const coveredLower = new Set(coveredIds.map(id => id.toLowerCase()));
+  const missingIds = pendingOrderItemIds.filter(id => !coveredLower.has(id.toLowerCase()));
+
+  if (missingIds.length > 0) {
+    const countLabel =
+      missingIds.length === 1
+        ? '1 unassigned base placement is'
+        : `${missingIds.length} unassigned base placements are`;
+    throw new Error(
+      `add_order_items_to_campaign must cover every unassigned base placement on this order, but ${countLabel} missing: ${missingIds.join(', ')}. Include every pending placement across groups in add_order_items_to_campaign, or use assign_order_items_to_campaign to assign only a subset to an existing campaign.`
+    );
+  }
+}
+
 function buildUploadContentRequestGroups(params: {
   validatedGroups?: UploadContentPayloadGroup[];
   campaignId?: string;
@@ -551,7 +569,7 @@ function buildUploadContentRequestGroups(params: {
   pendingOrderItemIds: string[];
 }): UploadContentPayloadGroup[] {
   if (params.validatedGroups !== undefined) {
-    return params.validatedGroups.map(group => {
+    const requestGroups = params.validatedGroups.map(group => {
       const canonicalItemIds = resolvePendingOrderItemIds(
         group.order_item_ids,
         params.pendingOrderItemIds
@@ -560,12 +578,21 @@ function buildUploadContentRequestGroups(params: {
         ? { campaign_id: group.campaign_id, order_item_ids: canonicalItemIds }
         : { campaign_name: group.campaign_name, order_item_ids: canonicalItemIds };
     });
+    assertAllPendingOrderItemsCovered(
+      requestGroups.flatMap(group => group.order_item_ids),
+      params.pendingOrderItemIds
+    );
+    return requestGroups;
   }
 
   const targetOrderItemIds =
     params.orderItemIds !== undefined
       ? resolvePendingOrderItemIds(params.orderItemIds, params.pendingOrderItemIds)
       : params.pendingOrderItemIds;
+
+  if (params.orderItemIds !== undefined) {
+    assertAllPendingOrderItemsCovered(targetOrderItemIds, params.pendingOrderItemIds);
+  }
 
   if (params.campaignId !== undefined) {
     return [{ campaign_id: params.campaignId, order_item_ids: targetOrderItemIds }];

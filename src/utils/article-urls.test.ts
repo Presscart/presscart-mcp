@@ -115,9 +115,23 @@ test('parseSafeHttpUrl and getArticleLiveUrl return only clean http(s) URLs with
     assert.equal(parseSafeHttpUrl(unsafe), null, `parseSafeHttpUrl should reject ${String(unsafe)}`);
     assert.equal(getArticleLiveUrl({ live_url: unsafe }), null, `should reject ${String(unsafe)}`);
   }
+
+  for (const googleDocLiveUrl of [
+    'https://docs.google.com/document/d/abc/edit',
+    'http://docs.google.com/document/d/abc/edit',
+    'https://DOCS.GOOGLE.COM/document/d/abc/edit',
+    'https://sub.docs.google.com/document/d/abc/edit',
+    'https://docs.google.com./document/d/abc/edit',
+  ]) {
+    assert.equal(
+      getArticleLiveUrl({ live_url: googleDocLiveUrl }),
+      null,
+      `getArticleLiveUrl should reject Google Docs URL ${googleDocLiveUrl}`
+    );
+  }
 });
 
-test('omitInternalArticleUrls nulls google_doc URL-like document_name variants and skips __proto__', () => {
+test('omitInternalArticleUrls strips internal doc keys and google_doc document_name recursively with cycle and __proto__ safety', () => {
   for (const name of [
     'https://docs.google.com/document/d/private/edit',
     'http://docs.google.com/document/d/private/edit',
@@ -131,11 +145,41 @@ test('omitInternalArticleUrls nulls google_doc URL-like document_name variants a
       brief_google_doc_url: 'https://docs.google.com/brief',
       draft_google_doc_url: 'https://docs.google.com/draft',
       google_doc_url: 'https://docs.google.com/doc',
+      staged_brief_google_doc_url: 'https://docs.google.com/staged-brief',
+      staged_draft_google_doc_url: 'https://docs.google.com/staged-draft',
+      nested: {
+        draft_google_doc_url: 'https://docs.google.com/nested-draft',
+        staged_brief_google_doc_url: 'https://docs.google.com/nested-staged-brief',
+        staged_draft_google_doc_url: 'https://docs.google.com/nested-staged-draft',
+        document_source: 'google_doc',
+        document_name: name,
+      },
+      items: [
+        {
+          brief_google_doc_url: 'https://docs.google.com/item-brief',
+          staged_draft_google_doc_url: 'https://docs.google.com/item-staged-draft',
+          document_source: 'google_doc',
+          document_name: name,
+        },
+      ],
     });
     assert.equal(cleaned.document_name, null, `should null ${name}`);
     assert.equal('brief_google_doc_url' in cleaned, false);
     assert.equal('draft_google_doc_url' in cleaned, false);
     assert.equal('google_doc_url' in cleaned, false);
+    assert.equal('staged_brief_google_doc_url' in cleaned, false);
+    assert.equal('staged_draft_google_doc_url' in cleaned, false);
+
+    const nested = cleaned.nested as Record<string, unknown>;
+    assert.equal('draft_google_doc_url' in nested, false);
+    assert.equal('staged_brief_google_doc_url' in nested, false);
+    assert.equal('staged_draft_google_doc_url' in nested, false);
+    assert.equal(nested.document_name, null, `should null nested ${name}`);
+
+    const [item] = cleaned.items as Array<Record<string, unknown>>;
+    assert.equal('brief_google_doc_url' in item, false);
+    assert.equal('staged_draft_google_doc_url' in item, false);
+    assert.equal(item.document_name, null, `should null array item ${name}`);
   }
 
   const kept = omitInternalArticleUrls({
@@ -144,13 +188,43 @@ test('omitInternalArticleUrls nulls google_doc URL-like document_name variants a
   });
   assert.equal(kept.document_name, 'My Article Draft');
 
-  const withProto = Object.defineProperty({ id: 'article-1' }, '__proto__', {
-    value: { polluted: true },
-    enumerable: true,
-  });
+  const withProto = Object.defineProperty(
+    {
+      id: 'article-1',
+      nested: Object.defineProperty({ safe: true }, '__proto__', {
+        value: { pollutedNested: true },
+        enumerable: true,
+      }),
+    },
+    '__proto__',
+    {
+      value: { polluted: true },
+      enumerable: true,
+    }
+  );
   const protoResult = omitInternalArticleUrls(withProto);
   assert.equal('polluted' in protoResult, false);
   assert.equal(Object.getPrototypeOf(protoResult), Object.prototype);
+  const nestedProto = protoResult.nested as Record<string, unknown>;
+  assert.equal('pollutedNested' in nestedProto, false);
+  assert.equal(Object.getPrototypeOf(nestedProto), Object.prototype);
+
+  const cyclic: Record<string, unknown> = {
+    id: 'article-cyclic',
+    staged_draft_google_doc_url: 'https://docs.google.com/document/d/cyclic/edit',
+  };
+  cyclic.self = cyclic;
+  const cyclicArr: unknown[] = [{ draft_google_doc_url: 'https://docs.google.com/document/d/arr/edit', ok: true }];
+  cyclicArr.push(cyclicArr);
+  cyclic.items = cyclicArr;
+
+  const cyclicResult = omitInternalArticleUrls(cyclic);
+  assert.equal(cyclicResult.id, 'article-cyclic');
+  assert.equal('staged_draft_google_doc_url' in cyclicResult, false);
+  assert.equal(cyclicResult.self, undefined);
+  const cyclicItems = cyclicResult.items as Array<unknown>;
+  assert.deepEqual(cyclicItems[0], { ok: true });
+  assert.equal(cyclicItems[1], undefined);
 });
 
 test('jsonResult produces compact JSON text while preserving structuredContent', () => {

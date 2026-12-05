@@ -3,6 +3,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { PresscartApiError } from '../../api.js';
 import { formatServerError } from '../../utils/errors.js';
+import { isRecord } from '../../utils/is-record.js';
 import type { ServerOptions } from '../../utils/tool-context.js';
 import { DIRECTORY_PROFILES, type DirectoryProfile, type DirectoryToolName } from '../policy.js';
 import { getTeamTool, getUserTool, listProfilesTool, listTeamsTool } from './account.js';
@@ -128,7 +129,13 @@ export function formatDirectoryToolError(error: unknown) {
     if (error.status === 404) return 'Presscart API resource not found';
     if (error.status === 504) return 'Presscart API request timed out';
     if (error.status >= 500) return 'Presscart API is unavailable';
-    if (error.status === 400 || error.status === 409) return error.message;
+    if (error.status === 400) return error.message;
+    if (error.status === 409) {
+      if (isWriteOnlyIdempotencyConflict(error)) {
+        return 'Presscart API rejected the request (409)';
+      }
+      return error.message;
+    }
     if (error.status >= 400 && error.status < 500) {
       return `Presscart API rejected the request (${error.status})`;
     }
@@ -142,6 +149,22 @@ export function formatDirectoryToolError(error: unknown) {
   }
 
   return formatServerError(error);
+}
+
+function isWriteOnlyIdempotencyConflict(error: PresscartApiError): boolean {
+  const code = readApiErrorCode(error.body);
+  return (
+    code === 'idempotency_key_in_flight' ||
+    error.message.includes('code idempotency_key_in_flight')
+  );
+}
+
+function readApiErrorCode(body: unknown): string | null {
+  if (!isRecord(body)) return null;
+  if (isRecord(body.error) && typeof body.error.code === 'string') {
+    return body.error.code;
+  }
+  return typeof body.code === 'string' ? body.code : null;
 }
 
 function directoryToolError(error: unknown): CallToolResult {

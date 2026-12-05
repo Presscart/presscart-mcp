@@ -149,10 +149,8 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
       });
       const normalized = normalizePriceFields(response);
       const paymentDue = isCheckoutPaymentDue(normalized);
-      const withCheckoutLink = paymentDue ? attachOrderCheckoutLink(normalized) : normalized;
-      return jsonResult(
-        sanitizeSensitiveFields(withCheckoutLink, { keepCheckoutLink: paymentDue })
-      );
+      const sanitized = sanitizeSensitiveFields(normalized);
+      return jsonResult(paymentDue ? attachOrderCheckoutLink(sanitized) : sanitized);
     }
   );
 
@@ -310,6 +308,19 @@ const SETTLED_PAYMENT_STATUSES = new Set([
   'CANCELLED',
   'CANCELED',
   'VOID',
+  'EXPIRED',
+  'FAILED',
+]);
+
+const SETTLED_ORDER_STATUSES = new Set([
+  'PAID',
+  'COMPLETED',
+  'CANCELLED',
+  'CANCELED',
+  'REFUNDED',
+  'VOID',
+  'EXPIRED',
+  'FAILED',
 ]);
 
 const ORDER_TOTAL_PATTERN = /^(?:\$\s*-?|-?\$\s*|-?)\d+(?:\.\d+)?$/;
@@ -317,6 +328,12 @@ const UNSAFE_REFERENCE_CHARS_PATTERN = /[/\\]/;
 
 export function isCheckoutPaymentDue(order: unknown): boolean {
   if (!isRecord(order)) return false;
+  if (
+    typeof order.status === 'string' &&
+    SETTLED_ORDER_STATUSES.has(order.status.trim().toUpperCase())
+  ) {
+    return false;
+  }
   if (
     typeof order.payment_status === 'string' &&
     SETTLED_PAYMENT_STATUSES.has(order.payment_status.trim().toUpperCase())
@@ -332,31 +349,34 @@ export function isCheckoutPaymentDue(order: unknown): boolean {
 
 function attachOrderCheckoutLink(order: unknown): unknown {
   if (!isRecord(order)) return order;
-  if (typeof order.checkout_link === 'string' && order.checkout_link.trim().length > 0) {
-    return order;
+  const baseOrder: Record<string, unknown> = {};
+  for (const key in order) {
+    if (!Object.hasOwn(order, key)) continue;
+    if (key === '__proto__' || key === 'checkout_link') continue;
+    baseOrder[key] = order[key];
   }
-  if (typeof order.reference_number !== 'string') {
-    return order;
+  if (typeof baseOrder.reference_number !== 'string') {
+    return baseOrder;
   }
-  const trimmedRef = order.reference_number.trim();
+  const trimmedRef = baseOrder.reference_number.trim();
   if (
     !trimmedRef ||
     CONTROL_CHAR_PATTERN.test(trimmedRef) ||
     UNSAFE_REFERENCE_CHARS_PATTERN.test(trimmedRef)
   ) {
-    return order;
+    return baseOrder;
   }
 
   let encodedRef: string;
   try {
     encodedRef = encodePathSegment(trimmedRef, 'reference_number');
   } catch {
-    return order;
+    return baseOrder;
   }
 
   const appUrl = getPresscartAppUrl().replace(/\/+$/, '');
   return {
-    ...order,
+    ...baseOrder,
     checkout_link: `${appUrl}/orders/checkout/${encodedRef}`,
   };
 }

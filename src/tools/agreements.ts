@@ -31,12 +31,15 @@ const AGREEMENT_UNCHECKED_STEP =
 type AgreementStatusResponse = {
   template?: { name?: string };
   acceptance?: { accepted_at?: string } | null;
-  is_accepted?: boolean;
+  is_accepted: boolean;
 };
+
+type AgreementStatus = 'accepted' | 'unsigned' | 'unknown';
 
 type AgreementStatusSummary = {
   agreement_name: string | null;
-  is_accepted: boolean;
+  status: AgreementStatus;
+  is_accepted: boolean | null;
   accepted_at: string | null;
   signed_at: string | null;
   signed_via: 'in_app' | 'recorded_by_presscart' | null;
@@ -56,7 +59,7 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
     {
       title: 'Get Publisher Agreement Status',
       description:
-        'Check whether a publisher team has signed the Presscart publisher agreement. is_accepted is true both when the publisher accepted it in the dashboard and when Presscart staff recorded it as signed (signed_via says which); signature_check is incomplete when the team record could not be read, so is_accepted false is then unconfirmed. Agents cannot sign it for the publisher: when it is unsigned, give them agreement_page_url so they can read and sign it in the Presscart dashboard. Check this before setting an outlet to ACTIVE. Use list_teams first if team_id is unknown.',
+        'Check whether a publisher team has signed the Presscart publisher agreement. status is "accepted", "unsigned", or "unknown". is_accepted is true both when the publisher accepted it in the dashboard and when Presscart staff recorded it as signed (signed_via says which); signature_check is incomplete when the agreement response is invalid or the team record could not be read, in which case status is "unknown" and the agreement must not be treated as unsigned (is_accepted is null when the agreement payload itself could not be verified, or unconfirmed false when only the team record could not be read). Agents cannot sign it for the publisher: when it is unsigned, give them agreement_page_url so they can read and sign it in the Presscart dashboard. Check this before setting an outlet to ACTIVE. Use list_teams first if team_id is unknown.',
       inputSchema: {
         team_id: z.string().uuid().optional(),
       },
@@ -66,13 +69,13 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
       requirePermission(extra, options, 'agreements.read');
       const api = createPresscartApiClient(extra, options);
       const teamId = input.team_id ?? requireTeamId(extra, options);
-      const response = await api.get<AgreementStatusResponse>(
-        `/agreements/${PUBLISHER_AGREEMENT_KEY}`,
-        { team_id: teamId }
-      );
-      const clickThroughAccepted = response.is_accepted === true;
+      const rawResponse = await api.get<unknown>(`/agreements/${PUBLISHER_AGREEMENT_KEY}`, {
+        team_id: teamId,
+      });
+      const response = parseAgreementStatusResponse(rawResponse);
+      const clickThroughAccepted = response?.is_accepted === true;
       // Presscart's own gates read the team's agreement_signed_at, which staff can set, so an
-      // unaccepted click-through is not enough to call the team unsigned.
+      // unaccepted or unchecked click-through is not enough to call the team unsigned.
       const team: TeamSignatureRead = clickThroughAccepted
         ? { checked: true, signedAt: null }
         : await readTeamAgreementSignedAt(api, teamId);
@@ -87,7 +90,7 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
     {
       title: 'Get Publisher Onboarding Status',
       description:
-        "Inspect a publisher team's complete onboarding status in one call: publisher flag, application status, publisher agreement acceptance (with agreement_page_url if unsigned), outlet counts by status, pending outlet cap, any incomplete_checks, and the concrete next_step. Use this before guiding a publisher through onboarding or checking why outlets are not live yet. Use list_teams first if team_slug is unknown.",
+        "Inspect a publisher team's complete onboarding status in one call: publisher flag, application status, publisher agreement acceptance (status: accepted/unsigned/unknown, with is_accepted=null when unchecked and agreement_page_url if unsigned), outlet counts by status, pending outlet cap, any incomplete_checks, and the concrete next_step. Use this before guiding a publisher through onboarding or checking why outlets are not live yet. Use list_teams first if team_slug is unknown.",
       inputSchema: {
         team_slug: teamSlugSchema,
       },
@@ -126,7 +129,7 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
 
       const [agreementOutcome, outletStatsOutcome] = await Promise.allSettled([
         teamId !== null
-          ? api.get<AgreementStatusResponse>(`/agreements/${PUBLISHER_AGREEMENT_KEY}`, {
+          ? api.get<unknown>(`/agreements/${PUBLISHER_AGREEMENT_KEY}`, {
               team_id: teamId,
             })
           : Promise.resolve(null),
@@ -140,10 +143,16 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
       let agreementResponse: AgreementStatusResponse | null = null;
       if (teamId === null) {
         incompleteChecks.push('publisher_agreement');
-      } else if (agreementOutcome.status === 'fulfilled' && isRecord(agreementOutcome.value)) {
-        agreementResponse = agreementOutcome.value as AgreementStatusResponse;
       } else {
-        incompleteChecks.push('publisher_agreement');
+        const parsedAgreement =
+          agreementOutcome.status === 'fulfilled'
+            ? parseAgreementStatusResponse(agreementOutcome.value)
+            : null;
+        if (parsedAgreement !== null) {
+          agreementResponse = parsedAgreement;
+        } else {
+          incompleteChecks.push('publisher_agreement');
+        }
       }
 
       let outletStats: OutletStatsSummary | null = null;
@@ -159,10 +168,14 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
         }
       }
 
-      const agreement = buildAgreementStatus(agreementResponse, {
-        checked: teamChecked,
-        signedAt: recordedSignedAt,
-      });
+      const agreement = buildAgreementStatus(
+        agreementResponse,
+        {
+          checked: teamChecked,
+          signedAt: recordedSignedAt,
+        },
+        { nullWhenIncomplete: true }
+      );
 
       const nextStep = resolveOnboardingNextStep({
         isPublisher,
@@ -196,19 +209,52 @@ function getPublisherAgreementPageUrl(): string {
   return new URL('/publisher/settings', getPresscartAppUrl()).toString();
 }
 
+function parseAgreementStatusResponse(value: unknown): AgreementStatusResponse | null {
+  if (!isRecord(value) || typeof value.is_accepted !== 'boolean') {
+    return null;
+  }
+
+  const template =
+    isRecord(value.template) && typeof value.template.name === 'string'
+      ? { name: value.template.name }
+      : undefined;
+  const acceptance =
+    isRecord(value.acceptance) && typeof value.acceptance.accepted_at === 'string'
+      ? { accepted_at: value.acceptance.accepted_at }
+      : null;
+
+  return {
+    template,
+    acceptance,
+    is_accepted: value.is_accepted,
+  };
+}
+
 function buildAgreementStatus(
   response: AgreementStatusResponse | null,
-  team: TeamSignatureRead
+  team: TeamSignatureRead,
+  options?: { nullWhenIncomplete?: boolean }
 ): AgreementStatusSummary {
   const clickThroughAccepted = response?.is_accepted === true;
   const recordedAt = team.signedAt;
   const isAccepted = clickThroughAccepted || recordedAt !== null;
   const clickThroughAt = response?.acceptance?.accepted_at ?? null;
   const checkComplete = isAccepted || (response !== null && team.checked);
+  const status: AgreementStatus = isAccepted
+    ? 'accepted'
+    : checkComplete
+      ? 'unsigned'
+      : 'unknown';
+  const isAcceptedValue = isAccepted
+    ? true
+    : !checkComplete && (options?.nullWhenIncomplete || response === null)
+      ? null
+      : false;
 
   return {
     agreement_name: response?.template?.name ?? null,
-    is_accepted: isAccepted,
+    status,
+    is_accepted: isAcceptedValue,
     accepted_at: clickThroughAt,
     signed_at: clickThroughAccepted ? clickThroughAt : recordedAt,
     signed_via: clickThroughAccepted
@@ -263,7 +309,7 @@ function resolveOnboardingNextStep(params: {
     return `This team is not a publisher yet. Ask the user to apply to become a publisher in the Presscart dashboard (${getPresscartAppUrl()}) before setting up outlets.`;
   }
 
-  if (!agreement.is_accepted) {
+  if (agreement.is_accepted !== true) {
     if (agreement.signature_check === 'incomplete') {
       return 'Publisher agreement status could not be confirmed. Do not tell the publisher it is unsigned — ask them to verify at agreement.agreement_page_url or try again.';
     }
@@ -313,7 +359,7 @@ async function readTeamAgreementSignedAt(
 ): Promise<TeamSignatureRead> {
   try {
     const team: unknown = await api.get<unknown>(`/teams/${encodeURIComponent(teamId)}`);
-    return { checked: true, signedAt: parseTeamAgreementSignedAt(team) };
+    return { checked: isRecord(team), signedAt: parseTeamAgreementSignedAt(team) };
   } catch (error) {
     // Any API failure (including 401/403) means we cannot tell; never turn that into "unsigned".
     if (error instanceof PresscartApiError) return { checked: false, signedAt: null };

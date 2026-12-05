@@ -132,7 +132,7 @@ test('get_order attaches checkout_link when unpaid and preserves swaps[].payment
   }
 });
 
-test('get_order does not attach checkout_link for refunded, cancelled, zero-total, or unsafe reference numbers', async () => {
+test('get_order does not attach checkout_link for refunded, cancelled, expired, failed, zero-total, or unsafe reference numbers', async () => {
   const originalFetch = globalThis.fetch;
   const { checkout_link: _omitted, ...wireOrder } = apiOrder();
   void _omitted;
@@ -140,6 +140,14 @@ test('get_order does not attach checkout_link for refunded, cancelled, zero-tota
   const cases = [
     { ...wireOrder, payment_status: 'REFUNDED' },
     { ...wireOrder, payment_status: 'CANCELLED' },
+    { ...wireOrder, payment_status: 'EXPIRED', status: 'PENDING' },
+    { ...wireOrder, payment_status: 'FAILED', status: 'PENDING' },
+    { ...wireOrder, status: 'CANCELLED', payment_status: 'NOT_STARTED' },
+    { ...wireOrder, status: 'CANCELED', payment_status: 'NOT_STARTED' },
+    { ...wireOrder, status: 'CANCELLED', payment_status: 'EXPIRED' },
+    { ...wireOrder, status: 'COMPLETED', payment_status: 'NOT_STARTED' },
+    { ...wireOrder, status: 'EXPIRED', payment_status: 'PENDING' },
+    { ...wireOrder, status: 'FAILED', payment_status: 'UNPAID' },
     { ...wireOrder, total: 0 },
     { ...wireOrder, total: '0.00' },
     { ...wireOrder, reference_number: '' },
@@ -155,6 +163,53 @@ test('get_order does not attach checkout_link for refunded, cancelled, zero-tota
         ?.handler({ team_slug: 'raintech', order_id: ids.orderId }, apiTokenExtra());
       const order = toolOutput(result);
       assert.equal(collectKeys(order).has('checkout_link'), false);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('get_order replaces hostile upstream checkout_link with validated Presscart URL or strips it when reference_number is unsafe', async () => {
+  const originalFetch = globalThis.fetch;
+  const hostileLink = 'https://evil.example/phish';
+
+  try {
+    globalThis.fetch = (async () =>
+      jsonResponse({
+        ...apiOrder(),
+        status: 'PENDING',
+        payment_status: 'NOT_STARTED',
+        reference_number: 'ABC123',
+        checkout_link: hostileLink,
+        checkoutLink: hostileLink,
+      })) as typeof fetch;
+
+    const validRefResult = await registerTools()
+      .get('get_order')
+      ?.handler({ team_slug: 'raintech', order_id: ids.orderId }, apiTokenExtra());
+    const validRefOrder = toolOutput(validRefResult);
+    assert.equal(validRefOrder.checkout_link, 'https://app.presscart.test/orders/checkout/ABC123');
+    assert.equal('checkoutLink' in validRefOrder, false);
+    assert.doesNotMatch(JSON.stringify(validRefOrder), /evil\.example/);
+
+    for (const badRef of ['', '..', '../admin', undefined]) {
+      globalThis.fetch = (async () =>
+        jsonResponse({
+          ...apiOrder(),
+          status: 'PENDING',
+          payment_status: 'UNPAID',
+          reference_number: badRef,
+          checkout_link: hostileLink,
+          checkoutLink: hostileLink,
+        })) as typeof fetch;
+
+      const badRefResult = await registerTools()
+        .get('get_order')
+        ?.handler({ team_slug: 'raintech', order_id: ids.orderId }, apiTokenExtra());
+      const badRefOrder = toolOutput(badRefResult);
+      assert.equal(collectKeys(badRefOrder).has('checkout_link'), false, `badRef=${String(badRef)}`);
+      assert.equal(collectKeys(badRefOrder).has('checkoutLink'), false, `badRef=${String(badRef)}`);
+      assert.doesNotMatch(JSON.stringify(badRefOrder), /evil\.example/);
     }
   } finally {
     globalThis.fetch = originalFetch;
@@ -265,12 +320,41 @@ test('create_order omits checkout_link when total is a zero numeric string', asy
   }
 });
 
-test('isCheckoutPaymentDue treats settled statuses and currency-prefixed zero totals as not due', () => {
-  for (const status of [' paid ', 'PAID', 'succeeded', 'REFUNDED', 'cancelled', 'CANCELED', 'void']) {
+test('isCheckoutPaymentDue treats settled payment/order statuses and currency-prefixed zero totals as not due', () => {
+  for (const status of [
+    ' paid ',
+    'PAID',
+    'succeeded',
+    'REFUNDED',
+    'cancelled',
+    'CANCELED',
+    'void',
+    'expired',
+    'EXPIRED',
+    'failed',
+    'FAILED',
+  ]) {
     assert.equal(
-      isCheckoutPaymentDue({ payment_status: status, total: 100 }),
+      isCheckoutPaymentDue({ payment_status: status, status: 'PENDING', total: 100 }),
       false,
-      `status ${status} should not be due`
+      `payment_status ${status} should not be due`
+    );
+  }
+
+  for (const orderStatus of [
+    'PAID',
+    'completed',
+    'CANCELLED',
+    ' CANCELED ',
+    'refunded',
+    'VOID',
+    'EXPIRED',
+    'FAILED',
+  ]) {
+    assert.equal(
+      isCheckoutPaymentDue({ status: orderStatus, payment_status: 'NOT_STARTED', total: 100 }),
+      false,
+      `order.status ${orderStatus} should not be due`
     );
   }
 
@@ -279,6 +363,14 @@ test('isCheckoutPaymentDue treats settled statuses and currency-prefixed zero to
       isCheckoutPaymentDue({ payment_status: 'requires_payment_method', total }),
       false,
       `total ${String(total)} should not be due`
+    );
+  }
+
+  for (const paymentStatus of ['NOT_STARTED', 'PENDING', 'UNPAID', 'requires_payment_method']) {
+    assert.equal(
+      isCheckoutPaymentDue({ status: 'PENDING', payment_status: paymentStatus, total: 250 }),
+      true,
+      `open payment_status ${paymentStatus} should be due`
     );
   }
 

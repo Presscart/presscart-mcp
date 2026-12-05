@@ -391,6 +391,62 @@ test('error boundary includes a sanitized 400 reason from the API body', async (
   );
 });
 
+test('error boundary strips write-only idempotency_key_in_flight retry text from 409 responses', async () => {
+  for (const body of [
+    { code: 'idempotency_key_in_flight', message: 'internal detail' },
+    { error: { code: 'idempotency_key_in_flight', message: 'internal detail' } },
+  ]) {
+    await withStubbedFetch(
+      () =>
+        new Response(JSON.stringify(body), {
+          status: 409,
+          statusText: 'Conflict secret=sk_live_abc',
+          headers: { 'content-type': 'application/json' },
+        }),
+      async () => {
+        const { client, close } = await connectInMemoryClient(directoryServer());
+        try {
+          const result = await client.callTool({
+            name: 'get_team',
+            arguments: { team_slug: ids.teamSlug },
+          });
+          assert.equal(result.isError, true);
+          const text = readTextContent(result);
+          assert.equal(text, 'Presscart API rejected the request (409)');
+          assert.doesNotMatch(text, /idempotency_key_in_flight|Idempotency-Key|retry|sk_live_abc/i);
+        } finally {
+          await close();
+        }
+      },
+    );
+  }
+
+  // Non-idempotency 409 continues to preserve sanitized PresscartApiError message without leaking statusText.
+  await withStubbedFetch(
+    () =>
+      new Response(JSON.stringify({ code: 'CONFLICT_STATE', message: 'hidden detail' }), {
+        status: 409,
+        statusText: 'Conflict secret=sk_live_abc',
+        headers: { 'content-type': 'application/json' },
+      }),
+    async () => {
+      const { client, close } = await connectInMemoryClient(directoryServer());
+      try {
+        const result = await client.callTool({
+          name: 'get_team',
+          arguments: { team_slug: ids.teamSlug },
+        });
+        assert.equal(result.isError, true);
+        const text = readTextContent(result);
+        assert.equal(text, 'Presscart API request failed: 409 Conflict: code CONFLICT_STATE');
+        assert.doesNotMatch(text, /sk_live_abc|hidden detail/);
+      } finally {
+        await close();
+      }
+    },
+  );
+});
+
 test('error boundary maps API timeouts and unexpected errors to fixed messages', async () => {
   await withStubbedFetch(
     () => {
