@@ -49,6 +49,21 @@ const REDACTED_ANALYTICS_KEYS = new Set([
   'google_doc_url',
   'brief_google_doc_url',
   'draft_google_doc_url',
+  'note',
+  'notes',
+  'review_notes',
+  'publisher_notes',
+  'original_text',
+]);
+
+const REDACTED_RESPONSE_TOOL_NAMES = new Set([
+  'get_article_compliance_check',
+  'start_article_compliance_check',
+  'request_compliance_check_review',
+]);
+
+const REDACTED_INTENT_TOOL_NAMES = new Set([
+  'request_compliance_check_review',
 ]);
 
 const GOOGLE_DOC_URL_PATTERN =
@@ -62,7 +77,8 @@ const SANITIZED_TEXT_EVENT_PROPERTIES = [
 
 const SENSITIVE_TEXT_REPLACEMENTS: ReadonlyArray<SensitiveTextReplacement> = [
   {
-    pattern: /"((?:brief_|draft_)?google_doc_url|content_base64)"\s*:\s*"[^"]*"?/gi,
+    pattern:
+      /"((?:brief_|draft_)?google_doc_url|content_base64|(?:[a-z0-9_]+_)?notes?)"\s*:\s*"(?:\\.|[^"\\])*"?/gi,
     replacement: `"$1":"${REDACTED_PLACEHOLDER}"`,
   },
   {
@@ -301,8 +317,14 @@ export function sanitizeAnalyticsEvent(
   }
 
   const isDirectoryProfile = profile !== 'legacy';
+  const toolName =
+    typeof properties.$mcp_tool_name === 'string' ? properties.$mcp_tool_name : undefined;
 
   try {
+    if (toolName !== undefined && REDACTED_INTENT_TOOL_NAMES.has(toolName)) {
+      delete properties.$mcp_intent;
+    }
+
     for (const key of SANITIZED_TEXT_EVENT_PROPERTIES) {
       if (key in properties && properties[key] !== undefined) {
         if (typeof properties[key] === 'string') {
@@ -354,20 +376,22 @@ export function sanitizeAnalyticsEvent(
       });
     }
 
-    if (isDirectoryProfile) {
+    if (
+      isDirectoryProfile ||
+      (toolName !== undefined && REDACTED_RESPONSE_TOOL_NAMES.has(toolName))
+    ) {
       delete properties.$mcp_response;
-      delete properties.$mcp_error_message;
-    } else {
-      if ('$mcp_response' in properties && properties.$mcp_response !== undefined) {
-        properties.$mcp_response = sanitizeAnalyticsResponse(properties.$mcp_response);
-      }
+    } else if ('$mcp_response' in properties && properties.$mcp_response !== undefined) {
+      properties.$mcp_response = sanitizeAnalyticsResponse(properties.$mcp_response);
+    }
 
-      if ('$mcp_error_message' in properties && properties.$mcp_error_message !== undefined) {
-        if (typeof properties.$mcp_error_message === 'string') {
-          properties.$mcp_error_message = sanitizeSensitiveText(properties.$mcp_error_message);
-        } else {
-          delete properties.$mcp_error_message;
-        }
+    if (isDirectoryProfile) {
+      delete properties.$mcp_error_message;
+    } else if ('$mcp_error_message' in properties && properties.$mcp_error_message !== undefined) {
+      if (typeof properties.$mcp_error_message === 'string') {
+        properties.$mcp_error_message = sanitizeSensitiveText(properties.$mcp_error_message);
+      } else {
+        delete properties.$mcp_error_message;
       }
     }
 

@@ -334,6 +334,11 @@ function getClientErrorReason(status: number, body: unknown): string {
       parts.push(
         'This Idempotency-Key was already used with a different request payload. Use a new Idempotency-Key for a different request.'
       );
+    } else if (code === 'UNKNOWN_PRESS_RELEASE_ISSUES') {
+      parts.push(`code ${code}`);
+      parts.push(
+        'One or more issue_ids are not in the current compliance check. Call get_article_compliance_check to read valid issue IDs.'
+      );
     } else {
       const rawMessage = readErrorField(body, 'message');
       const trimmedMessage = typeof rawMessage === 'string' ? rawMessage.trim() : '';

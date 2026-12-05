@@ -671,6 +671,35 @@ test('surfaces only allowlisted 422 responses and never passes through arbitrary
   );
   assert.doesNotMatch(exactCouponError.message, /COUPON_REQUIRED|hidden/);
 
+  const unknownIssuesError = await rejectedApiError(t, 422, {
+    code: 'UNKNOWN_PRESS_RELEASE_ISSUES',
+    message: 'SQL detail secret=sk_live_abc123 host=10.0.0.5',
+    meta: { issue_ids: ['secret-internal-id'] },
+    issues: [{ path: ['internal_col'] }],
+  });
+
+  assert.equal(unknownIssuesError.status, 422);
+  assert.equal(
+    unknownIssuesError.message,
+    'Presscart API request failed: 422 Unprocessable Entity: code UNKNOWN_PRESS_RELEASE_ISSUES; One or more issue_ids are not in the current compliance check. Call get_article_compliance_check to read valid issue IDs.'
+  );
+  assert.doesNotMatch(
+    unknownIssuesError.message,
+    /SQL|sk_live_abc123|10\.0\.0\.5|secret-internal-id|internal_col/
+  );
+
+  const nestedUnknownIssuesError = await rejectedApiError(t, 422, {
+    error: {
+      code: 'UNKNOWN_PRESS_RELEASE_ISSUES',
+      message: 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+    },
+  });
+  assert.equal(
+    nestedUnknownIssuesError.message,
+    'Presscart API request failed: 422 Unprocessable Entity: code UNKNOWN_PRESS_RELEASE_ISSUES; One or more issue_ids are not in the current compliance check. Call get_article_compliance_check to read valid issue IDs.'
+  );
+  assert.doesNotMatch(nestedUnknownIssuesError.message, /Bearer|eyJ/);
+
   for (const arbitraryMessage of [
     'Coupon SAVE20 cannot be applied to these line items.',
     'Discounts are applied with a coupon. Extra internal detail.',
@@ -688,6 +717,13 @@ test('surfaces only allowlisted 422 responses and never passes through arbitrary
       `arbitrary 422 message leaked: ${arbitraryMessage}`
     );
   }
+
+  // Case variants of allowlisted 422 codes are not allowlisted.
+  const lowercaseCodeError = await rejectedApiError(t, 422, {
+    code: 'unknown_press_release_issues',
+    message: 'Internal detail',
+  });
+  assert.equal(lowercaseCodeError.message, 'Presscart API request failed: 422 Unprocessable Entity');
 });
 
 test('allowlists only exact 503 APPROVAL_EMAIL_FAILED and APPROVAL_EMAIL_PENDING with static messages', async t => {

@@ -8,7 +8,7 @@ const KEY_ID = 'test-key';
 export type TestJwks = {
   // No trailing slash: the form the verifier compares against the token's iss.
   issuer: string;
-  sign: (audience: string) => Promise<string>;
+  sign: (audience: string, extraClaims?: Record<string, unknown>) => Promise<string>;
   close: () => Promise<void>;
 };
 
@@ -28,8 +28,12 @@ export async function startTestJwks(): Promise<TestJwks> {
 
   return {
     issuer,
-    sign: audience =>
-      new SignJWT({ client_id: 'client-1', grant_id: '22222222-2222-2222-2222-222222222222' })
+    sign: (audience, extraClaims) =>
+      new SignJWT({
+        client_id: 'client-1',
+        grant_id: '22222222-2222-2222-2222-222222222222',
+        ...extraClaims,
+      })
         .setProtectedHeader({ alg: 'ES256', kid: KEY_ID })
         .setIssuer(issuer)
         .setSubject('11111111-1111-1111-1111-111111111111')

@@ -467,3 +467,126 @@ test('preserves exact customer_retention_strategy key while stripping customer i
     }
   );
 });
+
+test('preserves payment_url variants by default and strips them at any depth when stripPaymentUrl is set', () => {
+  const payload = {
+    id: 'order-1',
+    checkout_link: 'https://app.presscart.com/orders/checkout/ABC123',
+    payment_url: 'https://checkout.presscart.com/top',
+    paymentUrl: 'https://checkout.presscart.com/camel',
+    'payment-url': 'https://checkout.presscart.com/kebab',
+    PaymentURL: 'https://checkout.presscart.com/pascal',
+    'payment.url': 'https://checkout.presscart.com/dotted',
+    payment_link: 'https://checkout.presscart.com/link',
+    swaps: [
+      {
+        id: 'swap-1',
+        payment_url: 'https://checkout.presscart.com/swap/1',
+        paymentUrl: 'https://checkout.presscart.com/swap/camel',
+        'payment-url': 'https://checkout.presscart.com/swap/kebab',
+        nested: {
+          id: 'nested-1',
+          payment_url: 'https://checkout.presscart.com/swap/deep',
+        },
+      },
+    ],
+  };
+
+  // Default behavior: preserves payment_url variants at every depth (e.g. get_order swaps[].payment_url)
+  // while still stripping checkout_link and payment_link.
+  const preserved = {
+    id: 'order-1',
+    payment_url: 'https://checkout.presscart.com/top',
+    paymentUrl: 'https://checkout.presscart.com/camel',
+    'payment-url': 'https://checkout.presscart.com/kebab',
+    PaymentURL: 'https://checkout.presscart.com/pascal',
+    'payment.url': 'https://checkout.presscart.com/dotted',
+    swaps: [
+      {
+        id: 'swap-1',
+        payment_url: 'https://checkout.presscart.com/swap/1',
+        paymentUrl: 'https://checkout.presscart.com/swap/camel',
+        'payment-url': 'https://checkout.presscart.com/swap/kebab',
+        nested: {
+          id: 'nested-1',
+          payment_url: 'https://checkout.presscart.com/swap/deep',
+        },
+      },
+    ],
+  };
+  assert.deepEqual(sanitizeSensitiveFields(payload), preserved);
+  assert.deepEqual(sanitizeSensitiveFields(payload, { stripPaymentUrl: false }), preserved);
+
+  // Opt-in stripPaymentUrl: true omits payment_url variants at every depth.
+  const stripped = {
+    id: 'order-1',
+    swaps: [
+      {
+        id: 'swap-1',
+        nested: { id: 'nested-1' },
+      },
+    ],
+  };
+  assert.deepEqual(sanitizeSensitiveFields(payload, { stripPaymentUrl: true }), stripped);
+
+  // Calling default again after stripPaymentUrl: true verifies keyClassificationCache does not leak the opt-in flag.
+  assert.deepEqual(sanitizeSensitiveFields(payload), preserved);
+
+  // Combined with keepCheckoutLink: true still strips payment_url variants at depth 0 and nested depths.
+  assert.deepEqual(
+    sanitizeSensitiveFields(payload, { keepCheckoutLink: true, stripPaymentUrl: true }),
+    {
+      ...stripped,
+      checkout_link: 'https://app.presscart.com/orders/checkout/ABC123',
+    }
+  );
+  assert.deepEqual(
+    sanitizeSensitiveFields(payload, { keepCheckoutLink: true, stripPaymentUrl: false }),
+    {
+      ...preserved,
+      checkout_link: 'https://app.presscart.com/orders/checkout/ABC123',
+    }
+  );
+});
+
+test('strips payment_token variants everywhere while preserving payment_url by default', () => {
+  const payload = {
+    id: 'order-1',
+    payment_url: 'https://checkout.presscart.com/order/1',
+    payment_token: 'tok_top_secret',
+    paymentToken: 'tok_camel_secret',
+    'payment-token': 'tok_kebab_secret',
+    swap_payment_token: 'tok_swap_secret',
+    swap_payment_tokens: ['tok_arr_1'],
+    swaps: [
+      {
+        id: 'swap-1',
+        payment_url: 'https://checkout.presscart.com/swap/1',
+        payment_token: 'tok_nested_swap',
+        paymentToken: 'tok_nested_camel',
+        swap_payment_token: 'tok_nested_prefixed',
+      },
+    ],
+  };
+
+  const expectedDefault = {
+    id: 'order-1',
+    payment_url: 'https://checkout.presscart.com/order/1',
+    swaps: [
+      {
+        id: 'swap-1',
+        payment_url: 'https://checkout.presscart.com/swap/1',
+      },
+    ],
+  };
+
+  assert.deepEqual(sanitizeSensitiveFields(payload), expectedDefault);
+  assert.deepEqual(
+    sanitizeSensitiveFields(payload, { keepCheckoutLink: true, stripPaymentUrl: false }),
+    expectedDefault
+  );
+  assert.deepEqual(sanitizeSensitiveFields(payload, { stripPaymentUrl: true }), {
+    id: 'order-1',
+    swaps: [{ id: 'swap-1' }],
+  });
+});

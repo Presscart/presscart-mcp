@@ -134,6 +134,7 @@ function toAuthInfo(
       email: readStringClaim(payload, 'email'),
       first_name: readUserMetadataStringClaim(payload, 'first_name'),
       last_name: readUserMetadataStringClaim(payload, 'last_name'),
+      has_publisher_team: readBooleanClaim(payload, 'has_publisher_team'),
     },
   };
 }
@@ -141,6 +142,11 @@ function toAuthInfo(
 function readStringClaim(payload: JWTPayload, key: string) {
   const value = payload[key];
   return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function readBooleanClaim(payload: JWTPayload, key: string): boolean | undefined {
+  const value = payload[key];
+  return typeof value === 'boolean' ? value : undefined;
 }
 
 function readScopeClaim(payload: JWTPayload) {
