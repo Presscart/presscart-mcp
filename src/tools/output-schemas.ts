@@ -3,14 +3,19 @@ import { z } from 'zod';
 /**
  * Reusable Zod v4 `z.looseObject(...)` output schemas for all 86 canonical `/mcp` tools.
  *
- * Every upstream-passthrough schema keeps fields optional/nullish inside a loose object so:
+ * Upstream-passthrough schemas keep non-structural fields optional/nullish inside loose objects
+ * while requiring known envelope and union-discriminator fields (`records`, `users`, `id`,
+ * `approval_id`, `status`) so:
  * - additive backend fields never break validation,
- * - `null`/omitted fields and `jsonResult` `{ value: ... }` empty/scalar envelopes pass cleanly, and
- * - every schema converts to a Draft 2020-12 JSON Schema with top-level `type: "object"` across
- *   both MCP `2026-07-28` and `2025-11-25` wire codecs.
+ * - optional/nullable fields and `jsonResult` `{ value: ... }` empty/scalar envelopes pass cleanly,
+ * - envelope and union-discriminator mismatches fail validation instead of silently passing, and
+ * - every schema converts cleanly to Draft 2020-12 JSON Schema across both MCP `2026-07-28` and
+ *   `2025-11-25` wire codecs.
  */
 
 const numericAmountSchema = z.union([z.number(), z.string()]);
+const PENDING_APPROVAL_STATUS_PATTERN =
+  /^\s*[Pp][Ee][Nn][Dd][Ii][Nn][Gg]_[Aa][Pp][Pp][Rr][Oo][Vv][Aa][Ll]\s*$/;
 
 export const entityOutputSchema = z.looseObject({});
 
@@ -74,7 +79,7 @@ export const orderCheckoutResultOutputSchema = z.looseObject({
 });
 
 export const orderPendingApprovalOutputSchema = z.looseObject({
-  status: z.enum(['pending_approval', 'PENDING_APPROVAL']),
+  status: z.string().regex(PENDING_APPROVAL_STATUS_PATTERN),
   approval_id: z.string().min(1),
   amount: numericAmountSchema.nullish(),
   monthly_cap: numericAmountSchema.nullish(),
@@ -221,10 +226,22 @@ export const complianceCheckOutputSchema = z.looseObject({
 export const campaignArticleStatusOutputSchema = z.looseObject({
   records: z.array(
     z.looseObject({
-      name: z.string().optional(),
-      prefix: z.string().optional(),
-      id: z.string().optional(),
-      count: z.number().optional(),
+      name: z.string().nullish(),
+      prefix: z.string().nullish(),
+      id: z.string().nullish(),
+      count: numericAmountSchema.nullish(),
+    })
+  ),
+});
+
+export const commentMentionSuggestionsOutputSchema = z.looseObject({
+  users: z.array(
+    z.looseObject({
+      id: z.string().nullish(),
+      first_name: z.string().nullish(),
+      last_name: z.string().nullish(),
+      role: z.string().nullish(),
+      is_publisher: z.boolean().nullish(),
     })
   ),
 });
@@ -358,7 +375,7 @@ export const CANONICAL_TOOL_OUTPUT_SCHEMAS = Object.freeze({
   create_comment: mutationResultOutputSchema,
   update_comment: mutationResultOutputSchema,
   archive_comment: mutationResultOutputSchema,
-  get_comment_mention_suggestions: recordsArrayOutputSchema,
+  get_comment_mention_suggestions: commentMentionSuggestionsOutputSchema,
   list_comment_mentions: paginatedListOutputSchema,
   mark_comment_mentions_read: mutationResultOutputSchema,
 

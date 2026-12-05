@@ -205,3 +205,27 @@ test('parseTrustProxyPolicy rejects ambiguous or invalid values', () => {
     assert.throws(() => parseTrustProxyPolicy(invalid), /Invalid MCP_TRUST_PROXY/, invalid);
   }
 });
+
+test('resolveNodeClientIp canonicalizes textual IPv6 variants to a single rate-limit key', () => {
+  const loopbackPolicy = parseTrustProxyPolicy('loopback');
+  const disabledPolicy = parseTrustProxyPolicy('false');
+  const expectedCanonical = '2001:0db8:0000:0000:0000:0000:0000:0001';
+
+  for (const variant of [
+    '2001:0DB8:0:0:0:0:0:1',
+    '2001:db8::1',
+    '2001:0db8:0000:0000:0000:0000:0000:0001',
+    '[2001:DB8::1]',
+  ]) {
+    assert.equal(
+      resolveNodeClientIp(makeRequest({ 'x-forwarded-for': `9.9.9.9, ${variant}` }), '127.0.0.1', loopbackPolicy),
+      expectedCanonical,
+      `trusted x-forwarded-for variant ${variant}`,
+    );
+    assert.equal(
+      resolveNodeClientIp(makeRequest(), variant, disabledPolicy),
+      expectedCanonical,
+      `direct remoteAddress variant ${variant}`,
+    );
+  }
+});

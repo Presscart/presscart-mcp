@@ -167,6 +167,56 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+function waitForGateEntry(
+  gateEntered: Promise<void>,
+  inflightRequestPromise: Promise<unknown>,
+  timeoutMs = 5_000,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(
+        new Error(`Timed out after ${timeoutMs}ms waiting for request to reach mock upstream gate`),
+      );
+    }, timeoutMs);
+
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+
+    const finishReject = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    };
+
+    void gateEntered.then(finishResolve, error => {
+      finishReject(error instanceof Error ? error : new Error(String(error)));
+    });
+
+    void inflightRequestPromise.then(
+      value => {
+        const detail = value instanceof Response ? `HTTP ${value.status}` : typeof value;
+        finishReject(
+          new Error(`In-flight request resolved (${detail}) before reaching mock upstream gate`),
+        );
+      },
+      error => {
+        const message = error instanceof Error ? error.message : String(error);
+        finishReject(
+          new Error(`In-flight request rejected (${message}) before reaching mock upstream gate`),
+        );
+      },
+    );
+  });
+}
+
 async function startMockUpstreamServer() {
   const { publicKey, privateKey } = await generateKeyPair('ES256');
   const publicJwk = {
@@ -1095,7 +1145,7 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
             ),
           ),
         });
-        await abortGate.entered;
+        await waitForGateEntry(abortGate.entered, abortFetchPromise);
         abortController.abort();
         await assert.rejects(
           () => abortFetchPromise,
@@ -1137,7 +1187,7 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
           });
           await response.text();
         })();
-        await sseAbortGate.entered;
+        await waitForGateEntry(sseAbortGate.entered, sseAbortPromise);
         sseAbortController.abort();
         await assert.rejects(
           () => sseAbortPromise,
@@ -1186,7 +1236,7 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
           return finishedAt;
         });
 
-        await slowGate.entered;
+        await waitForGateEntry(slowGate.entered, slowPromise);
         await callGetTeamOverHttp('fast-team', 15);
 
         fastTelemetry = await mockServer.waitForPostHogEvent(

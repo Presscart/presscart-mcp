@@ -66,7 +66,7 @@ When running the Node.js launcher (`src/http.ts`) behind a reverse proxy, set `M
 - `loopback`: trusts forwarding headers only when the real socket peer is a loopback IP (`127.0.0.0/8`, `::1`, or IPv4-mapped `::ffff:127.0.0.1`).
 - `private`: trusts forwarding headers only from loopback, RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local (`169.254.0.0/16`, `fe80::/10`), and ULA (`fc00::/7`) peers.
 - Comma-separated IP allowlist (for example `10.0.0.10, 192.0.2.5`): trusts forwarding headers only from those exact normalized proxy IPs (IPv4-mapped IPv6 addresses like `::ffff:10.0.0.10` match their IPv4 equivalent).
-- When a peer is trusted, only the **rightmost** non-empty hop of `X-Forwarded-For` and `X-Forwarded-Proto` is honored so client-injected prefix values cannot spoof IP or HTTPS. Cloudflare Workers ignores `MCP_TRUST_PROXY` and relies solely on edge TLS (`https:`) and `CF-Connecting-IP`.
+- When a peer is trusted, only the **rightmost** non-empty hop of `X-Forwarded-For` and `X-Forwarded-Proto` is honored so client-injected prefix values cannot spoof IP or HTTPS. Trusted proxies configured via `MCP_TRUST_PROXY` **MUST** overwrite `X-Forwarded-For` and `X-Forwarded-Proto` or append authoritative rightmost values (never forward client-supplied headers unmodified). Cloudflare Workers ignores `MCP_TRUST_PROXY` and relies solely on edge TLS (`https:`) and `CF-Connecting-IP`.
 
 `MCP_SESSION_IDLE_TTL_MS` is retained in env parsing for backward compatibility with existing configs and is a no-op in the stateless MCP runtime.
 
@@ -266,7 +266,8 @@ Verify the WAF rule BEFORE and AFTER deploying Stage 1 using `curl --path-as-is`
 ```bash
 # Non-canonical aliases across bare /mcp, /oauth/*, /mcp/openai, and /.well-known/* MUST trigger
 # an unambiguous Cloudflare WAF block (HTTP 403 for default Block, or HTTP 404 + your custom WAF
-# marker header/body) — NEVER treat a bare 404 without checking Security -> Events as proof!
+# marker header/body). Print response headers (-D -) and body so you verify the WAF status/marker
+# directly — NEVER treat a bare 404 without checking your WAF marker and Security -> Events as proof!
 for alias in \
   "/%6dcp" \
   "//mcp" \
@@ -281,12 +282,13 @@ for alias in \
   "/mcp/x/../openai" \
   "/.well-known/oauth-protected-resource/mcp/open%61i" \
   "/.well-known/oauth-protected-resource/%6dcp"; do
-  code=$(curl --path-as-is -s -o /dev/null -w '%{http_code}' "https://mcp.presscart.com${alias}")
-  echo "${alias} -> HTTP ${code}"
+  echo "=== ${alias} ==="
+  curl --path-as-is -sS -D - "https://mcp.presscart.com${alias}" | awk 'NR <= 25'
+  echo ""
 done
 
 # Canonical control MUST succeed (HTTP 200):
-curl -s -o /dev/null -w 'canonical control -> HTTP %{http_code}\n' \
+curl -sS -o /dev/null -w 'canonical control -> HTTP %{http_code}\n' \
   https://mcp.presscart.com/.well-known/oauth-protected-resource/mcp/openai
 ```
 

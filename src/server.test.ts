@@ -23,6 +23,7 @@ const { DIRECTORY_PROFILES, DIRECTORY_PROFILE_IDS, STAGE_A_TOOLS } = await impor
   './directory/policy.js'
 );
 const { DIRECTORY_SERVER_INSTRUCTIONS } = await import('./directory/instructions.js');
+const { campaignArticleStatusCountResponse } = await import('./directory/api.fixtures.js');
 const { connectInMemoryClient, withStubbedFetch, jsonResponse } = await import(
   './directory/mcp-client.fixtures.js'
 );
@@ -38,6 +39,7 @@ const { PUBLISHER_ONLY_TOOL_NAMES, resolveToolCatalogMode } = await import('./to
 const {
   CANONICAL_TOOL_OUTPUT_SCHEMAS,
   campaignArticleStatusOutputSchema,
+  commentMentionSuggestionsOutputSchema,
   complianceCheckOutputSchema,
   publisherScoreboardOutputSchema,
   recordsArrayOutputSchema,
@@ -1474,25 +1476,79 @@ test('canonical output schemas align with backend API contracts and tighten reco
     }).success,
     true,
   );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.get_campaign_article_status.safeParse(
+      campaignArticleStatusCountResponse(),
+    ).success,
+    true,
+  );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.get_campaign_article_status.safeParse({
+      records: [{ id: null, name: null, prefix: null, count: null }],
+    }).success,
+    true,
+  );
 
-  // 5. recordsArrayOutputSchema requires records array.
+  // 5. recordsArrayOutputSchema requires records array; get_comment_mention_suggestions expects { users: [...] }.
   assert.equal(recordsArrayOutputSchema.safeParse({}).success, false);
   assert.equal(recordsArrayOutputSchema.safeParse({ records: [] }).success, true);
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.get_comment_mention_suggestions,
+    commentMentionSuggestionsOutputSchema,
+  );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.get_comment_mention_suggestions.safeParse({}).success,
+    false,
+  );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.get_comment_mention_suggestions.safeParse({
+      users: [
+        {
+          id: 'user-1',
+          first_name: 'Sam',
+          last_name: 'Lee',
+          role: 'CLIENT',
+          is_publisher: false,
+        },
+        {
+          id: null,
+          first_name: null,
+          last_name: null,
+          role: null,
+          is_publisher: null,
+        },
+      ],
+    }).success,
+    true,
+  );
 
-  // 6. create_order rejects pending approval without approval_id, accepts valid pending approvals and normal orders, and converts to JSON Schema.
+  // 6. create_order rejects pending approval without approval_id, accepts valid pending approvals (including whitespace/case variants) and normal orders, and converts to JSON Schema.
   const createOrderJson = z.toJSONSchema(CANONICAL_TOOL_OUTPUT_SCHEMAS.create_order) as {
-    anyOf?: Array<{ type?: string }>;
+    anyOf?: Array<{ type?: string; properties?: Record<string, { pattern?: string }> }>;
   };
   assert.ok(Array.isArray(createOrderJson.anyOf) && createOrderJson.anyOf.length === 2);
   for (const branch of createOrderJson.anyOf) {
     assert.equal(branch.type, 'object');
   }
+  const pendingApprovalBranch = createOrderJson.anyOf.find(
+    branch => typeof branch.properties?.status?.pattern === 'string',
+  );
+  assert.ok(pendingApprovalBranch, 'create_order JSON Schema must preserve the pending-approval status pattern');
+  const statusRegex = new RegExp(pendingApprovalBranch.properties?.status?.pattern ?? '');
+  assert.equal(statusRegex.test(' PENDING_APPROVAL '), true);
+  assert.equal(statusRegex.test('pending_approval'), true);
+  assert.equal(statusRegex.test('Pending_Approval'), true);
+  assert.equal(statusRegex.test('APPROVED'), false);
   assert.equal(
     CANONICAL_TOOL_OUTPUT_SCHEMAS.create_order.safeParse({ status: 'PENDING_APPROVAL' }).success,
     false,
   );
   assert.equal(
     CANONICAL_TOOL_OUTPUT_SCHEMAS.create_order.safeParse({ status: 'pending_approval' }).success,
+    false,
+  );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.create_order.safeParse({ status: ' PENDING_APPROVAL ' }).success,
     false,
   );
   assert.equal(
@@ -1510,6 +1566,14 @@ test('canonical output schemas align with backend API contracts and tighten reco
       approval_id: 'appr-1',
       amount: 1500,
       expires_at: '2026-12-08T00:00:00.000Z',
+    }).success,
+    true,
+  );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.create_order.safeParse({
+      status: ' Pending_Approval ',
+      approval_id: 'appr-1',
+      amount: 25,
     }).success,
     true,
   );
@@ -1665,5 +1729,122 @@ test('piped email and URL input fields emit descriptive JSON Schema documentatio
     }
   } finally {
     await close();
+  }
+});
+
+test('get_comment_mention_suggestions passes SDK output validation on both 2025-11-25 and 2026-07-28 for { users: [...] }', async () => {
+  const mcpHandler = createMcpHandler(
+    ({ authInfo }) =>
+      createPresscartMcpServer({
+        getSessionAuthInfo: () => authInfo ?? oauthAuthInfo,
+      }),
+    { legacy: 'stateless' },
+  );
+
+  const expectedPayload = {
+    users: [
+      {
+        id: '7c8d9e0f-1a2b-4c3d-8e4f-5a6b7c8d9e0f',
+        first_name: 'Sam',
+        last_name: 'Lee',
+        role: 'CLIENT',
+        is_publisher: false,
+      },
+    ],
+  };
+
+  try {
+    await withStubbedFetch(
+      request => {
+        if (request.url.pathname === '/comments/mentions/suggestions') {
+          return jsonResponse(expectedPayload);
+        }
+        return jsonResponse({});
+      },
+      async () => {
+        const args = { team_slug: 'acme-media', article_id: TEST_IDS.articleId, search: 'Sam' };
+
+        const modern = await postModernJsonRpc(
+          mcpHandler,
+          'tools/call',
+          { name: 'get_comment_mention_suggestions', arguments: args },
+          oauthAuthInfo,
+        );
+        assert.equal(modern.status, 200);
+        assert.equal(modern.body.error, undefined, JSON.stringify(modern.body.error));
+        assert.equal(modern.body.result?.isError, undefined, JSON.stringify(modern.body.result));
+        assert.deepEqual(modern.body.result?.structuredContent, expectedPayload);
+
+        const legacy = await postLegacyJsonRpc(
+          mcpHandler,
+          'tools/call',
+          { name: 'get_comment_mention_suggestions', arguments: args },
+          oauthAuthInfo,
+        );
+        assert.equal(legacy.status, 200);
+        assert.equal(legacy.body.error, undefined, JSON.stringify(legacy.body.error));
+        assert.equal(legacy.body.result?.isError, undefined, JSON.stringify(legacy.body.result));
+        assert.deepEqual(legacy.body.result?.structuredContent, expectedPayload);
+      },
+    );
+  } finally {
+    await mcpHandler.close();
+  }
+});
+
+test('create_order passes SDK output validation on both 2025-11-25 and 2026-07-28 for whitespace-padded 202 PENDING_APPROVAL', async () => {
+  const mcpHandler = createMcpHandler(
+    ({ authInfo }) =>
+      createPresscartMcpServer({
+        getSessionAuthInfo: () => authInfo ?? oauthAuthInfo,
+      }),
+    { legacy: 'stateless' },
+  );
+
+  const pendingPayload = {
+    status: ' PENDING_APPROVAL ',
+    approval_id: TEST_IDS.approvalId,
+    amount: 25,
+  };
+  const orderArgs = {
+    team_slug: 'acme-media',
+    profile_id: TEST_IDS.profileId,
+    line_items: [{ product_id: TEST_IDS.productId, quantity: 1, is_add_on: false }],
+  };
+
+  try {
+    await withStubbedFetch(
+      request => {
+        if (request.url.pathname === '/teams/acme-media/orders/checkout') {
+          return jsonResponse(pendingPayload, 202);
+        }
+        return jsonResponse({});
+      },
+      async () => {
+        const modern = await postModernJsonRpc(
+          mcpHandler,
+          'tools/call',
+          { name: 'create_order', arguments: orderArgs },
+          oauthAuthInfo,
+        );
+        assert.equal(modern.status, 200);
+        assert.equal(modern.body.error, undefined, JSON.stringify(modern.body.error));
+        assert.equal(modern.body.result?.isError, undefined, JSON.stringify(modern.body.result));
+        assert.deepEqual(modern.body.result?.structuredContent, pendingPayload);
+
+        const legacy = await postLegacyJsonRpc(
+          mcpHandler,
+          'tools/call',
+          { name: 'create_order', arguments: orderArgs },
+          oauthAuthInfo,
+        );
+        assert.equal(legacy.status, 200);
+        assert.equal(legacy.body.error, undefined, JSON.stringify(legacy.body.error));
+        assert.equal(legacy.body.result?.isError, undefined, JSON.stringify(legacy.body.result));
+        assert.deepEqual(legacy.body.result?.structuredContent, pendingPayload);
+      },
+    );
+  } finally {
+    await mcpHandler.close();
   }
 });

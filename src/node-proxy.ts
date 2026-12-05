@@ -127,10 +127,7 @@ function readRightmostHeaderToken(headerValue: string | null): string | undefine
 
 function normalizeReturnedIp(value: string): string {
   const parsed = parseIpAddress(value, true);
-  if (parsed !== undefined && parsed.family === 4) {
-    return parsed.canonical;
-  }
-  return value;
+  return parsed !== undefined ? parsed.canonical : value;
 }
 
 function parseIpAddress(value: string | undefined, allowZone: boolean): ParsedIp | undefined {

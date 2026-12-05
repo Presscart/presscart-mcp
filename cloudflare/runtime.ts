@@ -51,6 +51,9 @@ type CachedWorkerRuntime = {
   requiresRateLimiters: boolean;
   bindingsByRequest: WeakMap<Request, RequiredRateLimitBindings>;
   httpApp: HttpApp;
+  activeRequests: number;
+  pendingClose: boolean;
+  closed: boolean;
 };
 
 export function extractWorkerEnvStrings(environment: object): Record<string, string> {
@@ -83,7 +86,29 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions = {}): WorkerR
   const createApp = options.createApp ?? createHttpApp;
   let cached: CachedWorkerRuntime | undefined;
 
-  function getOrBuildRuntime(environment: WorkerEnvironment): CachedWorkerRuntime {
+  function closeReplacedRuntimeIfIdle(
+    runtime: CachedWorkerRuntime,
+    context?: WorkerExecutionContext,
+  ): void {
+    if (!runtime.pendingClose || runtime.activeRequests !== 0 || runtime.closed) {
+      return;
+    }
+    runtime.closed = true;
+    let closePromise: Promise<unknown>;
+    try {
+      closePromise = Promise.resolve(runtime.httpApp.close()).catch(() => undefined);
+    } catch {
+      return;
+    }
+    if (typeof context?.waitUntil === 'function') {
+      context.waitUntil(closePromise);
+    }
+  }
+
+  function getOrBuildRuntime(
+    environment: WorkerEnvironment,
+    context: WorkerExecutionContext,
+  ): CachedWorkerRuntime {
     const envStrings = extractWorkerEnvStrings(environment);
     const fingerprint = computeEnvFingerprint(envStrings);
 
@@ -118,16 +143,20 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions = {}): WorkerR
       requiresRateLimiters,
       bindingsByRequest,
       httpApp,
+      activeRequests: 0,
+      pendingClose: false,
+      closed: false,
     };
     if (previous !== undefined) {
-      void previous.httpApp.close();
+      previous.pendingClose = true;
+      closeReplacedRuntimeIfIdle(previous, context);
     }
     return cached;
   }
 
   return {
     async fetch(request, environment, context) {
-      const runtime = getOrBuildRuntime(environment);
+      const runtime = getOrBuildRuntime(environment, context);
       const requestBindings = runtime.requiresRateLimiters
         ? requireWorkersRateLimitBindings(environment)
         : undefined;
@@ -145,12 +174,15 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions = {}): WorkerR
         props: context.props ?? {},
       };
 
+      runtime.activeRequests += 1;
       try {
         return await runtime.httpApp.app.fetch(request, environment, executionCtx);
       } finally {
         if (requestBindings !== undefined) {
           runtime.bindingsByRequest.delete(request);
         }
+        runtime.activeRequests -= 1;
+        closeReplacedRuntimeIfIdle(runtime, context);
       }
     },
     scheduled(_controller, _environment, _context) {

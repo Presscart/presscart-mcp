@@ -530,3 +530,141 @@ test('closes the previous cached HttpApp when env fingerprint changes and runtim
   assert.equal(res2.status, 200);
   assert.deepEqual(closedApps, [1]);
 });
+
+test('drains in-flight MCP request on old runtime before closing it when env fingerprint changes mid-request', async () => {
+  const closedApps: number[] = [];
+  let appIndex = 0;
+
+  let signalUpstreamEntered!: () => void;
+  const upstreamEntered = new Promise<void>(resolve => {
+    signalUpstreamEntered = resolve;
+  });
+  let releaseUpstream!: () => void;
+  const upstreamGate = new Promise<void>(resolve => {
+    releaseUpstream = resolve;
+  });
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin === 'https://api.presscart.test' && url.pathname === '/auth/token') {
+      return new Response(
+        JSON.stringify({
+          source: 'api_token',
+          team_id: '11111111-1111-4111-8111-111111111111',
+          token_type: 'api_token',
+          scopes: ['teams.lists'],
+          pro_pricing_enabled: false,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.origin === 'https://api.presscart.test' && url.pathname === '/teams') {
+      signalUpstreamEntered();
+      await upstreamGate;
+      return new Response(
+        JSON.stringify({
+          records: [{ id: '11111111-1111-4111-8111-111111111111', slug: 'acme', name: 'Acme' }],
+          total_records: 1,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return originalFetch(input, init);
+  };
+
+  try {
+    const runtime = createWorkerRuntime({
+      createApp(config) {
+        appIndex += 1;
+        const id = appIndex;
+        const inner = createHttpApp(config);
+        const originalClose = inner.close.bind(inner);
+        return {
+          ...inner,
+          async close() {
+            closedApps.push(id);
+            return originalClose();
+          },
+        };
+      },
+    });
+
+    const envV1 = createBaseOAuthEnv({
+      MCP_OAUTH_ENABLED: 'false',
+      MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+    });
+    const envV2 = createBaseOAuthEnv({
+      MCP_OAUTH_ENABLED: 'false',
+      MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+      OPENAI_APPS_CHALLENGE_TOKEN: 'challenge-v2',
+    });
+
+    const ctx1 = createExecutionContext();
+    const inflightV1Promise = runtime.fetch(
+      new Request('https://mcp.presscart.com/mcp', {
+        method: 'POST',
+        headers: {
+          host: 'mcp.presscart.com',
+          accept: 'application/json, text/event-stream',
+          'content-type': 'application/json',
+          'x-presscart-api-token': 'pc_test_token',
+          'mcp-protocol-version': '2026-07-28',
+          'mcp-method': 'tools/call',
+          'mcp-name': 'list_teams',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'list_teams',
+            arguments: {},
+            _meta: {
+              'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+              'io.modelcontextprotocol/clientCapabilities': {},
+              'io.modelcontextprotocol/clientInfo': { name: 'worker-test', version: '1.0.0' },
+            },
+          },
+        }),
+      }),
+      envV1,
+      ctx1.context,
+    );
+
+    await upstreamEntered;
+
+    // Trigger env fingerprint rebuild while v1 MCP call is actively in flight.
+    const ctx2 = createExecutionContext();
+    const resV2 = await runtime.fetch(
+      new Request('https://mcp.presscart.com/health', { headers: { host: 'mcp.presscart.com' } }),
+      envV2,
+      ctx2.context,
+    );
+    assert.equal(resV2.status, 200);
+    assert.deepEqual(await resV2.json(), { ok: true });
+    assert.deepEqual(
+      closedApps,
+      [],
+      'replaced runtime must NOT be closed while v1 request is still in flight',
+    );
+
+    // Release v1 upstream fetch and verify v1 completes with 200 (not 499) before draining cleanly.
+    releaseUpstream();
+    const resV1 = await inflightV1Promise;
+    assert.equal(resV1.status, 200);
+    const bodyV1 = (await resV1.json()) as {
+      result?: { isError?: boolean; structuredContent?: { records?: Array<{ slug: string }> } };
+    };
+    assert.equal(bodyV1.result?.isError, undefined);
+    assert.equal(bodyV1.result?.structuredContent?.records?.[0]?.slug, 'acme');
+
+    await Promise.all([...ctx1.waitUntilPromises, ...ctx2.waitUntilPromises]);
+    assert.equal(ctx2.waitUntilPromises.length, 0, 'env v2 request must not schedule close while v1 is active');
+    assert.equal(ctx1.waitUntilPromises.length, 1, 'draining v1 request must schedule old runtime close via waitUntil');
+    assert.deepEqual(closedApps, [1]);
+  } finally {
+    releaseUpstream();
+    globalThis.fetch = originalFetch;
+  }
+});
