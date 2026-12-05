@@ -382,11 +382,28 @@ test('redacts expanded token, SaaS key, DB URI, and query-secret patterns from 4
     'Signed URL failed X-Amz-Signature=deadbeef',
     'Fetch failed https://s3.example/doc?token=secret123',
     'Fetch failed https://s3.example/doc?a=1&signature=secret123',
+    'Fetch failed https://s3.example/doc?refresh_token=rtok123',
+    'PostHog key phc_abc123456 rejected',
+    'PostHog personal key phx_abc123456 rejected',
+    'PostHog secret phs_abc123456 rejected',
+    'Authorization: Basic dXNlcjpwYXNz',
+    'Upstream Basic dXNlcjpwYXNz== denied',
+    'Failed connecting to https://alice:pass123@api.example.com/v1',
+    'Failed connecting to http://user:pass@internal.test/health',
+    'Missing x-presscart-oauth-grant-id header',
   ];
 
   for (const message of secretMessages) {
     const error = await rejectedApiError(t, 400, { name: 'BadRequestError', message });
     assert.equal(error.message, 'Presscart API request failed: 400 ', `leaked: ${message}`);
+  }
+
+  for (const safeMessage of [
+    'Basic plan is not available for this outlet',
+    'Invalid webhook URL https://example.com/hook?status=active',
+  ]) {
+    const error = await rejectedApiError(t, 400, { name: 'BadRequestError', message: safeMessage });
+    assert.equal(error.message, `Presscart API request failed: 400 : ${safeMessage}`);
   }
 });
 

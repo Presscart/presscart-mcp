@@ -257,3 +257,27 @@ test('guards against __proto__, circular references, and preserves non-plain obj
   assert.equal(dagResult.a.default_price.price, 400);
   assert.equal(dagResult.b.default_price.price, 400);
 });
+
+test('handles deeply nested objects and cycles beyond the ancestor Set promotion threshold', () => {
+  const root: Record<string, unknown> = { level: 0 };
+  let cursor = root;
+  for (let i = 1; i <= 40; i += 1) {
+    const next: Record<string, unknown> = { level: i };
+    cursor.child = next;
+    cursor = next;
+  }
+  const priceNode: Record<string, unknown> = { unit_amount: 750, currency: 'usd' };
+  priceNode.back = root;
+  cursor.prices = [priceNode];
+
+  const normalized = normalizePriceFields(root) as Record<string, unknown>;
+  let walk = normalized;
+  for (let i = 1; i <= 40; i += 1) {
+    walk = walk.child as Record<string, unknown>;
+  }
+  const prices = walk.prices as Array<Record<string, unknown>>;
+  assert.equal(prices[0]?.price, 750);
+  assert.equal(prices[0]?.display_price, '$750.00');
+  assert.equal(prices[0]?.back, undefined);
+  assert.doesNotThrow(() => JSON.stringify(normalized));
+});

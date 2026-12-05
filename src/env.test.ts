@@ -58,7 +58,19 @@ test('treats blank optional URL values as unset, trims valid URLs, and rejects i
     optionalTrimmedUrlEnvSchema.parse('  https://us.i.posthog.com\n'),
     'https://us.i.posthog.com',
   );
-  for (const invalid of ['not-a-url', 'us.i.posthog.com', '://missing-scheme']) {
-    assert.throws(() => optionalTrimmedUrlEnvSchema.parse(invalid));
+  assert.equal(
+    optionalTrimmedUrlEnvSchema.parse('http://127.0.0.1:8080'),
+    'http://127.0.0.1:8080',
+  );
+  for (const invalid of [
+    'not-a-url',
+    'us.i.posthog.com',
+    '://missing-scheme',
+    'ftp://us.i.posthog.com',
+    'javascript:alert(1)',
+    'file:///etc/passwd',
+    'data:text/plain,hello',
+  ]) {
+    assert.throws(() => optionalTrimmedUrlEnvSchema.parse(invalid), `expected reject: ${invalid}`);
   }
 });

@@ -1,4 +1,5 @@
 import { isRecord } from './utils/is-record.js';
+import { containsSensitiveErrorText } from './utils/sensitive-text.js';
 
 type QueryValue = string | number | boolean | undefined | null;
 
@@ -193,23 +194,6 @@ const MAX_INVALID_FIELDS = 5;
 const MAX_ERROR_REASON_LENGTH = 300;
 const FIELD_NAME_PATTERN = /^[A-Za-z0-9_]{1,64}$/;
 const ERROR_CODE_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
-const SENSITIVE_ERROR_TEXT = new RegExp(
-  [
-    'eyj[a-z0-9_-]{10,}\\.[a-z0-9_-]+\\.',
-    '\\bpc_[a-z0-9_-]{4,}',
-    '\\b(?:sk|rk|pk)_(?:live|test)_[a-z0-9]+',
-    '\\bwhsec_[a-z0-9_-]+',
-    '\\bsb_secret_[a-z0-9_-]+',
-    '\\bsbp_[a-z0-9_-]+',
-    '\\bsk-[a-z0-9_-]{16,}',
-    '\\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\\+srv)?|rediss?|amqps?):\\/\\/',
-    '(?:authorization|password|passwd|secret|client_secret|access_token|refresh_token|api[_-]?key|x-amz-signature)\\s*[:=]',
-    '[?&](?:token|secret|signature|access_token|api_key)=',
-    'x-presscart-',
-    'bearer\\s+[a-z0-9._\\-]+',
-  ].join('|'),
-  'i'
-);
 
 function getClientErrorReason(status: number, body: unknown): string {
   if (status !== 400 && status !== 409) return '';
@@ -248,7 +232,7 @@ function getSafeErrorMessage(body: unknown): string | null {
   if (typeof message !== 'string') return null;
 
   const trimmed = message.replace(/\s+/g, ' ').trim();
-  if (!trimmed || SENSITIVE_ERROR_TEXT.test(trimmed)) return null;
+  if (!trimmed || containsSensitiveErrorText(trimmed)) return null;
   return trimmed;
 }
 

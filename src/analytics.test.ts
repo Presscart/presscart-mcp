@@ -1081,3 +1081,456 @@ test('HTTP transport redacts PII in $mcp_client_user_agent and $mcp_vendor_clien
     await mockPostHog.close();
   }
 });
+
+test('sanitizeAnalyticsEvent sanitizes 32 KB dot-separated strings in linear time while redacting real emails', () => {
+  const repeatedDots = 'a.'.repeat(16_384);
+  const event: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_intent: `${repeatedDots} contact alice.smith+tag@sub.example.com`,
+      $mcp_error_message: `${repeatedDots} error for bob@example.org`,
+      $mcp_vendor_client: `${repeatedDots} Agent/1.0 (ops.team+1@mail.example.co.uk)`,
+    },
+  };
+
+  const startedAt = performance.now();
+  const sanitized = sanitizeAnalyticsEvent(event, 'legacy');
+  const elapsedMs = performance.now() - startedAt;
+
+  assert.ok(
+    elapsedMs < 100,
+    `expected linear-time email sanitization (<100ms), took ${elapsedMs.toFixed(1)}ms`,
+  );
+  assert.equal(
+    sanitized.properties.$mcp_intent,
+    `${repeatedDots} contact [redacted]`,
+  );
+  assert.equal(
+    sanitized.properties.$mcp_error_message,
+    `${repeatedDots} error for [redacted]`,
+  );
+  assert.equal(
+    sanitized.properties.$mcp_vendor_client,
+    `${repeatedDots} Agent/1.0 ([redacted])`,
+  );
+  const serialized = JSON.stringify(sanitized);
+  assert.equal(serialized.includes('alice.smith+tag@sub.example.com'), false);
+  assert.equal(serialized.includes('bob@example.org'), false);
+  assert.equal(serialized.includes('ops.team+1@mail.example.co.uk'), false);
+});
+
+test('sanitizeAnalyticsEvent redacts dotted and padded analytics keys via shared toSnakeCase', () => {
+  const event: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      $mcp_parameters: {
+        'google.doc.url': 'https://docs.google.com/document/d/dotted-doc-1/edit',
+        'content.base64': 'DOTTED_BASE64_SECRET_1',
+        '  brief.google.doc.url  ': 'https://docs.google.com/document/d/padded-brief-1/edit',
+        'draft/google/doc/url': 'https://docs.google.com/document/d/slashed-draft-1/edit',
+        safe_field: 'kept',
+      },
+      $mcp_response: {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              'google.doc.url': 'https://docs.google.com/document/d/dotted-doc-2/edit',
+              'content.base64': 'DOTTED_BASE64_SECRET_2',
+              ok: true,
+            }),
+          },
+        ],
+        structuredContent: {
+          'google.doc.url': 'https://docs.google.com/document/d/dotted-doc-3/edit',
+          'content.base64': 'DOTTED_BASE64_SECRET_3',
+          ok: true,
+        },
+      },
+    },
+  };
+
+  const sanitized = sanitizeAnalyticsEvent(event, 'legacy');
+  const serialized = JSON.stringify(sanitized);
+  assert.equal(serialized.includes('dotted-doc-1'), false);
+  assert.equal(serialized.includes('dotted-doc-2'), false);
+  assert.equal(serialized.includes('dotted-doc-3'), false);
+  assert.equal(serialized.includes('padded-brief-1'), false);
+  assert.equal(serialized.includes('slashed-draft-1'), false);
+  assert.equal(serialized.includes('DOTTED_BASE64_SECRET_1'), false);
+  assert.equal(serialized.includes('DOTTED_BASE64_SECRET_2'), false);
+  assert.equal(serialized.includes('DOTTED_BASE64_SECRET_3'), false);
+  assert.equal(serialized.includes('google.doc.url'), false);
+  assert.equal(serialized.includes('content.base64'), false);
+  assert.equal(serialized.includes('"safe_field":"kept"'), true);
+});
+
+test('sanitizeAnalyticsEvent validates team_id, team_slug, and $groups and strips $groups on OAuth errors', () => {
+  const validUuid = '44444444-4444-4444-8444-444444444444';
+
+  const malformedEvent: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      auth_mode: 'oauth',
+      team_id: 'pc_live_secret_team_id',
+      team_slug: 'acme?token=secret_slug_val',
+      $groups: { team: 'not-a-uuid' },
+    },
+  };
+  const sanitizedMalformed = sanitizeAnalyticsEvent(malformedEvent, 'legacy');
+  assert.equal('team_id' in sanitizedMalformed.properties, false);
+  assert.equal('team_slug' in sanitizedMalformed.properties, false);
+  assert.equal('$groups' in sanitizedMalformed.properties, false);
+
+  const secretSlugEvent: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      auth_mode: 'oauth',
+      team_slug: 'pc_live_secret_slug',
+      $groups: { team: 'bad-team', org: 'acme' },
+    },
+  };
+  const sanitizedSecretSlug = sanitizeAnalyticsEvent(secretSlugEvent, 'legacy');
+  assert.equal('team_slug' in sanitizedSecretSlug.properties, false);
+  assert.deepEqual(sanitizedSecretSlug.properties.$groups, { org: 'acme' });
+
+  const oauthToolError: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      auth_mode: 'oauth',
+      $mcp_is_error: true,
+      team_id: validUuid,
+      $groups: { team: validUuid },
+    },
+  };
+  const sanitizedOAuthToolError = sanitizeAnalyticsEvent(oauthToolError, 'legacy');
+  assert.equal('$groups' in sanitizedOAuthToolError.properties, false);
+
+  const oauthException: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$exception',
+    distinct_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    properties: {
+      auth_mode: 'oauth',
+      team_id: validUuid,
+      $groups: { team: validUuid },
+    },
+  };
+  const sanitizedOAuthException = sanitizeAnalyticsEvent(oauthException, 'legacy');
+  assert.equal('$groups' in sanitizedOAuthException.properties, false);
+
+  const apiTokenError: AnalyticsCaptureEvent = {
+    type: 'capture',
+    event: '$mcp_tool_call',
+    distinct_id: `team:${validUuid}`,
+    timestamp: new Date().toISOString(),
+    properties: {
+      auth_mode: 'api_token',
+      $mcp_is_error: true,
+      team_id: validUuid,
+      $groups: { team: validUuid },
+    },
+  };
+  const sanitizedApiTokenError = sanitizeAnalyticsEvent(apiTokenError, 'legacy');
+  assert.deepEqual(sanitizedApiTokenError.properties.$groups, { team: validUuid });
+});
+
+test('malformed or secret-bearing team_id and team_slug never leak on canonical or directory routes even when Zod rejects', async () => {
+  const mockPostHog = await startLocalPostHogServer();
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_invalid_team_args_key',
+    host: mockPostHog.host,
+  });
+
+  const legacyServer = createPresscartMcpServer(
+    { getSessionAuthInfo: () => oauthAuthInfo },
+    analytics,
+  );
+  const directoryServer = createDirectoryMcpServer(
+    DIRECTORY_PROFILES.openai,
+    { getSessionAuthInfo: () => oauthAuthInfo },
+    analytics,
+  );
+  const legacyConn = await connectInMemoryClient(legacyServer);
+  const dirConn = await connectInMemoryClient(directoryServer);
+
+  const hostileTeamId = 'pc_live_hostile_team_id_secret';
+  const hostileTeamSlug = 'acme/../../?token=hostile_slug_secret';
+  const secretTokenSlug = 'pc_live_hostile_slug_token';
+  const emailSlug = 'leak@hostile.example';
+
+  try {
+    await withPresscartApiStub(
+      () => jsonResponse({ error: 'Not found' }, 404),
+      async () => {
+        for (const conn of [legacyConn, dirConn]) {
+          const badIdRes = await conn.client.callTool({
+            name: 'list_profiles',
+            arguments: { team_id: hostileTeamId },
+          });
+          assert.equal(badIdRes.isError, true);
+
+          const badSlugRes = await conn.client.callTool({
+            name: 'get_team',
+            arguments: { team_slug: hostileTeamSlug },
+          });
+          assert.equal(badSlugRes.isError, true);
+
+          const tokenSlugRes = await conn.client.callTool({
+            name: 'get_team',
+            arguments: { team_slug: secretTokenSlug },
+          });
+          assert.equal(tokenSlugRes.isError, true);
+
+          const emailSlugRes = await conn.client.callTool({
+            name: 'get_team',
+            arguments: { team_slug: emailSlug },
+          });
+          assert.equal(emailSlugRes.isError, true);
+        }
+      },
+    );
+
+    await analytics.flush();
+
+    const events = mockPostHog.events();
+    const toolCalls = events.filter(event => event.event === '$mcp_tool_call');
+    assert.equal(toolCalls.length, 8);
+
+    for (const event of events) {
+      assert.equal('team_id' in event.properties, false);
+      assert.equal('team_slug' in event.properties, false);
+      assert.equal('$groups' in event.properties, false);
+    }
+
+    const serialized = JSON.stringify(events);
+    assert.equal(serialized.includes(hostileTeamId), false);
+    assert.equal(serialized.includes('hostile_slug_secret'), false);
+    assert.equal(serialized.includes(secretTokenSlug), false);
+    assert.equal(serialized.includes(emailSlug), false);
+  } finally {
+    await legacyConn.close();
+    await dirConn.close();
+    await analytics.shutdown();
+    await mockPostHog.close();
+  }
+});
+
+test('api_token sessions ignore spoofed arguments.team_id in favor of verified authExtra.team_id', async () => {
+  const victimTeamId = '99999999-9999-4999-8999-999999999999';
+  const mockPostHog = await startLocalPostHogServer();
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_api_token_spoof_key',
+    host: mockPostHog.host,
+  });
+
+  const server = createPresscartMcpServer(
+    { getSessionAuthInfo: () => apiTokenAuthInfo },
+    analytics,
+  );
+  const { client, close } = await connectInMemoryClient(server);
+
+  try {
+    await withPresscartApiStub(
+      () => jsonResponse({ records: [{ id: 'profile-1', name: 'Acme Brand' }] }),
+      async () => {
+        const result = await client.callTool({
+          name: 'list_profiles',
+          arguments: { team_id: victimTeamId },
+        });
+        assert.equal(result.isError, undefined);
+      },
+    );
+
+    await analytics.flush();
+
+    const toolCallEvent = mockPostHog
+      .events()
+      .find(
+        event =>
+          event.event === '$mcp_tool_call' && event.properties.$mcp_tool_name === 'list_profiles',
+      );
+    assert.ok(toolCallEvent);
+    assert.equal(toolCallEvent.distinct_id, `team:${TEAM_ID}`);
+    assert.equal(toolCallEvent.properties.auth_mode, 'api_token');
+    assert.equal(toolCallEvent.properties.team_id, TEAM_ID);
+    assert.deepEqual(toolCallEvent.properties.$groups, { team: TEAM_ID });
+    assert.notEqual(toolCallEvent.properties.team_id, victimTeamId);
+  } finally {
+    await close();
+    await analytics.shutdown();
+    await mockPostHog.close();
+  }
+});
+
+test('OAuth sessions clear $groups.team when subsequent calls omit team_id and strip $groups on failed calls', async () => {
+  const victimTeamId = '88888888-8888-4888-8888-888888888888';
+  const mockPostHog = await startLocalPostHogServer();
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_oauth_groups_key',
+    host: mockPostHog.host,
+  });
+
+  const server = createPresscartMcpServer(
+    { getSessionAuthInfo: () => oauthAuthInfo },
+    analytics,
+  );
+  const { client, close } = await connectInMemoryClient(server);
+
+  try {
+    await withPresscartApiStub(
+      url => {
+        if (url.pathname === `/teams/${TEAM_ID}/profiles`) {
+          return jsonResponse({ records: [{ id: 'profile-1', name: 'Acme Brand' }] });
+        }
+        if (url.pathname === `/teams/${victimTeamId}/profiles`) {
+          return jsonResponse({ message: 'Forbidden' }, 403);
+        }
+        if (url.pathname === '/teams') {
+          return jsonResponse({ records: [{ id: TEAM_ID, slug: 'acme', name: 'Acme' }] });
+        }
+        return jsonResponse({ id: TEAM_ID, slug: 'acme', name: 'Acme' });
+      },
+      async () => {
+        // 1. Authorized OAuth call with team_id attaches $groups.team
+        const first = await client.callTool({
+          name: 'list_profiles',
+          arguments: { team_id: TEAM_ID },
+        });
+        assert.equal(first.isError, undefined);
+
+        // 2. Subsequent call omitting team_id MUST clear prior $groups.team
+        const second = await client.callTool({
+          name: 'get_team',
+          arguments: { team_slug: 'acme' },
+        });
+        assert.equal(second.isError, undefined);
+
+        // 3. Unauthorized/failed OAuth call with victim UUID MUST strip $groups
+        const third = await client.callTool({
+          name: 'list_profiles',
+          arguments: { team_id: victimTeamId },
+        });
+        assert.equal(third.isError, true);
+
+        // 4. Subsequent call omitting team_id after failed call MUST NOT inherit victim UUID
+        const fourth = await client.callTool({
+          name: 'list_teams',
+          arguments: {},
+        });
+        assert.equal(fourth.isError, undefined);
+      },
+    );
+
+    await analytics.flush();
+
+    const events = mockPostHog.events();
+    const toolCalls = events.filter(event => event.event === '$mcp_tool_call');
+    assert.equal(toolCalls.length, 4);
+
+    const [firstCall, secondCall, thirdCall, fourthCall] = toolCalls;
+    assert.ok(firstCall && secondCall && thirdCall && fourthCall);
+
+    assert.equal(firstCall.properties.$mcp_tool_name, 'list_profiles');
+    assert.deepEqual(firstCall.properties.$groups, { team: TEAM_ID });
+    assert.equal(firstCall.properties.team_id, TEAM_ID);
+
+    assert.equal(secondCall.properties.$mcp_tool_name, 'get_team');
+    assert.equal('$groups' in secondCall.properties, false);
+    assert.equal('team_id' in secondCall.properties, false);
+    assert.equal(secondCall.properties.team_slug, 'acme');
+
+    assert.equal(thirdCall.properties.$mcp_tool_name, 'list_profiles');
+    assert.equal(thirdCall.properties.$mcp_is_error, true);
+    assert.equal('$groups' in thirdCall.properties, false);
+
+    const exceptionEvents = events.filter(event => event.event === '$exception');
+    assert.ok(exceptionEvents.length >= 1);
+    for (const exceptionEvent of exceptionEvents) {
+      assert.equal('$groups' in exceptionEvent.properties, false);
+    }
+
+    assert.equal(fourthCall.properties.$mcp_tool_name, 'list_teams');
+    assert.equal('$groups' in fourthCall.properties, false);
+    assert.equal('team_id' in fourthCall.properties, false);
+  } finally {
+    await close();
+    await analytics.shutdown();
+    await mockPostHog.close();
+  }
+});
+
+test('analytics.shutdown bounds shutdown timeout by default and honors explicit timeout against stalled endpoints', async () => {
+  // 1. Default (5_000ms) and explicit timeout forwarding on posthog.shutdown
+  const recordedTimeouts: Array<number | undefined> = [];
+  const spyClient = createPostHogMcpClient({
+    apiKey: 'phc_test_shutdown_timeout_spy',
+    host: 'http://127.0.0.1:1',
+  });
+  const originalShutdown = spyClient.posthog.shutdown.bind(spyClient.posthog);
+  spyClient.posthog.shutdown = async (timeoutMs?: number) => {
+    recordedTimeouts.push(timeoutMs);
+  };
+  await spyClient.shutdown();
+  await spyClient.shutdown(1_234);
+  assert.deepEqual(recordedTimeouts, [5_000, 1_234]);
+  await originalShutdown(0);
+
+  // 2. Real stalled HTTP server: shutdown(150) finishes promptly instead of hanging for 10s/30s
+  const stalledServer = http.createServer((_req, _res) => {
+    // Intentionally never respond to simulate an unresponsive PostHog endpoint.
+  });
+  await new Promise<void>(resolve => stalledServer.listen(0, '127.0.0.1', () => resolve()));
+  const address = stalledServer.address();
+  assert.ok(address && typeof address === 'object');
+
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(arg => String(arg)).join(' '));
+  };
+
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_stalled_shutdown_key',
+    host: `http://127.0.0.1:${address.port}`,
+  });
+  const server = createPresscartMcpServer({}, analytics);
+  const { client, close } = await connectInMemoryClient(server);
+
+  try {
+    await client.listTools();
+    await close();
+
+    const startedAt = performance.now();
+    await analytics.shutdown(150);
+    const elapsedMs = performance.now() - startedAt;
+
+    assert.ok(
+      elapsedMs < 1_000,
+      `expected bounded analytics.shutdown(150) (<1000ms), took ${elapsedMs.toFixed(1)}ms`,
+    );
+    assert.equal(warnings.join('\n').includes('phc_test_stalled_shutdown_key'), false);
+  } finally {
+    console.warn = originalWarn;
+    stalledServer.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      stalledServer.close(error => (error ? reject(error) : resolve())),
+    );
+  }
+});

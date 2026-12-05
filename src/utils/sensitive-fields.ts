@@ -1,3 +1,5 @@
+import { hasEnumerableObjectPrototypeKeys } from './is-record.js';
+
 export type SanitizeSensitiveFieldsOptions = {
   /** create_order keeps top-level checkout_link when payment is still due: it is how the buyer pays. */
   keepCheckoutLink?: boolean;
@@ -63,11 +65,11 @@ const sensitiveTokenPatterns = [
  * paymentIntentId, PaymentIntentID, payment-intent-id and payment.intent/id all become payment_intent_id.
  * Acronym plurals such as EMAILs, userEMAILs, SECRETs, INVOICEs, CUSTOMERs, and STRIPEs stay intact.
  */
-function toSnakeCase(key: string): string {
+export function toSnakeCase(key: string): string {
   return key
     .trim()
     .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-    .replace(/([A-Z]+)([A-Z](?:[a-rt-z]|s(?=[a-z])))/g, '$1_$2')
+    .replace(/(?<![A-Z])([A-Z]+)([A-Z](?:[a-rt-z]|s(?=[a-z])))/g, '$1_$2')
     .replace(/[\s.\-/:]+/g, '_')
     .replace(/_+/g, '_')
     .replace(/^_+|_+$/g, '')
@@ -100,11 +102,6 @@ function classifyAndCacheKey(key: string): KeyClassification {
   keyClassificationCache.set(key, classification);
 
   return classification;
-}
-
-function hasEnumerableObjectPrototypeKeys(): boolean {
-  for (const _ in Object.prototype) return true;
-  return false;
 }
 
 export function sanitizeSensitiveFields(

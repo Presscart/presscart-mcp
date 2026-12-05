@@ -8,17 +8,25 @@ import {
   type UserIdentity,
 } from '@posthog/mcp';
 
+import { teamSlugSchema } from './tools/schemas.js';
 import { isRecord } from './utils/is-record.js';
-import { sanitizeSensitiveFields } from './utils/sensitive-fields.js';
+import { sanitizeSensitiveFields, toSnakeCase } from './utils/sensitive-fields.js';
+import {
+  containsSensitiveErrorText,
+  EMAIL_ADDRESS_PATTERN,
+  REDACTED_PLACEHOLDER,
+  SHARED_CREDENTIAL_REPLACEMENTS,
+  type SensitiveTextReplacement,
+} from './utils/sensitive-text.js';
 import type { AuthInfoLike } from './utils/tool-context.js';
 
 const DEFAULT_POSTHOG_HOST = 'https://us.i.posthog.com';
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
 const MAX_SERVER_BUILD_LENGTH = 256;
 const MAX_ERROR_LOG_LENGTH = 300;
-const MAX_TEAM_SLUG_LENGTH = 128;
 
-const REDACTED_PLACEHOLDER = '[redacted]';
 const REDACTED_TRUNCATED_JSON_PLACEHOLDER = '[redacted_truncated_json]';
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const UNSAFE_PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -52,10 +60,7 @@ const SANITIZED_TEXT_EVENT_PROPERTIES = [
   '$mcp_vendor_client',
 ] as const;
 
-const SENSITIVE_TEXT_REPLACEMENTS: ReadonlyArray<{
-  pattern: RegExp;
-  replacement: string;
-}> = [
+const SENSITIVE_TEXT_REPLACEMENTS: ReadonlyArray<SensitiveTextReplacement> = [
   {
     pattern: /"((?:brief_|draft_)?google_doc_url|content_base64)"\s*:\s*"[^"]*"?/gi,
     replacement: `"$1":"${REDACTED_PLACEHOLDER}"`,
@@ -72,71 +77,9 @@ const SENSITIVE_TEXT_REPLACEMENTS: ReadonlyArray<{
     pattern: /("?checkout_(?:link|url)"?(?:\s*[:=]\s*|\s+)["']?)https?:\/\/[^\s"'\\<>]+/gi,
     replacement: `$1${REDACTED_PLACEHOLDER}`,
   },
+  ...SHARED_CREDENTIAL_REPLACEMENTS,
   {
-    pattern:
-      /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^\s"'\\<>]+/gi,
-    replacement: REDACTED_PLACEHOLDER,
-  },
-  {
-    pattern: /(https?:\/\/)[^/\s@]+@/gi,
-    replacement: `$1${REDACTED_PLACEHOLDER}@`,
-  },
-  {
-    pattern: /\bbearer\s+[A-Za-z0-9._~+/-]+=*/gi,
-    replacement: REDACTED_PLACEHOLDER,
-  },
-  {
-    pattern: /(\b(?:proxy-)?authorization"?\s*[:=]\s*["']?)basic\s+[A-Za-z0-9._~+/-]+=*/gi,
-    replacement: `$1${REDACTED_PLACEHOLDER}`,
-  },
-  {
-    pattern:
-      /\b[Bb][Aa][Ss][Ii][Cc]\s+(?=[A-Za-z0-9+/=]{8,}(?![A-Za-z0-9._~+/=-]))(?=[A-Za-z0-9+/=]*(?:[0-9+/=]|[a-z][A-Z]))[A-Za-z0-9+/]+={0,2}/g,
-    replacement: REDACTED_PLACEHOLDER,
-  },
-  {
-    pattern: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g,
-    replacement: REDACTED_PLACEHOLDER,
-  },
-  {
-    pattern: /\bpc_[A-Za-z0-9_-]{4,}\b/gi,
-    replacement: REDACTED_PLACEHOLDER,
-  },
-  {
-    pattern: /\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]+\b/gi,
-    replacement: REDACTED_PLACEHOLDER,
-  },
-  {
-    pattern: /\bwhsec_[A-Za-z0-9_-]+\b/gi,
-    replacement: REDACTED_PLACEHOLDER,
-  },
-  {
-    pattern: /\bph[csx]_[A-Za-z0-9_-]+\b/g,
-    replacement: REDACTED_PLACEHOLDER,
-  },
-  {
-    pattern: /\bsb_secret_[A-Za-z0-9_-]+\b/gi,
-    replacement: REDACTED_PLACEHOLDER,
-  },
-  {
-    pattern: /\bsbp_[A-Za-z0-9_-]+\b/gi,
-    replacement: REDACTED_PLACEHOLDER,
-  },
-  {
-    pattern: /\bsk-[A-Za-z0-9_-]{16,}\b/g,
-    replacement: REDACTED_PLACEHOLDER,
-  },
-  {
-    pattern: /([?&](?:token|secret|signature|access_token|refresh_token|api_key|key)=)[^&\s"'\\<>]+/gi,
-    replacement: `$1${REDACTED_PLACEHOLDER}`,
-  },
-  {
-    pattern:
-      /(\b(?:authorization|password|passwd|secret|client_secret|access_token|refresh_token|api[_-]?key|x-amz-signature|x-presscart-api-token|x-presscart-oauth-grant-id)"?\s*[:=]\s*["']?)(?!\[redacted\])[^\s,;'"}\]]+/gi,
-    replacement: `$1${REDACTED_PLACEHOLDER}`,
-  },
-  {
-    pattern: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+    pattern: EMAIL_ADDRESS_PATTERN,
     replacement: REDACTED_PLACEHOLDER,
   },
 ];
@@ -155,7 +98,7 @@ export type PostHogMcpAnalyticsClient = {
   readonly posthog: PostHog;
   readonly serverBuild?: string;
   flush: () => Promise<void>;
-  shutdown: () => Promise<void>;
+  shutdown: (timeoutMs?: number) => Promise<void>;
 };
 
 export type InstrumentPresscartMcpServerConfig = {
@@ -167,6 +110,7 @@ export type AnalyticsCaptureEvent = Parameters<BeforeSendFn>[0];
 
 type TrackedServerRegistry = {
   track: (server: McpServer, handle: McpAnalytics) => void;
+  hasTracked: () => boolean;
   flushTracked: () => Promise<void>;
 };
 
@@ -186,6 +130,9 @@ function createTrackedServerRegistry(): TrackedServerRegistry {
       const ref = new WeakRef(server);
       serverRefs.add(ref);
       finalizer.register(server, ref);
+    },
+    hasTracked() {
+      return serverRefs.size > 0;
     },
     async flushTracked() {
       const activeHandles: McpAnalytics[] = [];
@@ -236,9 +183,19 @@ export function createPostHogMcpClient(
       await registry.flushTracked();
       await posthog.flush();
     },
-    async shutdown() {
-      await registry.flushTracked();
-      await posthog.shutdown();
+    async shutdown(timeoutMs?: number) {
+      const shutdownTimeoutMs =
+        timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs >= 0
+          ? timeoutMs
+          : DEFAULT_SHUTDOWN_TIMEOUT_MS;
+      if (!registry.hasTracked()) {
+        await posthog.shutdown(shutdownTimeoutMs);
+        return;
+      }
+      const deadline = Date.now() + shutdownTimeoutMs;
+      await raceWithTimeout(registry.flushTracked(), shutdownTimeoutMs);
+      const remainingMs = Math.max(0, deadline - Date.now());
+      await posthog.shutdown(remainingMs);
     },
   };
 
@@ -272,7 +229,7 @@ export function instrumentPresscartMcpServer(
 
         const name = readAccountDisplayName(authExtra);
         const email = readNonEmptyString(authExtra?.email);
-        const teamId = readRequestArgumentString(request, 'team_id');
+        const validTeamId = parseValidUuid(readRequestArgument(request, 'team_id'));
 
         return {
           distinctId: sub,
@@ -281,12 +238,15 @@ export function instrumentPresscartMcpServer(
             ...(email ? { email } : {}),
             auth_mode: 'oauth',
           },
-          ...(teamId ? { groups: { team: teamId } } : {}),
+          // Always return `groups` explicitly so @posthog/mcp's mergeIdentities
+          // (`next.groups ?? previous.groups`) clears any prior team group when
+          // a subsequent request omits or fails validation for team_id.
+          groups: validTeamId ? { team: validTeamId } : {},
         };
       }
 
       if (authExtra?.source === 'api_token') {
-        const teamId = readNonEmptyString(authExtra.team_id);
+        const teamId = parseValidUuid(authExtra.team_id);
         if (!teamId) return null;
 
         return {
@@ -302,12 +262,14 @@ export function instrumentPresscartMcpServer(
       const authInfo = resolveAuthInfo(extra, config.getSessionAuthInfo);
       const authExtra = isRecord(authInfo?.extra) ? authInfo.extra : undefined;
       const authMode = resolveAuthMode(authExtra);
-      const rawTeamSlug = readRequestArgumentString(request, 'team_slug');
-      const teamSlug =
-        rawTeamSlug && rawTeamSlug.length <= MAX_TEAM_SLUG_LENGTH ? rawTeamSlug : undefined;
+      const teamSlug = parseValidTeamSlug(readRequestArgument(request, 'team_slug'));
+      const verifiedApiTokenTeamId =
+        authMode === 'api_token' ? parseValidUuid(authExtra?.team_id) : undefined;
+      // On api_token sessions, always trust the verified authExtra.team_id over caller args.
       const teamId =
-        readRequestArgumentString(request, 'team_id') ??
-        (authMode === 'api_token' ? readNonEmptyString(authExtra?.team_id) : undefined);
+        authMode === 'api_token'
+          ? verifiedApiTokenTeamId
+          : parseValidUuid(readRequestArgument(request, 'team_id'));
 
       return {
         mcp_profile: config.profile,
@@ -351,6 +313,41 @@ export function sanitizeAnalyticsEvent(
       }
     }
 
+    if ('team_id' in properties) {
+      const validTeamId = parseValidUuid(properties.team_id);
+      if (validTeamId) {
+        properties.team_id = validTeamId;
+      } else {
+        delete properties.team_id;
+      }
+    }
+
+    if ('team_slug' in properties) {
+      const validTeamSlug = parseValidTeamSlug(properties.team_slug);
+      if (validTeamSlug) {
+        properties.team_slug = validTeamSlug;
+      } else {
+        delete properties.team_slug;
+      }
+    }
+
+    if ('$groups' in properties) {
+      const isOAuthError =
+        properties.auth_mode === 'oauth' &&
+        (event.event === '$exception' || properties.$mcp_is_error === true);
+
+      if (isOAuthError || !isRecord(properties.$groups)) {
+        delete properties.$groups;
+      } else {
+        const sanitizedGroups = sanitizeGroupsRecord(properties.$groups);
+        if (sanitizedGroups) {
+          properties.$groups = sanitizedGroups;
+        } else {
+          delete properties.$groups;
+        }
+      }
+    }
+
     if ('$mcp_parameters' in properties && properties.$mcp_parameters !== undefined) {
       properties.$mcp_parameters = sanitizeAnalyticsPayload(properties.$mcp_parameters, {
         parseJsonStrings: false,
@@ -386,6 +383,9 @@ export function sanitizeAnalyticsEvent(
     for (const key of SANITIZED_TEXT_EVENT_PROPERTIES) {
       delete properties[key];
     }
+    delete properties.team_id;
+    delete properties.team_slug;
+    delete properties.$groups;
     delete properties.$mcp_parameters;
     delete properties.$mcp_response;
     delete properties.$mcp_error_message;
@@ -396,6 +396,59 @@ export function sanitizeAnalyticsEvent(
     ...event,
     properties,
   };
+}
+
+function withCycleGuard<T extends object, R, F>(
+  value: T,
+  seen: WeakSet<object>,
+  fallback: F,
+  visit: () => R,
+): R | F {
+  if (seen.has(value)) return fallback;
+  seen.add(value);
+  try {
+    return visit();
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function walkAnalyticsRecord(
+  record: Record<string, unknown>,
+  seen: WeakSet<object>,
+  transformValue: (key: string, value: unknown) => unknown,
+): Record<string, unknown> | '[Circular]' {
+  return withCycleGuard(record, seen, '[Circular]' as const, () => {
+    const cleaned: Record<string, unknown> = {};
+    for (const key of Object.keys(record)) {
+      if (!Object.hasOwn(record, key) || isUnsafePrototypeKey(key) || isRedactedAnalyticsKey(key)) {
+        continue;
+      }
+      setOwnProperty(cleaned, key, transformValue(key, record[key]));
+    }
+    return cleaned;
+  });
+}
+
+function sanitizeGroupsRecord(groups: Record<string, unknown>): Record<string, unknown> | undefined {
+  const sanitized: Record<string, unknown> = {};
+  for (const key of Object.keys(groups)) {
+    if (!Object.hasOwn(groups, key) || isUnsafePrototypeKey(key)) {
+      continue;
+    }
+    const value = groups[key];
+    if (key === 'team') {
+      const validTeamId = parseValidUuid(value);
+      if (validTeamId) {
+        setOwnProperty(sanitized, key, validTeamId);
+      }
+      continue;
+    }
+    if (typeof value === 'string') {
+      setOwnProperty(sanitized, key, sanitizeSensitiveText(value));
+    }
+  }
+  return Object.keys(sanitized).length > 0 ? sanitized : undefined;
 }
 
 function sanitizeAnalyticsResponse(value: unknown, seen = new WeakSet<object>()): unknown {
@@ -411,70 +464,27 @@ function sanitizeAnalyticsResponse(value: unknown, seen = new WeakSet<object>())
     return value;
   }
 
-  if (seen.has(value)) return '[Circular]';
-  seen.add(value);
-  try {
-    const cleaned: Record<string, unknown> = {};
-    for (const key of Object.keys(value)) {
-      if (!Object.hasOwn(value, key) || isUnsafePrototypeKey(key) || isRedactedAnalyticsKey(key)) {
-        continue;
-      }
-      const entryValue = value[key];
-      if (key === 'content' && Array.isArray(entryValue)) {
-        setOwnProperty(cleaned, key, sanitizeResponseContentBlocks(entryValue, seen));
-        continue;
-      }
-      setOwnProperty(
-        cleaned,
-        key,
-        stripRedactedAnalyticsValues(entryValue, { parseJsonStrings: false }, seen),
-      );
-    }
-    return sanitizeSensitiveFields(cleaned);
-  } finally {
-    seen.delete(value);
-  }
+  const cleaned = walkAnalyticsRecord(value, seen, (key, entryValue) =>
+    key === 'content' && Array.isArray(entryValue)
+      ? sanitizeResponseContentBlocks(entryValue, seen)
+      : stripRedactedAnalyticsValues(entryValue, { parseJsonStrings: false }, seen),
+  );
+  return typeof cleaned === 'string' ? cleaned : sanitizeSensitiveFields(cleaned);
 }
 
 function sanitizeResponseContentBlocks(blocks: unknown[], seen: WeakSet<object>): unknown[] {
-  if (seen.has(blocks)) return ['[Circular]'];
-  seen.add(blocks);
-  try {
-    return blocks.map(block => {
+  return withCycleGuard(blocks, seen, ['[Circular]'] as unknown[], () =>
+    blocks.map(block => {
       if (!isRecord(block)) {
         return stripRedactedAnalyticsValues(block, { parseJsonStrings: false }, seen);
       }
-      if (seen.has(block)) return '[Circular]';
-      seen.add(block);
-      try {
-        const cleanedBlock: Record<string, unknown> = {};
-        for (const key of Object.keys(block)) {
-          if (
-            !Object.hasOwn(block, key) ||
-            isUnsafePrototypeKey(key) ||
-            isRedactedAnalyticsKey(key)
-          ) {
-            continue;
-          }
-          const entryValue = block[key];
-          if (key === 'text' && typeof entryValue === 'string') {
-            setOwnProperty(cleanedBlock, key, sanitizeAnalyticsString(entryValue, true, seen));
-            continue;
-          }
-          setOwnProperty(
-            cleanedBlock,
-            key,
-            stripRedactedAnalyticsValues(entryValue, { parseJsonStrings: false }, seen),
-          );
-        }
-        return cleanedBlock;
-      } finally {
-        seen.delete(block);
-      }
-    });
-  } finally {
-    seen.delete(blocks);
-  }
+      return walkAnalyticsRecord(block, seen, (key, entryValue) =>
+        key === 'text' && typeof entryValue === 'string'
+          ? sanitizeAnalyticsString(entryValue, true, seen)
+          : stripRedactedAnalyticsValues(entryValue, { parseJsonStrings: false }, seen),
+      );
+    }),
+  );
 }
 
 function sanitizeExceptionList(
@@ -589,33 +599,18 @@ function stripRedactedAnalyticsValues(
   }
 
   if (Array.isArray(value)) {
-    if (seen.has(value)) return '[Circular]';
-    seen.add(value);
-    try {
-      return value.map(item => stripRedactedAnalyticsValues(item, options, seen));
-    } finally {
-      seen.delete(value);
-    }
+    return withCycleGuard(value, seen, '[Circular]', () =>
+      value.map(item => stripRedactedAnalyticsValues(item, options, seen)),
+    );
   }
 
   if (!isRecord(value)) {
     return value;
   }
 
-  if (seen.has(value)) return '[Circular]';
-  seen.add(value);
-  try {
-    const cleaned: Record<string, unknown> = {};
-    for (const key of Object.keys(value)) {
-      if (!Object.hasOwn(value, key) || isUnsafePrototypeKey(key) || isRedactedAnalyticsKey(key)) {
-        continue;
-      }
-      setOwnProperty(cleaned, key, stripRedactedAnalyticsValues(value[key], options, seen));
-    }
-    return cleaned;
-  } finally {
-    seen.delete(value);
-  }
+  return walkAnalyticsRecord(value, seen, (_key, entryValue) =>
+    stripRedactedAnalyticsValues(entryValue, options, seen),
+  );
 }
 
 function sanitizeAnalyticsString(
@@ -663,16 +658,40 @@ function setOwnProperty(target: Record<string, unknown>, key: string, value: unk
   });
 }
 
-function toSnakeCase(key: string): string {
-  return key
-    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
-    .replace(/-/g, '_')
-    .toLowerCase();
-}
-
 function isRedactedAnalyticsKey(key: string): boolean {
   return REDACTED_ANALYTICS_KEYS.has(toSnakeCase(key));
+}
+
+function parseValidUuid(value: unknown): string | undefined {
+  return typeof value === 'string' && UUID_PATTERN.test(value) ? value : undefined;
+}
+
+function parseValidTeamSlug(value: unknown): string | undefined {
+  const parsed = teamSlugSchema.safeParse(value);
+  if (!parsed.success) return undefined;
+  const slug = parsed.data;
+  if (containsSensitiveErrorText(slug) || sanitizeSensitiveText(slug) !== slug) {
+    return undefined;
+  }
+  return slug;
+}
+
+async function raceWithTimeout(promise: Promise<void>, timeoutMs: number): Promise<void> {
+  if (timeoutMs <= 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>(resolve => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 function normalizeServerBuild(serverBuild: string | undefined): string | undefined {
@@ -722,13 +741,13 @@ function readAccountDisplayName(extra: Record<string, unknown> | undefined): str
   return parts.length > 0 ? parts.join(' ') : undefined;
 }
 
-function readRequestArgumentString(
+function readRequestArgument(
   request: { params?: { arguments?: Record<string, unknown> } },
   key: string,
-): string | undefined {
+): unknown {
   const args = request.params?.arguments;
   if (!isRecord(args)) return undefined;
-  return readNonEmptyString(args[key]);
+  return args[key];
 }
 
 function readNonEmptyString(value: unknown): string | undefined {

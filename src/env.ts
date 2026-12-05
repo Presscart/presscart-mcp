@@ -14,7 +14,21 @@ export const optionalTrimmedEnvSchema = z.preprocess(
 
 export const optionalTrimmedUrlEnvSchema = z.preprocess(
   value => (typeof value === 'string' ? value.trim() || undefined : value),
-  z.string().url().optional(),
+  z
+    .string()
+    .url()
+    .refine(
+      value => {
+        try {
+          const protocol = new URL(value).protocol;
+          return protocol === 'http:' || protocol === 'https:';
+        } catch {
+          return false;
+        }
+      },
+      { message: 'URL must use http or https protocol' },
+    )
+    .optional(),
 );
 
 const envSchema = z.object({

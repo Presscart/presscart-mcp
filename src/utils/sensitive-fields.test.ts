@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { sanitizeSensitiveFields } from './sensitive-fields.js';
+import { sanitizeSensitiveFields, toSnakeCase } from './sensitive-fields.js';
 
 test('removes nested order payment and invoice fields from MCP responses', () => {
   const sanitized = sanitizeSensitiveFields({
@@ -424,4 +424,22 @@ test('guards against __proto__, circular references, and preserves non-plain obj
   assert.equal(result.pattern, pattern);
   assert.equal(result.self, undefined);
   assert.doesNotThrow(() => JSON.stringify(result));
+});
+
+test('toSnakeCase handles delimited/padded keys and runs in linear time on long uppercase runs', () => {
+  assert.equal(toSnakeCase('google.doc.url'), 'google_doc_url');
+  assert.equal(toSnakeCase('content.base64'), 'content_base64');
+  assert.equal(toSnakeCase('  brief.google/doc:url  '), 'brief_google_doc_url');
+  assert.equal(toSnakeCase('HTTPResponse'), 'http_response');
+  assert.equal(toSnakeCase('EMAILs'), 'emails');
+  assert.equal(toSnakeCase('userEMAILs'), 'user_emails');
+  assert.equal(toSnakeCase('EMAILId'), 'email_id');
+
+  const longUpper = 'A'.repeat(32_768);
+  const startedAt = performance.now();
+  const normalized = toSnakeCase(longUpper);
+  const elapsedMs = performance.now() - startedAt;
+
+  assert.equal(normalized, 'a'.repeat(32_768));
+  assert.ok(elapsedMs < 100, `expected linear-time toSnakeCase (<100ms), took ${elapsedMs.toFixed(1)}ms`);
 });

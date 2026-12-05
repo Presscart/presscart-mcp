@@ -1,4 +1,4 @@
-import { isRecord } from './is-record.js';
+import { hasEnumerableObjectPrototypeKeys, isPlainObject, isRecord } from './is-record.js';
 
 const MAX_FORMATTER_CACHE_SIZE = 128;
 const ANCESTOR_SET_PROMOTION_THRESHOLD = 32;
@@ -17,6 +17,33 @@ export function normalizePriceFields(data: unknown): unknown {
   return normalizePriceFieldsInner(data, [], null, hasEnumerableObjectPrototypeKeys());
 }
 
+function enterAncestor(
+  node: object,
+  ancestors: object[],
+  seenSet: Set<object> | null
+): Set<object> | null | undefined {
+  if (seenSet !== null) {
+    if (seenSet.has(node)) return undefined;
+  } else {
+    for (let i = 0; i < ancestors.length; i += 1) {
+      if (ancestors[i] === node) return undefined;
+    }
+  }
+
+  const nextSet =
+    seenSet === null && ancestors.length >= ANCESTOR_SET_PROMOTION_THRESHOLD
+      ? new Set(ancestors)
+      : seenSet;
+  ancestors.push(node);
+  if (nextSet !== null) nextSet.add(node);
+  return nextSet;
+}
+
+function leaveAncestor(node: object, ancestors: object[], seenSet: Set<object> | null): void {
+  ancestors.pop();
+  if (seenSet !== null) seenSet.delete(node);
+}
+
 function normalizePriceFieldsInner(
   data: object,
   ancestors: object[],
@@ -24,20 +51,8 @@ function normalizePriceFieldsInner(
   checkHasOwn: boolean
 ): unknown {
   if (Array.isArray(data)) {
-    if (seenSet !== null) {
-      if (seenSet.has(data)) return undefined;
-    } else {
-      for (let i = 0; i < ancestors.length; i += 1) {
-        if (ancestors[i] === data) return undefined;
-      }
-    }
-
-    const nextSet =
-      seenSet === null && ancestors.length >= ANCESTOR_SET_PROMOTION_THRESHOLD
-        ? new Set(ancestors)
-        : seenSet;
-    ancestors.push(data);
-    if (nextSet !== null) nextSet.add(data);
+    const nextSet = enterAncestor(data, ancestors, seenSet);
+    if (nextSet === undefined) return undefined;
 
     const len = data.length;
     const result = new Array<unknown>(len);
@@ -49,28 +64,15 @@ function normalizePriceFieldsInner(
           : item;
     }
 
-    ancestors.pop();
-    if (nextSet !== null) nextSet.delete(data);
+    leaveAncestor(data, ancestors, nextSet);
     return result;
   }
 
   const proto: unknown = Object.getPrototypeOf(data);
   if (proto !== Object.prototype && proto !== null) return data;
 
-  if (seenSet !== null) {
-    if (seenSet.has(data)) return undefined;
-  } else {
-    for (let i = 0; i < ancestors.length; i += 1) {
-      if (ancestors[i] === data) return undefined;
-    }
-  }
-
-  const nextSet =
-    seenSet === null && ancestors.length >= ANCESTOR_SET_PROMOTION_THRESHOLD
-      ? new Set(ancestors)
-      : seenSet;
-  ancestors.push(data);
-  if (nextSet !== null) nextSet.add(data);
+  const nextSet = enterAncestor(data, ancestors, seenSet);
+  if (nextSet === undefined) return undefined;
 
   const record = data as Record<string, unknown>;
   const normalized: Record<string, unknown> = {};
@@ -109,8 +111,7 @@ function normalizePriceFieldsInner(
     normalized.default_price = derivedDefaultPrice;
   }
 
-  ancestors.pop();
-  if (nextSet !== null) nextSet.delete(data);
+  leaveAncestor(data, ancestors, nextSet);
   return normalized;
 }
 
@@ -120,20 +121,8 @@ function normalizePrices(
   seenSet: Set<object> | null,
   checkHasOwn: boolean
 ): unknown {
-  if (seenSet !== null) {
-    if (seenSet.has(values)) return undefined;
-  } else {
-    for (let i = 0; i < ancestors.length; i += 1) {
-      if (ancestors[i] === values) return undefined;
-    }
-  }
-
-  const nextSet =
-    seenSet === null && ancestors.length >= ANCESTOR_SET_PROMOTION_THRESHOLD
-      ? new Set(ancestors)
-      : seenSet;
-  ancestors.push(values);
-  if (nextSet !== null) nextSet.add(values);
+  const nextSet = enterAncestor(values, ancestors, seenSet);
+  if (nextSet === undefined) return undefined;
 
   const len = values.length;
   const prices = new Array<unknown>(len);
@@ -209,8 +198,7 @@ function normalizePrices(
     }
   }
 
-  ancestors.pop();
-  if (nextSet !== null) nextSet.delete(values);
+  leaveAncestor(values, ancestors, nextSet);
   return prices;
 }
 
@@ -220,20 +208,8 @@ function normalizePriceObject(
   seenSet: Set<object> | null,
   checkHasOwn: boolean
 ): Record<string, unknown> | undefined {
-  if (seenSet !== null) {
-    if (seenSet.has(value)) return undefined;
-  } else {
-    for (let i = 0; i < ancestors.length; i += 1) {
-      if (ancestors[i] === value) return undefined;
-    }
-  }
-
-  const nextSet =
-    seenSet === null && ancestors.length >= ANCESTOR_SET_PROMOTION_THRESHOLD
-      ? new Set(ancestors)
-      : seenSet;
-  ancestors.push(value);
-  if (nextSet !== null) nextSet.add(value);
+  const nextSet = enterAncestor(value, ancestors, seenSet);
+  if (nextSet === undefined) return undefined;
 
   const parsedUnitAmount = parseFiniteUnitAmount(value.unit_amount);
   const currency = value.currency;
@@ -273,8 +249,7 @@ function normalizePriceObject(
     }
   }
 
-  ancestors.pop();
-  if (nextSet !== null) nextSet.delete(value);
+  leaveAncestor(value, ancestors, nextSet);
   return result;
 }
 
@@ -304,17 +279,6 @@ function normalizeCurrencyCode(currency: unknown): string {
 
 function isDefaultPrice(value: unknown): value is Record<string, unknown> {
   return isRecord(value) && value.is_default_price === true;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (!isRecord(value)) return false;
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function hasEnumerableObjectPrototypeKeys(): boolean {
-  for (const _ in Object.prototype) return true;
-  return false;
 }
 
 function getCurrencyFormatter(currencyCode: string): CachedCurrencyFormatter | null {
