@@ -167,6 +167,36 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+function withDeadline<T>(
+  promise: Promise<T>,
+  label: string,
+  timeoutMs = 10_000,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`));
+    }, timeoutMs);
+
+    void promise.then(
+      value => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      error => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 function waitForGateEntry(
   gateEntered: Promise<void>,
   inflightRequestPromise: Promise<unknown>,
@@ -1094,25 +1124,31 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
     await t.test('6. PostHog telemetry inside workerd: delayed tool call, deterministic HTTP/SSE client disconnects, and deterministic concurrent overlap', async () => {
       // 6a. Delayed tool call (60ms)
       mockServer.setTeamsListDelayMs(60);
-      const delayedCallRes = await mf.dispatchFetch('https://mcp.presscart.com/mcp', {
-        method: 'POST',
-        headers: {
-          host: 'mcp.presscart.com',
-          authorization: `Bearer ${buyerToken}`,
-          accept: 'application/json, text/event-stream',
-          'content-type': 'application/json',
-          'mcp-protocol-version': LATEST_PROTOCOL_VERSION,
-          'mcp-session-id': legacySessionId,
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 12,
-          method: 'tools/call',
-          params: { name: 'list_teams', arguments: {} },
+      const delayedCallRes = await withDeadline(
+        mf.dispatchFetch('https://mcp.presscart.com/mcp', {
+          method: 'POST',
+          headers: {
+            host: 'mcp.presscart.com',
+            authorization: `Bearer ${buyerToken}`,
+            accept: 'application/json, text/event-stream',
+            'content-type': 'application/json',
+            'mcp-protocol-version': LATEST_PROTOCOL_VERSION,
+            'mcp-session-id': legacySessionId,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 12,
+            method: 'tools/call',
+            params: { name: 'list_teams', arguments: {} },
+          }),
         }),
-      });
+        '6a delayed list_teams response',
+      );
       assert.equal(delayedCallRes.status, 200);
-      const delayedBody = (await readMcpResponseBody(delayedCallRes)) as {
+      const delayedBody = (await withDeadline(
+        readMcpResponseBody(delayedCallRes),
+        '6a delayed list_teams response body',
+      )) as {
         result?: { structuredContent?: { records?: Array<{ slug: string }> } };
       };
       assert.equal(delayedBody.result?.structuredContent?.records?.[0]?.slug, 'acme');
@@ -1148,7 +1184,7 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
         await waitForGateEntry(abortGate.entered, abortFetchPromise);
         abortController.abort();
         await assert.rejects(
-          () => abortFetchPromise,
+          () => withDeadline(abortFetchPromise, '6b aborted HTTP request rejection'),
           error => error instanceof Error && error.name === 'AbortError',
         );
       } finally {
@@ -1190,7 +1226,7 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
         await waitForGateEntry(sseAbortGate.entered, sseAbortPromise);
         sseAbortController.abort();
         await assert.rejects(
-          () => sseAbortPromise,
+          () => withDeadline(sseAbortPromise, '6b-sse aborted SSE request rejection'),
           error => error instanceof Error && error.name === 'AbortError',
         );
       } finally {
@@ -1206,8 +1242,8 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
       assert.equal(abortedSseTelemetry.distinct_id, USER_SUB);
 
       // 6c. Deterministic overlapping concurrent requests: hold slow-team behind a gate until fast-team telemetry lands
-      const callGetTeamOverHttp = async (slug: string, id: number) => {
-        const response = await fetch(new URL('/mcp', directUrl), {
+      const fetchGetTeamOverHttp = (slug: string, id: number) =>
+        fetch(new URL('/mcp', directUrl), {
           method: 'POST',
           headers: {
             authorization: `Bearer ${buyerToken}`,
@@ -1221,23 +1257,28 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
             modernRequestBody('tools/call', { name: 'get_team', arguments: { team_slug: slug } }, id),
           ),
         });
-        assert.equal(response.status, 200);
-        await response.text();
-        return Date.now();
-      };
 
       const slowGate = mockServer.gateTeam('slow-team');
       let slowCompleted = false;
       let slowFinishedAtMs = 0;
       let fastTelemetry: CapturedPostHogEvent;
       try {
-        const slowPromise = callGetTeamOverHttp('slow-team', 14).then(finishedAt => {
-          slowCompleted = true;
-          return finishedAt;
-        });
+        const slowResponsePromise = fetchGetTeamOverHttp('slow-team', 14);
+        void slowResponsePromise.then(
+          () => {
+            slowCompleted = true;
+          },
+          () => {
+            slowCompleted = true;
+          },
+        );
 
-        await waitForGateEntry(slowGate.entered, slowPromise);
-        await callGetTeamOverHttp('fast-team', 15);
+        await waitForGateEntry(slowGate.entered, slowResponsePromise);
+
+        const fastResponsePromise = fetchGetTeamOverHttp('fast-team', 15);
+        const fastResponse = await withDeadline(fastResponsePromise, '6c fast-team response');
+        assert.equal(fastResponse.status, 200);
+        await withDeadline(fastResponse.text(), '6c fast-team response body');
 
         fastTelemetry = await mockServer.waitForPostHogEvent(
           entry =>
@@ -1252,7 +1293,10 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
         );
 
         slowGate.release();
-        slowFinishedAtMs = await slowPromise;
+        const slowResponse = await withDeadline(slowResponsePromise, '6c slow-team response');
+        assert.equal(slowResponse.status, 200);
+        await withDeadline(slowResponse.text(), '6c slow-team response body');
+        slowFinishedAtMs = Date.now();
       } finally {
         slowGate.release();
       }

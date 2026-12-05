@@ -175,14 +175,36 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions = {}): WorkerR
       };
 
       runtime.activeRequests += 1;
+      let released = false;
+      const releaseRuntime = () => {
+        if (released) {
+          return;
+        }
+        released = true;
+        runtime.activeRequests -= 1;
+        closeReplacedRuntimeIfIdle(runtime, context);
+      };
+
+      let holdingForStream = false;
       try {
-        return await runtime.httpApp.app.fetch(request, environment, executionCtx);
+        const response = await runtime.httpApp.app.fetch(request, environment, executionCtx);
+        const body = response.body;
+        if (
+          body !== null &&
+          (response.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')
+        ) {
+          const wrappedResponse = wrapSseResponseForRuntimeRelease(response, body, releaseRuntime);
+          holdingForStream = true;
+          return wrappedResponse;
+        }
+        return response;
       } finally {
         if (requestBindings !== undefined) {
           runtime.bindingsByRequest.delete(request);
         }
-        runtime.activeRequests -= 1;
-        closeReplacedRuntimeIfIdle(runtime, context);
+        if (!holdingForStream) {
+          releaseRuntime();
+        }
       }
     },
     scheduled(_controller, _environment, _context) {
@@ -190,6 +212,55 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions = {}): WorkerR
       // Cloudflare propagates `triggers.crons: []` removal (up to ~15 minutes).
     },
   };
+}
+
+function wrapSseResponseForRuntimeRelease(
+  response: Response,
+  body: ReadableStream<Uint8Array>,
+  onSettled: () => void,
+): Response {
+  let cancelled = false;
+  const reader = body.getReader();
+  const wrappedBody = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (cancelled) {
+          onSettled();
+          return;
+        }
+        if (done) {
+          onSettled();
+          controller.close();
+          return;
+        }
+        if (value !== undefined) {
+          controller.enqueue(value);
+        }
+      } catch (error) {
+        onSettled();
+        if (!cancelled) {
+          controller.error(error);
+        }
+      }
+    },
+    async cancel(reason) {
+      cancelled = true;
+      try {
+        await reader.cancel(reason);
+      } catch {
+        // Ignore underlying stream cancellation errors; runtime still releases below.
+      } finally {
+        onSettled();
+      }
+    },
+  });
+
+  return new Response(wrappedBody, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
 }
 
 function isRateLimitBinding(value: unknown): value is WorkerRateLimitBinding {

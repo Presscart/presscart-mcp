@@ -492,7 +492,9 @@ test('binds OAuth rate-limit bindings per Request via WeakMap without cross-requ
   assert.deepEqual(limiter2Keys, ['203.0.113.2']);
 });
 
-test('closes the previous cached HttpApp when env fingerprint changes and runtime rebuilds', async () => {
+function createCloseTrackingWorkerRuntime(
+  decorateApp?: (inner: ReturnType<typeof createHttpApp>, id: number) => void,
+) {
   const closedApps: number[] = [];
   let appIndex = 0;
   const runtime = createWorkerRuntime({
@@ -500,6 +502,7 @@ test('closes the previous cached HttpApp when env fingerprint changes and runtim
       appIndex += 1;
       const id = appIndex;
       const inner = createHttpApp(config);
+      decorateApp?.(inner, id);
       const originalClose = inner.close.bind(inner);
       return {
         ...inner,
@@ -510,31 +513,14 @@ test('closes the previous cached HttpApp when env fingerprint changes and runtim
       };
     },
   });
+  return { runtime, closedApps };
+}
 
-  const envA = createBaseOAuthEnv();
-  const envB = createBaseOAuthEnv({ OPENAI_APPS_CHALLENGE_TOKEN: 'challenge-rebuild' });
-
-  const res1 = await runtime.fetch(
-    new Request('https://mcp.presscart.com/health', { headers: { host: 'mcp.presscart.com' } }),
-    envA,
-    createExecutionContext().context,
-  );
-  assert.equal(res1.status, 200);
-  assert.deepEqual(closedApps, []);
-
-  const res2 = await runtime.fetch(
-    new Request('https://mcp.presscart.com/health', { headers: { host: 'mcp.presscart.com' } }),
-    envB,
-    createExecutionContext().context,
-  );
-  assert.equal(res2.status, 200);
-  assert.deepEqual(closedApps, [1]);
-});
-
-test('drains in-flight MCP request on old runtime before closing it when env fingerprint changes mid-request', async () => {
-  const closedApps: number[] = [];
-  let appIndex = 0;
-
+function installGatedTeamsFetchMock(): {
+  upstreamEntered: Promise<void>;
+  releaseUpstream: () => void;
+  restore: () => void;
+} {
   let signalUpstreamEntered!: () => void;
   const upstreamEntered = new Promise<void>(resolve => {
     signalUpstreamEntered = resolve;
@@ -573,22 +559,54 @@ test('drains in-flight MCP request on old runtime before closing it when env fin
     return originalFetch(input, init);
   };
 
+  return {
+    upstreamEntered,
+    releaseUpstream,
+    restore() {
+      releaseUpstream();
+      globalThis.fetch = originalFetch;
+    },
+  };
+}
+
+function parseFirstSseJsonMessage(sseText: string): unknown {
+  const dataLines = sseText
+    .split('\n')
+    .filter(line => line.startsWith('data: '))
+    .map(line => line.slice('data: '.length));
+  const first = dataLines[0];
+  assert.ok(first !== undefined && first.length > 0, `expected SSE data frame, got: ${JSON.stringify(sseText)}`);
+  return JSON.parse(first) as unknown;
+}
+
+test('closes the previous cached HttpApp when env fingerprint changes and runtime rebuilds', async () => {
+  const { runtime, closedApps } = createCloseTrackingWorkerRuntime();
+
+  const envA = createBaseOAuthEnv();
+  const envB = createBaseOAuthEnv({ OPENAI_APPS_CHALLENGE_TOKEN: 'challenge-rebuild' });
+
+  const res1 = await runtime.fetch(
+    new Request('https://mcp.presscart.com/health', { headers: { host: 'mcp.presscart.com' } }),
+    envA,
+    createExecutionContext().context,
+  );
+  assert.equal(res1.status, 200);
+  assert.deepEqual(closedApps, []);
+
+  const res2 = await runtime.fetch(
+    new Request('https://mcp.presscart.com/health', { headers: { host: 'mcp.presscart.com' } }),
+    envB,
+    createExecutionContext().context,
+  );
+  assert.equal(res2.status, 200);
+  assert.deepEqual(closedApps, [1]);
+});
+
+test('drains in-flight MCP request on old runtime before closing it when env fingerprint changes mid-request', async () => {
+  const upstream = installGatedTeamsFetchMock();
+
   try {
-    const runtime = createWorkerRuntime({
-      createApp(config) {
-        appIndex += 1;
-        const id = appIndex;
-        const inner = createHttpApp(config);
-        const originalClose = inner.close.bind(inner);
-        return {
-          ...inner,
-          async close() {
-            closedApps.push(id);
-            return originalClose();
-          },
-        };
-      },
-    });
+    const { runtime, closedApps } = createCloseTrackingWorkerRuntime();
 
     const envV1 = createBaseOAuthEnv({
       MCP_OAUTH_ENABLED: 'false',
@@ -632,7 +650,7 @@ test('drains in-flight MCP request on old runtime before closing it when env fin
       ctx1.context,
     );
 
-    await upstreamEntered;
+    await upstream.upstreamEntered;
 
     // Trigger env fingerprint rebuild while v1 MCP call is actively in flight.
     const ctx2 = createExecutionContext();
@@ -650,7 +668,7 @@ test('drains in-flight MCP request on old runtime before closing it when env fin
     );
 
     // Release v1 upstream fetch and verify v1 completes with 200 (not 499) before draining cleanly.
-    releaseUpstream();
+    upstream.releaseUpstream();
     const resV1 = await inflightV1Promise;
     assert.equal(resV1.status, 200);
     const bodyV1 = (await resV1.json()) as {
@@ -664,7 +682,232 @@ test('drains in-flight MCP request on old runtime before closing it when env fin
     assert.equal(ctx1.waitUntilPromises.length, 1, 'draining v1 request must schedule old runtime close via waitUntil');
     assert.deepEqual(closedApps, [1]);
   } finally {
-    releaseUpstream();
-    globalThis.fetch = originalFetch;
+    upstream.restore();
   }
+});
+
+test('keeps replaced Worker runtime open until an active SSE MCP response completes, then closes it once via waitUntil', async () => {
+  const upstream = installGatedTeamsFetchMock();
+
+  try {
+    const { runtime, closedApps } = createCloseTrackingWorkerRuntime();
+
+    const envV1 = createBaseOAuthEnv({
+      MCP_OAUTH_ENABLED: 'false',
+      MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+    });
+    const envV2 = createBaseOAuthEnv({
+      MCP_OAUTH_ENABLED: 'false',
+      MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+      OPENAI_APPS_CHALLENGE_TOKEN: 'challenge-sse-v2',
+    });
+
+    const ctx1 = createExecutionContext();
+    const resV1 = await runtime.fetch(
+      new Request('https://mcp.presscart.com/mcp', {
+        method: 'POST',
+        headers: {
+          host: 'mcp.presscart.com',
+          accept: 'application/json, text/event-stream',
+          'content-type': 'application/json',
+          'x-presscart-api-token': 'pc_test_token',
+          'mcp-protocol-version': '2025-11-25',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'list_teams', arguments: {} },
+        }),
+      }),
+      envV1,
+      ctx1.context,
+    );
+
+    assert.equal(resV1.status, 200);
+    assert.ok(
+      (resV1.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream'),
+      `expected text/event-stream response, got ${resV1.headers.get('content-type')}`,
+    );
+    await upstream.upstreamEntered;
+
+    // Trigger env fingerprint replacement while the v1 SSE response stream is still open.
+    const ctx2 = createExecutionContext();
+    const resV2 = await runtime.fetch(
+      new Request('https://mcp.presscart.com/health', { headers: { host: 'mcp.presscart.com' } }),
+      envV2,
+      ctx2.context,
+    );
+    assert.equal(resV2.status, 200);
+    assert.deepEqual(await resV2.json(), { ok: true });
+    assert.deepEqual(
+      closedApps,
+      [],
+      'replaced runtime must NOT be closed while v1 SSE stream is still open',
+    );
+    assert.equal(
+      ctx2.waitUntilPromises.length,
+      0,
+      'env v2 request must not schedule old runtime close while v1 SSE stream is open',
+    );
+
+    // Release the upstream fetch and verify the complete terminal JSON-RPC frame streams through.
+    upstream.releaseUpstream();
+    const sseText = await resV1.text();
+    const bodyV1 = parseFirstSseJsonMessage(sseText) as {
+      jsonrpc?: string;
+      id?: number;
+      result?: { isError?: boolean; structuredContent?: { records?: Array<{ slug: string }> } };
+    };
+    assert.equal(bodyV1.jsonrpc, '2.0');
+    assert.equal(bodyV1.id, 1);
+    assert.equal(bodyV1.result?.isError, undefined);
+    assert.equal(bodyV1.result?.structuredContent?.records?.[0]?.slug, 'acme');
+
+    await Promise.all([...ctx1.waitUntilPromises, ...ctx2.waitUntilPromises]);
+    assert.equal(ctx2.waitUntilPromises.length, 0);
+    assert.equal(
+      ctx1.waitUntilPromises.length,
+      1,
+      'closing the SSE stream must schedule old runtime close once via waitUntil',
+    );
+    assert.deepEqual(closedApps, [1]);
+  } finally {
+    upstream.restore();
+  }
+});
+
+test('closes replaced Worker runtime once via waitUntil when an active SSE MCP stream is cancelled', async () => {
+  const upstream = installGatedTeamsFetchMock();
+
+  try {
+    const { runtime, closedApps } = createCloseTrackingWorkerRuntime();
+
+    const envV1 = createBaseOAuthEnv({
+      MCP_OAUTH_ENABLED: 'false',
+      MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+    });
+    const envV2 = createBaseOAuthEnv({
+      MCP_OAUTH_ENABLED: 'false',
+      MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+      OPENAI_APPS_CHALLENGE_TOKEN: 'challenge-sse-cancel-v2',
+    });
+
+    const ctx1 = createExecutionContext();
+    const resV1 = await runtime.fetch(
+      new Request('https://mcp.presscart.com/mcp', {
+        method: 'POST',
+        headers: {
+          host: 'mcp.presscart.com',
+          accept: 'application/json, text/event-stream',
+          'content-type': 'application/json',
+          'x-presscart-api-token': 'pc_test_token',
+          'mcp-protocol-version': '2025-11-25',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'list_teams', arguments: {} },
+        }),
+      }),
+      envV1,
+      ctx1.context,
+    );
+
+    assert.equal(resV1.status, 200);
+    assert.ok((resV1.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream'));
+    await upstream.upstreamEntered;
+
+    const ctx2 = createExecutionContext();
+    const resV2 = await runtime.fetch(
+      new Request('https://mcp.presscart.com/health', { headers: { host: 'mcp.presscart.com' } }),
+      envV2,
+      ctx2.context,
+    );
+    assert.equal(resV2.status, 200);
+    assert.deepEqual(closedApps, [], 'replaced runtime must NOT be closed before SSE stream cancels');
+    assert.equal(ctx2.waitUntilPromises.length, 0);
+
+    assert.ok(resV1.body !== null, 'expected readable SSE body');
+    await resV1.body.cancel('client disconnected');
+
+    await Promise.all([...ctx1.waitUntilPromises, ...ctx2.waitUntilPromises]);
+    assert.equal(ctx2.waitUntilPromises.length, 0);
+    assert.equal(
+      ctx1.waitUntilPromises.length,
+      1,
+      'cancelling the SSE stream must schedule old runtime close once via waitUntil',
+    );
+    assert.deepEqual(closedApps, [1]);
+
+    // Releasing the upstream gate afterwards must remain a no-op (no double-close).
+    upstream.releaseUpstream();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(closedApps, [1]);
+    assert.equal(ctx1.waitUntilPromises.length, 1);
+  } finally {
+    upstream.restore();
+  }
+});
+
+test('closes replaced Worker runtime once via waitUntil when an active SSE stream errors mid-stream', async () => {
+  let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+
+  const { runtime, closedApps } = createCloseTrackingWorkerRuntime((inner, id) => {
+    if (id !== 1) return;
+    const originalAppFetch = inner.app.fetch.bind(inner.app);
+    inner.app.fetch = (async (request, env, executionCtx) => {
+      if (new URL(request.url).pathname === '/sse-error') {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        });
+      }
+      return originalAppFetch(request, env, executionCtx);
+    }) as typeof inner.app.fetch;
+  });
+
+  const envV1 = createBaseOAuthEnv({
+    MCP_OAUTH_ENABLED: 'false',
+    MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+  });
+  const envV2 = createBaseOAuthEnv({
+    MCP_OAUTH_ENABLED: 'false',
+    MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+    OPENAI_APPS_CHALLENGE_TOKEN: 'challenge-sse-error-v2',
+  });
+
+  const ctx1 = createExecutionContext();
+  const resV1 = await runtime.fetch(
+    new Request('https://mcp.presscart.com/sse-error', {
+      headers: { host: 'mcp.presscart.com' },
+    }),
+    envV1,
+    ctx1.context,
+  );
+  assert.equal(resV1.status, 200);
+  assert.ok(streamController !== undefined);
+
+  const ctx2 = createExecutionContext();
+  const resV2 = await runtime.fetch(
+    new Request('https://mcp.presscart.com/health', { headers: { host: 'mcp.presscart.com' } }),
+    envV2,
+    ctx2.context,
+  );
+  assert.equal(resV2.status, 200);
+  assert.deepEqual(closedApps, [], 'replaced runtime must NOT be closed while SSE stream is open');
+
+  streamController.error(new Error('upstream sse failure'));
+  await assert.rejects(() => resV1.text(), /upstream sse failure/);
+
+  await Promise.all([...ctx1.waitUntilPromises, ...ctx2.waitUntilPromises]);
+  assert.equal(ctx2.waitUntilPromises.length, 0);
+  assert.equal(ctx1.waitUntilPromises.length, 1);
+  assert.deepEqual(closedApps, [1]);
 });

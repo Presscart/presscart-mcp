@@ -283,7 +283,7 @@ for alias in \
   "/.well-known/oauth-protected-resource/mcp/open%61i" \
   "/.well-known/oauth-protected-resource/%6dcp"; do
   echo "=== ${alias} ==="
-  curl --path-as-is -sS -D - "https://mcp.presscart.com${alias}" | awk 'NR <= 25'
+  curl --path-as-is -sS -D - "https://mcp.presscart.com${alias}"
   echo ""
 done
 
