@@ -8,9 +8,10 @@ import {
   type ServerOptions,
 } from '../utils/tool-context.js';
 import {
-  buildCampaignArticlePageUrl,
   getArticleLiveUrl,
   omitInternalArticleUrls,
+  redactGoogleDocUrlsInValue,
+  safeBuildCampaignArticlePageUrl,
 } from '../utils/article-urls.js';
 import { formatServerError } from '../utils/errors.js';
 import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
@@ -153,7 +154,7 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
         teamRoute(input.team_slug, `/campaigns/${input.campaign_id}`),
         payload
       );
-      return jsonResult(response);
+      return jsonResult(sanitizeSensitiveFields(response));
     }
   );
 
@@ -362,7 +363,9 @@ export function registerCampaignTools(server: McpServer, options: ServerOptions)
         teamRoute(input.team_slug, `/campaigns/${input.campaign_id}/order-items`),
         { order_item_ids: input.order_item_ids }
       );
-      return jsonResult(sanitizeSensitiveFields(response));
+      return jsonResult(
+        sanitizeSensitiveFields(redactGoogleDocUrlsInValue(omitInternalArticleUrls(response)))
+      );
     }
   );
 
@@ -870,7 +873,9 @@ function mapArticleQueueItems(
     return {
       article_id: article.id,
       ...(urlContext?.campaignId ? { campaign_id: urlContext.campaignId } : {}),
-      article_page_url: buildCampaignArticlePageUrlIfPossible(article, urlContext),
+      article_page_url: urlContext
+        ? safeBuildCampaignArticlePageUrl({ ...urlContext, articleId: article.id })
+        : null,
       live_url: getArticleLiveUrl(article as Record<string, unknown>),
       name: article.name,
       product_name: article.order_item?.name ?? null,
@@ -1009,27 +1014,11 @@ function withCampaignArticleUrls(
 ) {
   return {
     ...omitInternalArticleUrls(article as Record<string, unknown>),
-    article_page_url: buildCampaignArticlePageUrlIfPossible(article, urlContext),
+    article_page_url: urlContext
+      ? safeBuildCampaignArticlePageUrl({ ...urlContext, articleId: article.id })
+      : null,
     live_url: getArticleLiveUrl(article as Record<string, unknown>),
   };
-}
-
-function buildCampaignArticlePageUrlIfPossible(
-  article: CampaignArticleRecord,
-  urlContext?: CampaignArticleUrlContext
-) {
-  if (!article.id || !urlContext?.profileId) return null;
-
-  try {
-    return buildCampaignArticlePageUrl({
-      teamSlug: urlContext.teamSlug,
-      profileId: urlContext.profileId,
-      campaignId: urlContext.campaignId,
-      articleId: article.id,
-    });
-  } catch {
-    return null;
-  }
 }
 
 function isString(value: string | null | undefined): value is string {

@@ -42,6 +42,7 @@ export const getUserOutputSchema = z
 export const addOrderItemsToCampaignOutputSchema = z
   .object({
     campaign_id: z.string().uuid(),
+    campaign_ids: z.array(z.string().uuid()).min(1).optional(),
     message: z.string().optional(),
     next_step: z.string().optional(),
     article_queue_available: z.boolean().optional(),

@@ -1,4 +1,5 @@
 import { env } from '../env.js';
+import { isPlainObject } from './is-record.js';
 import { encodePathSegment } from './url-segments.js';
 
 const OMITTED_ARTICLE_URL_FIELDS = new Set([
@@ -14,9 +15,8 @@ const HTTP_URL_PREFIX_PATTERN = /^https?:\/\//i;
 const SAFE_UNRESERVED_SEGMENT = /^[A-Za-z0-9_~-]+$/;
 const GOOGLE_DOC_URL_LIKE_PATTERN = /^(?:https?:\/\/|\/\/|docs\.google\.com(?:\/|\?|#|$))/i;
 const GOOGLE_DOC_URL_INLINE_PATTERN =
-  /(?:https?:\/\/|\/\/)?(?:[a-z0-9-]+\.)*docs\.google\.com\.?(?::\d+)?(?:[/?#][^\s"'<>)]*)?/gi;
-const GOOGLE_DOC_URL_CONTAINS_PATTERN =
-  /(?:https?:\/\/|\/\/)?(?:[a-z0-9-]+\.)*docs\.google\.com\.?(?::\d+)?(?:[/?#][^\s"'<>)]*)?/i;
+  /(?:(?:https?:\/\/|\/\/)|(?<![a-z0-9.-]))(?:[a-z0-9-]+\.)*docs\.google\.com\.?(?::\d+)?(?:[/?#\\][^\s"'<>)]*)?/gi;
+const GOOGLE_DOC_URL_CONTAINS_PATTERN = new RegExp(GOOGLE_DOC_URL_INLINE_PATTERN.source, 'i');
 
 type CachedAppUrl = {
   envAppUrl: string | undefined;
@@ -152,6 +152,38 @@ export function buildCampaignArticlePageUrl(params: {
   return built.toString();
 }
 
+export function safeBuildPublisherArticlePageUrl(
+  articleId: string | null | undefined
+): string | null {
+  if (!articleId) return null;
+  try {
+    return buildPublisherArticlePageUrl(articleId);
+  } catch {
+    return null;
+  }
+}
+
+export function safeBuildCampaignArticlePageUrl(params: {
+  teamSlug: string | null | undefined;
+  profileId?: string | null;
+  campaignId: string | null | undefined;
+  articleId?: string | null;
+}): string | null {
+  if (!params.teamSlug || !params.profileId || !params.campaignId || !params.articleId) {
+    return null;
+  }
+  try {
+    return buildCampaignArticlePageUrl({
+      teamSlug: params.teamSlug,
+      profileId: params.profileId,
+      campaignId: params.campaignId,
+      articleId: params.articleId,
+    });
+  } catch {
+    return null;
+  }
+}
+
 export function parseSafeHttpUrl(value: unknown): string | null {
   if (typeof value !== 'string' || CONTROL_CHAR_PATTERN.test(value)) return null;
 
@@ -179,44 +211,89 @@ function isOmittedArticleUrlKey(key: string): boolean {
   return lower.replace(/[^a-z0-9]/g, '').includes('googledocurl');
 }
 
+export type PlainValueWalkOptions = {
+  shouldSkipKey?: (key: string) => boolean;
+  transformString?: (value: string) => string;
+  postprocessRecord?: (record: Record<string, unknown>) => Record<string, unknown> | void;
+};
+
+export function walkPlainValue(value: unknown, options: PlainValueWalkOptions = {}): unknown {
+  const seen = new WeakSet<object>();
+
+  function walk(current: unknown): unknown {
+    if (typeof current === 'string') {
+      return options.transformString ? options.transformString(current) : current;
+    }
+    if (typeof current !== 'object' || current === null) return current;
+
+    if (Array.isArray(current)) {
+      if (seen.has(current)) return undefined;
+      seen.add(current);
+      try {
+        return current.map(item => walk(item));
+      } finally {
+        seen.delete(current);
+      }
+    }
+
+    if (!isPlainObject(current)) return current;
+    if (seen.has(current)) return undefined;
+
+    seen.add(current);
+    try {
+      const result: Record<string, unknown> = {};
+      for (const key in current) {
+        if (!Object.hasOwn(current, key)) continue;
+        if (key === '__proto__' || options.shouldSkipKey?.(key)) continue;
+        result[key] = walk(current[key]);
+      }
+      return options.postprocessRecord ? (options.postprocessRecord(result) ?? result) : result;
+    } finally {
+      seen.delete(current);
+    }
+  }
+
+  return walk(value);
+}
+
 export function containsGoogleDocUrl(value: string): boolean {
+  if (!value.toLowerCase().includes('docs.google.com')) return false;
   return GOOGLE_DOC_URL_CONTAINS_PATTERN.test(value);
 }
 
 export function redactGoogleDocUrls(value: string): string {
+  if (!value.toLowerCase().includes('docs.google.com')) return value;
   return value.replace(GOOGLE_DOC_URL_INLINE_PATTERN, '[redacted]');
 }
 
-export function redactGoogleDocUrlsInValue(value: unknown, seen = new WeakSet<object>()): unknown {
-  if (typeof value === 'string') return redactGoogleDocUrls(value);
-  if (typeof value !== 'object' || value === null) return value;
+export function redactGoogleDocUrlsInValue(value: unknown): unknown {
+  return walkPlainValue(value, { transformString: redactGoogleDocUrls });
+}
 
-  if (Array.isArray(value)) {
-    if (seen.has(value)) return undefined;
-    seen.add(value);
-    const cleaned = value.map(item => redactGoogleDocUrlsInValue(item, seen));
-    seen.delete(value);
-    return cleaned;
+function tryDecodePercentEncoded(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value.replace(/(?:%[0-9a-fA-F]{2})+/g, match => {
+      try {
+        return decodeURIComponent(match);
+      } catch {
+        return match;
+      }
+    });
   }
+}
 
-  const proto: unknown = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    return value;
+function hasEmbeddedGoogleDocUrl(url: string): boolean {
+  if (containsGoogleDocUrl(url)) return true;
+  let current = url;
+  for (let pass = 0; pass < 3 && current.includes('%'); pass += 1) {
+    const decoded = tryDecodePercentEncoded(current);
+    if (decoded === current) break;
+    if (containsGoogleDocUrl(decoded)) return true;
+    current = decoded;
   }
-
-  if (seen.has(value)) return undefined;
-  seen.add(value);
-
-  const record = value as Record<string, unknown>;
-  const result: Record<string, unknown> = {};
-  for (const key in record) {
-    if (!Object.hasOwn(record, key)) continue;
-    if (key === '__proto__') continue;
-    result[key] = redactGoogleDocUrlsInValue(record[key], seen);
-  }
-
-  seen.delete(value);
-  return result;
+  return false;
 }
 
 export function getArticleLiveUrl(article: Record<string, unknown>) {
@@ -225,45 +302,20 @@ export function getArticleLiveUrl(article: Record<string, unknown>) {
 
   try {
     const parsed = new URL(safeUrl);
-    if (isGoogleDocsHostname(parsed.hostname)) return null;
+    if (
+      isGoogleDocsHostname(parsed.hostname) ||
+      hasEmbeddedGoogleDocUrl(safeUrl) ||
+      (parsed.href !== safeUrl && hasEmbeddedGoogleDocUrl(parsed.href))
+    ) {
+      return null;
+    }
     return safeUrl;
   } catch {
     return null;
   }
 }
 
-function omitInternalArticleUrlsValue(value: unknown, seen: WeakSet<object>): unknown {
-  if (typeof value !== 'object' || value === null) return value;
-
-  if (Array.isArray(value)) {
-    if (seen.has(value)) return undefined;
-    seen.add(value);
-    const cleaned = value.map(item => omitInternalArticleUrlsValue(item, seen));
-    seen.delete(value);
-    return cleaned;
-  }
-
-  const proto: unknown = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    return value;
-  }
-
-  if (seen.has(value)) return undefined;
-  return omitInternalArticleUrlsRecord(value as Record<string, unknown>, seen);
-}
-
-function omitInternalArticleUrlsRecord(
-  record: Record<string, unknown>,
-  seen: WeakSet<object>
-): Record<string, unknown> {
-  seen.add(record);
-  const result: Record<string, unknown> = {};
-  for (const key in record) {
-    if (!Object.hasOwn(record, key)) continue;
-    if (key === '__proto__' || isOmittedArticleUrlKey(key)) continue;
-    result[key] = omitInternalArticleUrlsValue(record[key], seen);
-  }
-
+function postprocessArticleRecord(result: Record<string, unknown>): Record<string, unknown> {
   if (Object.hasOwn(result, 'live_url') && typeof result.live_url === 'string') {
     result.live_url = getArticleLiveUrl(result);
   }
@@ -289,12 +341,16 @@ function omitInternalArticleUrlsRecord(
     result.live_article_check = redactGoogleDocUrlsInValue(result.live_article_check);
   }
 
-  seen.delete(record);
   return result;
 }
 
-export function omitInternalArticleUrls(article: Record<string, unknown>) {
-  return omitInternalArticleUrlsRecord(article, new WeakSet<object>());
+export function omitInternalArticleUrls(article: Record<string, unknown>): Record<string, unknown>;
+export function omitInternalArticleUrls(value: unknown): unknown;
+export function omitInternalArticleUrls(value: unknown): unknown {
+  return walkPlainValue(value, {
+    shouldSkipKey: isOmittedArticleUrlKey,
+    postprocessRecord: postprocessArticleRecord,
+  });
 }
 
 export function getPresscartAppUrl() {

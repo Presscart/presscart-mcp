@@ -8,11 +8,12 @@ import {
   type ServerOptions,
 } from '../utils/tool-context.js';
 import {
-  buildCampaignArticlePageUrl,
-  buildPublisherArticlePageUrl,
   getArticleLiveUrl,
   omitInternalArticleUrls,
   redactGoogleDocUrlsInValue,
+  safeBuildCampaignArticlePageUrl,
+  safeBuildPublisherArticlePageUrl,
+  walkPlainValue,
 } from '../utils/article-urls.js';
 import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
 import { assertGoogleDocUrl } from '../utils/file-upload.js';
@@ -170,7 +171,7 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
       const response = await api.get(
         teamRoute(input.team_slug, `/articles/${input.article_id}/order-line-items`)
       );
-      return jsonResult(sanitizeSensitiveFields(normalizePriceFields(response)));
+      return jsonResult(sanitizeArticleValue(normalizePriceFields(response)));
     }
   );
 
@@ -379,32 +380,18 @@ function buildArticleFileBody(input: ArticleFileInput) {
   };
 }
 
-function safeBuildPublisherArticlePageUrl(articleId: string): string | null {
-  try {
-    return buildPublisherArticlePageUrl(articleId);
-  } catch {
-    return null;
-  }
-}
-
-function safeBuildCampaignArticlePageUrl(params: {
-  teamSlug: string;
-  profileId: string;
-  campaignId: string;
-  articleId: string;
-}): string | null {
-  try {
-    return buildCampaignArticlePageUrl(params);
-  } catch {
-    return null;
-  }
-}
-
-const DISALLOWED_ARTICLE_FILE_FIELDS = new Set([
+const DISALLOWED_ARTICLE_FILE_KEYS = new Set([
   'brief_file',
+  'draft_file',
+  'staged_brief_file',
+  'staged_draft_file',
   'files',
   'file_attachments',
 ]);
+
+const DISALLOWED_ARTICLE_FILE_COMPACT_KEYS = new Set(
+  [...DISALLOWED_ARTICLE_FILE_KEYS].map(key => key.replace(/[^a-z0-9]/g, ''))
+);
 
 const PUBLISHER_ARTICLE_ALLOWED_FIELDS = new Set([
   'id',
@@ -452,7 +439,6 @@ const LIVE_ARTICLE_CHECK_ALLOWED_FIELDS = new Set([
   'article_id',
   'audience',
   'status',
-  'live_url',
   'content_source',
   'started_at',
   'completed_at',
@@ -489,29 +475,19 @@ function readTeamIsPublisher(team: unknown): boolean | null {
   return typeof team.is_publisher === 'boolean' ? team.is_publisher : null;
 }
 
-function hasPublisherLiveCheckAudience(record: Record<string, unknown>): boolean {
+function hasLiveCheckAudience(
+  record: Record<string, unknown>,
+  audience: 'publisher' | 'client'
+): boolean {
   const liveCheck = record.live_article_check;
   if (!isRecord(liveCheck)) return false;
-  if (liveCheck.audience === 'publisher') return true;
+  if (liveCheck.audience === audience) return true;
   const audienceMessages = liveCheck.audience_messages;
   return (
     isRecord(audienceMessages) &&
-    Object.hasOwn(audienceMessages, 'publisher') &&
-    audienceMessages.publisher !== undefined &&
-    audienceMessages.publisher !== null
-  );
-}
-
-function hasClientLiveCheckAudience(record: Record<string, unknown>): boolean {
-  const liveCheck = record.live_article_check;
-  if (!isRecord(liveCheck)) return false;
-  if (liveCheck.audience === 'client') return true;
-  const audienceMessages = liveCheck.audience_messages;
-  return (
-    isRecord(audienceMessages) &&
-    Object.hasOwn(audienceMessages, 'client') &&
-    audienceMessages.client !== undefined &&
-    audienceMessages.client !== null
+    Object.hasOwn(audienceMessages, audience) &&
+    audienceMessages[audience] !== undefined &&
+    audienceMessages[audience] !== null
   );
 }
 
@@ -519,7 +495,7 @@ function isPublisherArticleView(record: Record<string, unknown>): boolean {
   return (
     Object.hasOwn(record, 'publisher_payout') ||
     Object.hasOwn(record, 'publisher_payout_article_count') ||
-    hasPublisherLiveCheckAudience(record)
+    hasLiveCheckAudience(record, 'publisher')
   );
 }
 
@@ -538,7 +514,7 @@ async function resolveArticleAudience(
   if (isPublisherArticleView(record)) {
     return 'publisher';
   }
-  if (hasClientLiveCheckAudience(record)) {
+  if (hasLiveCheckAudience(record, 'client')) {
     return 'buyer';
   }
   if (teamIsPublisher === false) {
@@ -573,50 +549,17 @@ async function resolveArticleAudience(
 
 function isDisallowedArticleFileKey(key: string): boolean {
   const lower = key.toLowerCase();
-  if (DISALLOWED_ARTICLE_FILE_FIELDS.has(lower)) return true;
-  const compact = lower.replace(/[^a-z0-9]/g, '');
-  return compact === 'brieffile' || compact === 'files' || compact === 'fileattachments';
+  if (DISALLOWED_ARTICLE_FILE_KEYS.has(lower)) return true;
+  return DISALLOWED_ARTICLE_FILE_COMPACT_KEYS.has(lower.replace(/[^a-z0-9]/g, ''));
 }
 
-function stripArticleFileFields(value: unknown, seen = new WeakSet<object>()): unknown {
-  if (typeof value !== 'object' || value === null) return value;
-
-  if (Array.isArray(value)) {
-    if (seen.has(value)) return undefined;
-    seen.add(value);
-    const cleaned = value.map(item => stripArticleFileFields(item, seen));
-    seen.delete(value);
-    return cleaned;
-  }
-
-  const proto: unknown = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    return value;
-  }
-
-  if (seen.has(value)) return undefined;
-  seen.add(value);
-
-  const record = value as Record<string, unknown>;
-  const result: Record<string, unknown> = {};
-  for (const key in record) {
-    if (!Object.hasOwn(record, key)) continue;
-    if (key === '__proto__' || isDisallowedArticleFileKey(key)) continue;
-    result[key] = stripArticleFileFields(record[key], seen);
-  }
-
-  seen.delete(value);
-  return result;
+function stripArticleFileFields(value: unknown): unknown {
+  return walkPlainValue(value, { shouldSkipKey: isDisallowedArticleFileKey });
 }
 
 function sanitizeArticleValue(value: unknown): unknown {
-  const withoutInternalUrls = isRecord(value)
-    ? omitInternalArticleUrls(value)
-    : Array.isArray(value)
-      ? omitInternalArticleUrls({ items: value }).items
-      : value;
   return redactGoogleDocUrlsInValue(
-    sanitizeSensitiveFields(stripArticleFileFields(withoutInternalUrls))
+    sanitizeSensitiveFields(stripArticleFileFields(omitInternalArticleUrls(value)))
   );
 }
 
@@ -638,11 +581,6 @@ function sanitizeLiveArticleCheck(value: unknown): unknown {
   for (const key in value) {
     if (!Object.hasOwn(value, key)) continue;
     if (key === '__proto__' || !LIVE_ARTICLE_CHECK_ALLOWED_FIELDS.has(key)) continue;
-
-    if (key === 'live_url') {
-      projected.live_url = getArticleLiveUrl(value);
-      continue;
-    }
 
     if (key === 'issues') {
       const rawIssues = value.issues;

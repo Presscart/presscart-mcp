@@ -1175,7 +1175,7 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
     { numRuns: 100 },
   );
 
-  // getArticleLiveUrl (rejects hostile URLs and Google Docs hostnames)
+  // getArticleLiveUrl (rejects hostile URLs, Google Docs hostnames, and embedded/percent-encoded Google Docs URLs)
   const hostileUrlArb = fc.constantFrom(
     'javascript:alert(1)',
     'JAVASCRIPT:void(0)',
@@ -1189,6 +1189,9 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
     'https://docs.google.com/document/d/private/edit',
     'http://docs.google.com/document/d/private/edit',
     'https://sub.docs.google.com/document/d/private/edit',
+    'https://docs.google.com\\document\\d\\private',
+    'https://example.com/open?url=https://docs.google.com/document/d/private/edit',
+    'https://example.com/open?url=https%3A%2F%2Fdocs.google.com%2Fdocument%2Fd%2Fprivate%2Fedit',
     '   ',
     '',
     '/relative/path',
@@ -1204,6 +1207,13 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
         fc.constantFrom('http://', 'https://').chain(scheme =>
           SAFE_SEGMENT_ARB.map(seg => `${scheme}docs.google.com/document/d/${seg}/edit`),
         ),
+        SAFE_SEGMENT_ARB.map(
+          seg => `https://example.com/open?url=https://docs.google.com/document/d/${seg}/edit`,
+        ),
+        SAFE_SEGMENT_ARB.map(
+          seg =>
+            `https://example.com/open?url=${encodeURIComponent(`https://docs.google.com/document/d/${seg}/edit`)}`,
+        ),
         fc.integer(),
         fc.constant(null),
       ),
@@ -1217,6 +1227,14 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
           assert.equal(parsed.password, '');
           const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
           assert.equal(host === 'docs.google.com' || host.endsWith('.docs.google.com'), false);
+          assert.equal(result.toLowerCase().includes('docs.google.com'), false);
+          let decoded = result;
+          try {
+            decoded = decodeURIComponent(result);
+          } catch {
+            // ignore malformed percent sequences
+          }
+          assert.equal(decoded.toLowerCase().includes('docs.google.com'), false);
         }
       },
     ),
@@ -1229,6 +1247,9 @@ test('PBT [f2af904, 09a036a] article-urls.ts: strips internal doc keys and googl
     'https://example.com/\r\nx',
     'https://docs.google.com/document/d/abc/edit',
     'https://sub.docs.google.com/document/d/abc/edit',
+    'https://docs.google.com\\document\\d\\abc',
+    'https://example.com/open?url=https://docs.google.com/document/d/abc/edit',
+    'https://example.com/open?url=https%3A%2F%2Fdocs.google.com%2Fdocument%2Fd%2Fabc%2Fedit',
     '   ',
   ]) {
     assert.equal(getArticleLiveUrl({ live_url: hostile }), null);

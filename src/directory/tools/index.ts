@@ -1,9 +1,12 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
-import { PresscartApiError } from '../../api.js';
+import {
+  getSafeErrorCode,
+  IDEMPOTENCY_KEY_IN_FLIGHT_CODE,
+  PresscartApiError,
+} from '../../api.js';
 import { formatServerError } from '../../utils/errors.js';
-import { isRecord } from '../../utils/is-record.js';
 import type { ServerOptions } from '../../utils/tool-context.js';
 import { DIRECTORY_PROFILES, type DirectoryProfile, type DirectoryToolName } from '../policy.js';
 import { getTeamTool, getUserTool, listProfilesTool, listTeamsTool } from './account.js';
@@ -152,19 +155,10 @@ export function formatDirectoryToolError(error: unknown) {
 }
 
 function isWriteOnlyIdempotencyConflict(error: PresscartApiError): boolean {
-  const code = readApiErrorCode(error.body);
   return (
-    code === 'idempotency_key_in_flight' ||
-    error.message.includes('code idempotency_key_in_flight')
+    getSafeErrorCode(error.body) === IDEMPOTENCY_KEY_IN_FLIGHT_CODE ||
+    error.message.includes(`code ${IDEMPOTENCY_KEY_IN_FLIGHT_CODE}`)
   );
-}
-
-function readApiErrorCode(body: unknown): string | null {
-  if (!isRecord(body)) return null;
-  if (isRecord(body.error) && typeof body.error.code === 'string') {
-    return body.error.code;
-  }
-  return typeof body.code === 'string' ? body.code : null;
 }
 
 function directoryToolError(error: unknown): CallToolResult {

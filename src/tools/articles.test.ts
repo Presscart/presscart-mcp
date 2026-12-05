@@ -772,10 +772,22 @@ test('get_article fails closed with publisher allowlist and null article_page_ur
   );
 });
 
-test('get_article, list_publisher_articles, and rename_article sanitize nested live_article_check.live_url while preserving legitimate URLs', async () => {
-  const failedLiveCheck = {
+test('get_article, list_publisher_articles, and rename_article omit live_article_check.live_url on both failed and passed checks while preserving verified top-level live_url', async () => {
+  const failedGoogleDocCheck = {
     status: 'failed',
     live_url: 'https://docs.google.com/document/d/secret-doc-id/edit',
+    audience_messages: { publisher: 'Submitted link is not on the outlet domain.' },
+    issues: [
+      {
+        issue_type: 'published_url_outlet_mismatch',
+        severity: 'critical',
+        title: 'Wrong domain.',
+      },
+    ],
+  };
+  const failedSignedDraftCheck = {
+    status: 'failed',
+    live_url: 'https://d12345.cloudfront.net/drafts/private-draft.docx?Signature=signed-secret&Policy=abc',
     audience_messages: { publisher: 'Submitted link is not on the outlet domain.' },
     issues: [
       {
@@ -803,13 +815,13 @@ test('get_article, list_publisher_articles, and rename_article sanitize nested l
         id: article.article_id,
         name: 'Failed Live Check Story',
         live_url: null,
-        live_article_check: failedLiveCheck,
+        live_article_check: failedGoogleDocCheck,
       });
     },
     async () => {
       const result = await getToolRef.handler(article, extra);
       const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
-      assert.equal(liveCheck.live_url, null);
+      assert.equal('live_url' in liveCheck, false);
       assert.equal(liveCheck.status, 'failed');
       assert.deepEqual(liveCheck.issues, [
         {
@@ -818,10 +830,33 @@ test('get_article, list_publisher_articles, and rename_article sanitize nested l
           title: 'Wrong domain.',
         },
       ]);
+      assert.equal(JSON.stringify(result).includes('secret-doc-id'), false);
     }
   );
 
-  // get_article with legitimate live_article_check.live_url
+  // get_article with failed signed CloudFront/S3 draft URL in live_article_check.live_url
+  await withStubbedFetch(
+    call => {
+      if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+        return jsonResponse({ id: 'team-pub', slug: article.team_slug, is_publisher: true });
+      }
+      return jsonResponse({
+        id: article.article_id,
+        name: 'Failed Signed Draft Check Story',
+        live_url: null,
+        live_article_check: failedSignedDraftCheck,
+      });
+    },
+    async () => {
+      const result = await getToolRef.handler(article, extra);
+      const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
+      assert.equal('live_url' in liveCheck, false);
+      assert.equal(JSON.stringify(result).includes('cloudfront.net'), false);
+      assert.equal(JSON.stringify(result).includes('signed-secret'), false);
+    }
+  );
+
+  // get_article with passed check still omits live_article_check.live_url while keeping top-level live_url
   await withStubbedFetch(
     call => {
       if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
@@ -837,11 +872,12 @@ test('get_article, list_publisher_articles, and rename_article sanitize nested l
     async () => {
       const result = await getToolRef.handler(article, extra);
       const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
-      assert.equal(liveCheck.live_url, 'https://example.com/article');
+      assert.equal('live_url' in liveCheck, false);
+      assert.equal(result.structuredContent.live_url, 'https://example.com/article');
     }
   );
 
-  // list_publisher_articles with both failed Google Doc and legitimate live_article_check.live_url
+  // list_publisher_articles with both failed and passed live_article_check.live_url
   const listTool = getTool('list_publisher_articles');
   await withStubbedFetch(
     () =>
@@ -851,11 +887,12 @@ test('get_article, list_publisher_articles, and rename_article sanitize nested l
           {
             id: article.article_id,
             title: 'Failed Check Row',
-            live_article_check: failedLiveCheck,
+            live_article_check: failedSignedDraftCheck,
           },
           {
             id: '7b2f4eb8-46db-4ef2-9c44-46b94a7049c7',
             title: 'Passed Check Row',
+            live_url: 'https://example.com/article',
             live_article_check: passedLiveCheck,
           },
         ],
@@ -865,24 +902,27 @@ test('get_article, list_publisher_articles, and rename_article sanitize nested l
       const records = result.structuredContent.records as Array<Record<string, unknown>>;
       const failedRowCheck = records[0]?.live_article_check as Record<string, unknown>;
       const passedRowCheck = records[1]?.live_article_check as Record<string, unknown>;
-      assert.equal(failedRowCheck.live_url, null);
-      assert.equal(passedRowCheck.live_url, 'https://example.com/article');
+      assert.equal('live_url' in failedRowCheck, false);
+      assert.equal('live_url' in passedRowCheck, false);
+      assert.equal(records[1]?.live_url, 'https://example.com/article');
+      assert.equal(JSON.stringify(result).includes('signed-secret'), false);
     }
   );
 
-  // rename_article with failed Google Doc live_article_check.live_url and legitimate live_article_check.live_url
+  // rename_article omits live_article_check.live_url on both failed and passed checks
   const renameTool = getTool('rename_article');
   await withStubbedFetch(
     () =>
       jsonResponse({
         id: article.article_id,
         name: 'Renamed Failed Check',
-        live_article_check: failedLiveCheck,
+        live_article_check: failedSignedDraftCheck,
       }),
     async () => {
       const result = await renameTool.handler({ ...article, name: 'Renamed Failed Check' }, extra);
       const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
-      assert.equal(liveCheck.live_url, null);
+      assert.equal('live_url' in liveCheck, false);
+      assert.equal(JSON.stringify(result).includes('signed-secret'), false);
     }
   );
 
@@ -891,12 +931,14 @@ test('get_article, list_publisher_articles, and rename_article sanitize nested l
       jsonResponse({
         id: article.article_id,
         name: 'Renamed Passed Check',
+        live_url: 'https://example.com/article',
         live_article_check: passedLiveCheck,
       }),
     async () => {
       const result = await renameTool.handler({ ...article, name: 'Renamed Passed Check' }, extra);
       const liveCheck = result.structuredContent.live_article_check as Record<string, unknown>;
-      assert.equal(liveCheck.live_url, 'https://example.com/article');
+      assert.equal('live_url' in liveCheck, false);
+      assert.equal(result.structuredContent.live_url, 'https://example.com/article');
     }
   );
 });
@@ -943,7 +985,7 @@ test('get_article, list_publisher_articles, and rename_article project live_arti
     assert.equal(serialized.includes('secret-doc'), false, `${label}: must not leak secret-doc`);
     assert.equal(liveCheck.id, 'check-1', label);
     assert.equal(liveCheck.status, 'failed', label);
-    assert.equal(liveCheck.live_url, null, label);
+    assert.equal('live_url' in liveCheck, false, `${label}: live_article_check.live_url must be dropped`);
     assert.equal(liveCheck.content_source, 'http', label);
     assert.equal(liveCheck.started_at, '2026-01-01T00:00:00.000Z', label);
     assert.equal(liveCheck.completed_at, '2026-01-01T00:01:00.000Z', label);
@@ -1464,7 +1506,46 @@ test('list_publisher_articles and rename_article strip nested doc URLs, brief_fi
   );
 });
 
-test('get_article_order_line_items fetches order line items, normalizes prices, and strips sensitive fields', async () => {
+test('get_article nullifies query-wrapped and percent-encoded Google Docs live_url and strips nested draft/staged file keys', async () => {
+  const getToolRef = getTool('get_article');
+  for (const wrappedUrl of [
+    'https://example.com/open?url=https://docs.google.com/document/d/secret-doc/edit',
+    'https://example.com/open?url=https%3A%2F%2Fdocs.google.com%2Fdocument%2Fd%2Fsecret-doc%2Fedit',
+  ]) {
+    await withStubbedFetch(
+      call => {
+        if (call.url.pathname === `/teams/slug/${article.team_slug}`) {
+          return jsonResponse({ id: 'team-buyer', slug: article.team_slug, is_publisher: false });
+        }
+        return jsonResponse({
+          id: article.article_id,
+          name: 'Wrapped Live URL Story',
+          campaign_id: CAMPAIGN_ID,
+          profile_id: PROFILE_ID,
+          live_url: wrappedUrl,
+          order_item: {
+            id: 'oi-nested',
+            draft_file: { id: 'df-1', file_url: 'https://files.example/draft.docx' },
+            staged_brief_file: { id: 'sbf-1', file_url: 'https://files.example/staged-brief.pdf' },
+            staged_draft_file: { id: 'sdf-1', file_url: 'https://files.example/staged-draft.docx' },
+            draftFile: { id: 'df-2' },
+            stagedBriefFile: { id: 'sbf-2' },
+            stagedDraftFile: { id: 'sdf-2' },
+          },
+        });
+      },
+      async () => {
+        const result = await getToolRef.handler(article, extra);
+        const data = result.structuredContent;
+        assert.equal(data.live_url, null, `should reject wrapped live_url: ${wrappedUrl}`);
+        assert.deepEqual(data.order_item, { id: 'oi-nested' });
+        assert.equal(JSON.stringify(result).includes('secret-doc'), false);
+      }
+    );
+  }
+});
+
+test('get_article_order_line_items fetches order line items, normalizes prices, and strips sensitive, file, and Google Docs fields', async () => {
   const tool = getTool('get_article_order_line_items');
   assert.equal(tool.config.annotations.readOnlyHint, true);
 
@@ -1481,6 +1562,12 @@ test('get_article_order_line_items fetches order line items, normalizes prices, 
           linked_order_line_item_id: null,
           prices: [{ unit_amount: 1500, currency: 'usd', pricing_tier: 'basic' }],
           stripe_price_id: 'price_secret',
+          draft_google_doc_url: docUrl,
+          staged_draft_google_doc_url: docUrl,
+          draft_file: { id: 'df-1', file_url: 'https://files.example/draft.docx' },
+          staged_brief_file: { id: 'sbf-1', file_url: 'https://files.example/staged-brief.pdf' },
+          staged_draft_file: { id: 'sdf-1', file_url: 'https://files.example/staged-draft.docx' },
+          notes: `Draft is at ${docUrl}`,
         },
         add_on_order_line_item: {
           id: '66666666-6666-4666-8666-666666666666',
@@ -1491,6 +1578,8 @@ test('get_article_order_line_items fetches order line items, normalizes prices, 
           is_add_on: true,
           linked_order_line_item_id: '33333333-3333-4333-8333-333333333333',
           customer_email: 'buyer@example.com',
+          brief_google_doc_url: docUrl,
+          brief_file: { id: 'bf-1', file_url: 'https://files.example/brief.pdf' },
         },
       }),
     async calls => {
@@ -1505,7 +1594,16 @@ test('get_article_order_line_items fetches order line items, normalizes prices, 
       const lineItem = result.structuredContent.article_order_line_item as Record<string, unknown>;
       const addOnItem = result.structuredContent.add_on_order_line_item as Record<string, unknown>;
       assert.equal('stripe_price_id' in lineItem, false);
+      assert.equal('draft_google_doc_url' in lineItem, false);
+      assert.equal('staged_draft_google_doc_url' in lineItem, false);
+      assert.equal('draft_file' in lineItem, false);
+      assert.equal('staged_brief_file' in lineItem, false);
+      assert.equal('staged_draft_file' in lineItem, false);
+      assert.equal(lineItem.notes, 'Draft is at [redacted]');
       assert.equal('customer_email' in addOnItem, false);
+      assert.equal('brief_google_doc_url' in addOnItem, false);
+      assert.equal('brief_file' in addOnItem, false);
+      assert.equal(JSON.stringify(result).includes('docs.google.com'), false);
       assert.deepEqual(lineItem.default_price, {
         price: 1500,
         display_price: '$1,500.00',

@@ -6,6 +6,7 @@ type QueryValue = string | number | boolean | undefined | null;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 
 export const IDEMPOTENCY_KEY_PATTERN = /^[\x21-\x7e]{1,255}$/;
+export const IDEMPOTENCY_KEY_IN_FLIGHT_CODE = 'idempotency_key_in_flight';
 
 export type PresscartRequestOptions = {
   headers?: Record<string, string | undefined>;
@@ -317,7 +318,7 @@ function getClientErrorReason(status: number, body: unknown): string {
       if (creditMeta) parts.push(creditMeta);
     }
   } else if (status === 409) {
-    if (code === 'idempotency_key_in_flight') {
+    if (code === IDEMPOTENCY_KEY_IN_FLIGHT_CODE) {
       parts.push(`code ${code}`);
       parts.push(
         'A request with this Idempotency-Key is already in progress. Wait briefly and retry with the same key.'
@@ -375,7 +376,7 @@ function getSafeErrorMessage(body: unknown): string | null {
   return trimmed;
 }
 
-function getSafeErrorCode(body: unknown): string | null {
+export function getSafeErrorCode(body: unknown): string | null {
   const code = readErrorField(body, 'code');
   return typeof code === 'string' && ERROR_CODE_PATTERN.test(code) ? code : null;
 }

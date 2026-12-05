@@ -7,10 +7,15 @@ delete process.env.PRESSCART_APP_URL;
 const {
   buildCampaignArticlePageUrl,
   buildPublisherArticlePageUrl,
+  containsGoogleDocUrl,
   CONTROL_CHAR_PATTERN,
   getArticleLiveUrl,
   omitInternalArticleUrls,
   parseSafeHttpUrl,
+  redactGoogleDocUrls,
+  safeBuildCampaignArticlePageUrl,
+  safeBuildPublisherArticlePageUrl,
+  walkPlainValue,
 } = await import('./article-urls.js');
 const { jsonResult } = await import('./tool-result.js');
 
@@ -122,6 +127,14 @@ test('parseSafeHttpUrl and getArticleLiveUrl return only clean http(s) URLs with
     'https://DOCS.GOOGLE.COM/document/d/abc/edit',
     'https://sub.docs.google.com/document/d/abc/edit',
     'https://docs.google.com./document/d/abc/edit',
+    'https://docs.google.com\\document\\d\\secret',
+    'https://example.com/open?url=https://docs.google.com/document/d/abc/edit',
+    'https://example.com/open?url=docs.google.com/document/d/abc/edit',
+    'https://example.com/open?url=https%3A%2F%2Fdocs.google.com%2Fdocument%2Fd%2Fabc%2Fedit',
+    'https://example.com/open?url=https%3A%2F%2F%64ocs.google.com%2Fdocument%2Fd%2Fabc%2Fedit',
+    'https://example.com/open?url=https%253A%252F%252Fdocs.google.com%252Fdocument%252Fd%252Fabc%252Fedit',
+    'https://example.com/open?pct=100%&url=https%3A%2F%2Fdocs.google.com%2Fdocument%2Fd%2Fabc',
+    'https://example.com/redirect/docs.google.com/document/d/abc/edit',
   ]) {
     assert.equal(
       getArticleLiveUrl({ live_url: googleDocLiveUrl }),
@@ -129,6 +142,16 @@ test('parseSafeHttpUrl and getArticleLiveUrl return only clean http(s) URLs with
       `getArticleLiveUrl should reject Google Docs URL ${googleDocLiveUrl}`
     );
   }
+
+  // Legitimate URLs mentioning unrelated subdomains or words still pass
+  assert.equal(
+    getArticleLiveUrl({ live_url: 'https://example.com/article-about-google-docs?pct=100%' }),
+    'https://example.com/article-about-google-docs?pct=100%'
+  );
+  assert.equal(
+    getArticleLiveUrl({ live_url: 'https://notdocs.google.com/story' }),
+    'https://notdocs.google.com/story'
+  );
 });
 
 test('omitInternalArticleUrls strips internal doc keys and google_doc document_name recursively with cycle and __proto__ safety', () => {
@@ -345,6 +368,87 @@ test('omitInternalArticleUrls scrubs Google Docs URLs from original_text and liv
   // Non-Google-Docs original_text is preserved
   const preserved = omitInternalArticleUrls({ original_text: 'Ascend Agency' });
   assert.equal(preserved.original_text, 'Ascend Agency');
+});
+
+test('containsGoogleDocUrl and redactGoogleDocUrls handle backslash variants and stay linear-time on 60 KB ReDoS payloads', () => {
+  for (const variant of [
+    'https://docs.google.com\\document\\d\\secret',
+    'docs.google.com\\document\\d\\secret',
+    '//sub.docs.google.com\\document\\d\\secret',
+    'https://example.com/open?url=https://docs.google.com/document/d/abc/edit',
+  ]) {
+    assert.equal(containsGoogleDocUrl(variant), true, `should detect ${variant}`);
+    const redacted = redactGoogleDocUrls(`See ${variant} now`);
+    assert.equal(redacted.includes('docs.google.com'), false, `should redact ${variant}`);
+    assert.equal(redacted.includes('secret'), false, `should redact path of ${variant}`);
+  }
+
+  assert.equal(
+    redactGoogleDocUrls('See https://docs.google.com\\document\\d\\secret here'),
+    'See [redacted] here'
+  );
+
+  // 60 KB pathological non-matching input ("a." repeated 30,000 times) and matching-suffix variant
+  const redosNonMatching = 'a.'.repeat(30_000);
+  const redosWithDocsSuffix = `${'a.'.repeat(30_000)} https://docs.google.com/document/d/secret/edit`;
+  const redosWithFalseHostSuffix = `${'a.'.repeat(30_000)}notdocs.google.com/document/d/public`;
+
+  const start = performance.now();
+  assert.equal(containsGoogleDocUrl(redosNonMatching), false);
+  assert.equal(redactGoogleDocUrls(redosNonMatching), redosNonMatching);
+  assert.equal(containsGoogleDocUrl(redosWithDocsSuffix), true);
+  assert.equal(redactGoogleDocUrls(redosWithDocsSuffix), `${'a.'.repeat(30_000)} [redacted]`);
+  assert.equal(containsGoogleDocUrl(redosWithFalseHostSuffix), false);
+  assert.equal(redactGoogleDocUrls(redosWithFalseHostSuffix), redosWithFalseHostSuffix);
+  const elapsedMs = performance.now() - start;
+
+  assert.ok(elapsedMs < 100, `Expected linear-time execution (<100ms), got ${elapsedMs.toFixed(2)}ms`);
+});
+
+test('safeBuildPublisherArticlePageUrl, safeBuildCampaignArticlePageUrl, and walkPlainValue behave safely', () => {
+  assert.equal(
+    safeBuildPublisherArticlePageUrl('article-1'),
+    'https://app.presscart.test/publisher/articles/article-1'
+  );
+  assert.equal(safeBuildPublisherArticlePageUrl('..'), null);
+  assert.equal(safeBuildPublisherArticlePageUrl(''), null);
+  assert.equal(safeBuildPublisherArticlePageUrl(null), null);
+
+  assert.equal(
+    safeBuildCampaignArticlePageUrl({
+      teamSlug: 'acme',
+      profileId: 'p1',
+      campaignId: 'c1',
+      articleId: 'a1',
+    }),
+    'https://app.presscart.test/acme/profiles/p1/campaigns/c1/articles/a1'
+  );
+  assert.equal(
+    safeBuildCampaignArticlePageUrl({
+      teamSlug: 'acme',
+      profileId: undefined,
+      campaignId: 'c1',
+      articleId: 'a1',
+    }),
+    null
+  );
+  assert.equal(
+    safeBuildCampaignArticlePageUrl({
+      teamSlug: '..',
+      profileId: 'p1',
+      campaignId: 'c1',
+      articleId: 'a1',
+    }),
+    null
+  );
+
+  const cyclic: Record<string, unknown> = { keep: 'hi', drop: 'secret' };
+  cyclic.self = cyclic;
+  const walked = walkPlainValue(cyclic, {
+    shouldSkipKey: key => key === 'drop',
+    transformString: value => value.toUpperCase(),
+  }) as Record<string, unknown>;
+  assert.deepEqual(walked, { keep: 'HI', self: undefined });
 });
 
 test('jsonResult produces compact JSON text while preserving structuredContent', () => {

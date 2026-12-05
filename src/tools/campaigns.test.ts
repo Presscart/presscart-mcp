@@ -583,11 +583,17 @@ test('add_order_items_to_campaign prefers order.profile_id for article_page_url 
   }
 });
 
-test('update_campaign keeps backwards-compatible name-only update', async () => {
+test('update_campaign keeps backwards-compatible name-only update and strips sensitive response fields', async () => {
   const { result, calls } = await callTool(
     'update_campaign',
     { team_slug: TEAM_SLUG, campaign_id: CAMPAIGN_ID, name: '  Renamed Launch  ' },
-    () => jsonResponse({ id: CAMPAIGN_ID, name: 'Renamed Launch' })
+    () =>
+      jsonResponse({
+        id: CAMPAIGN_ID,
+        name: 'Renamed Launch',
+        stripe_customer_id: 'cus_secret',
+        contact_email: 'hidden@example.com',
+      })
   );
 
   assert.notEqual(result.isError, true);
@@ -595,6 +601,9 @@ test('update_campaign keeps backwards-compatible name-only update', async () => 
   assert.equal(calls[0]?.method, 'PUT');
   assert.equal(calls[0]?.url.pathname, `/teams/${TEAM_SLUG}/campaigns/${CAMPAIGN_ID}`);
   assert.deepEqual(getJsonBody(calls[0]), { name: 'Renamed Launch' });
+  assert.equal(result.structuredContent?.name, 'Renamed Launch');
+  assert.equal('stripe_customer_id' in (result.structuredContent ?? {}), false);
+  assert.equal('contact_email' in (result.structuredContent ?? {}), false);
 });
 
 test('update_campaign sends all 8 editable fields and preserves explicit nulls while omitting undefined fields', async () => {
@@ -891,7 +900,8 @@ test('add_order_items_to_campaign rejects order_item_ids not in the fetched orde
   }
 });
 
-test('assign_order_items_to_campaign posts unique order_item_ids and strips sensitive response fields', async () => {
+test('assign_order_items_to_campaign posts unique order_item_ids and strips sensitive and internal Google Docs fields', async () => {
+  const docUrl = 'https://docs.google.com/document/d/secret-doc/edit';
   const { result, calls } = await callTool(
     'assign_order_items_to_campaign',
     {
@@ -907,6 +917,13 @@ test('assign_order_items_to_campaign posts unique order_item_ids and strips sens
               id: '55555555-5555-4555-8555-555555555555',
               order_item_id: BASE_ITEM,
               contact_email: 'hidden@example.com',
+              brief_google_doc_url: docUrl,
+              draft_google_doc_url: docUrl,
+              staged_brief_google_doc_url: docUrl,
+              staged_draft_google_doc_url: docUrl,
+              google_doc_url: docUrl,
+              description: `Draft notes at ${docUrl} and https://docs.google.com\\document\\d\\secret-2`,
+              live_url: `https://example.com/open?url=${encodeURIComponent(docUrl)}`,
             },
           },
         ],
@@ -921,8 +938,18 @@ test('assign_order_items_to_campaign posts unique order_item_ids and strips sens
   assert.deepEqual(getJsonBody(calls[0]), { order_item_ids: [BASE_ITEM, BASE_ITEM_2] });
   assert.equal('stripe_customer_id' in (result.structuredContent ?? {}), false);
   const records = result.structuredContent?.records as Array<{ createdArticle: Record<string, unknown> }>;
-  assert.equal(records[0]?.createdArticle.order_item_id, BASE_ITEM);
-  assert.equal('contact_email' in (records[0]?.createdArticle ?? {}), false);
+  const created = records[0]?.createdArticle ?? {};
+  assert.equal(created.order_item_id, BASE_ITEM);
+  assert.equal('contact_email' in created, false);
+  assert.equal('brief_google_doc_url' in created, false);
+  assert.equal('draft_google_doc_url' in created, false);
+  assert.equal('staged_brief_google_doc_url' in created, false);
+  assert.equal('staged_draft_google_doc_url' in created, false);
+  assert.equal('google_doc_url' in created, false);
+  assert.equal(created.description, 'Draft notes at [redacted] and [redacted]');
+  assert.equal(created.live_url, null);
+  assert.equal(JSON.stringify(result).includes('docs.google.com'), false);
+  assert.equal(JSON.stringify(result).includes('secret-doc'), false);
 });
 
 test('assign_order_items_to_campaign rejects empty and duplicate order_item_ids without calling the API', async () => {
@@ -1190,6 +1217,12 @@ test('add_order_items_to_campaign description states complete coverage and direc
     assert.match(props?.order_item_ids?.description ?? '', /assign_order_items_to_campaign/);
     assert.match(props?.groups?.description ?? '', /every unassigned base placement/i);
     assert.match(props?.groups?.description ?? '', /assign_order_items_to_campaign/);
+
+    const outputProps = (
+      tool.outputSchema as { properties?: Record<string, { type?: string; items?: { type?: string } }> } | undefined
+    )?.properties;
+    assert.equal(outputProps?.campaign_ids?.type, 'array');
+    assert.equal(outputProps?.campaign_ids?.items?.type, 'string');
   } finally {
     await close();
   }
