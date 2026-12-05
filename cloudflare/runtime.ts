@@ -8,6 +8,7 @@ import {
   type OAuthRateLimiterEndpoint,
 } from '../src/oauth-router.js';
 import { resolveRuntimeConfig, toHttpAppConfig } from '../src/runtime-config.js';
+import { wrapReadableStreamWithSettlement } from '../src/utils/http-body.js';
 
 export const WORKERS_OAUTH_RATE_LIMIT_PERIOD_SECONDS = 60;
 
@@ -219,42 +220,7 @@ function wrapSseResponseForRuntimeRelease(
   body: ReadableStream<Uint8Array>,
   onSettled: () => void,
 ): Response {
-  let cancelled = false;
-  const reader = body.getReader();
-  const wrappedBody = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        const { done, value } = await reader.read();
-        if (cancelled) {
-          onSettled();
-          return;
-        }
-        if (done) {
-          onSettled();
-          controller.close();
-          return;
-        }
-        if (value !== undefined) {
-          controller.enqueue(value);
-        }
-      } catch (error) {
-        onSettled();
-        if (!cancelled) {
-          controller.error(error);
-        }
-      }
-    },
-    async cancel(reason) {
-      cancelled = true;
-      try {
-        await reader.cancel(reason);
-      } catch {
-        // Ignore underlying stream cancellation errors; runtime still releases below.
-      } finally {
-        onSettled();
-      }
-    },
-  });
+  const wrappedBody = wrapReadableStreamWithSettlement(body, onSettled);
 
   return new Response(wrappedBody, {
     status: response.status,

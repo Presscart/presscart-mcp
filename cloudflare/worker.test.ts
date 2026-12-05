@@ -494,6 +494,7 @@ test('binds OAuth rate-limit bindings per Request via WeakMap without cross-requ
 
 function createCloseTrackingWorkerRuntime(
   decorateApp?: (inner: ReturnType<typeof createHttpApp>, id: number) => void,
+  onClose?: (id: number) => void,
 ) {
   const closedApps: number[] = [];
   let appIndex = 0;
@@ -508,6 +509,7 @@ function createCloseTrackingWorkerRuntime(
         ...inner,
         async close() {
           closedApps.push(id);
+          onClose?.(id);
           return originalClose();
         },
       };
@@ -911,3 +913,125 @@ test('closes replaced Worker runtime once via waitUntil when an active SSE strea
   assert.equal(ctx1.waitUntilPromises.length, 1);
   assert.deepEqual(closedApps, [1]);
 });
+
+for (const mode of ['body.cancel', 'reader.read-then-cancel'] as const) {
+  test(`waits for underlying SSE cancel cleanup to complete before closing replaced runtime (${mode})`, async () => {
+    const events: string[] = [];
+    let signalPullStarted!: () => void;
+    const pullStarted = new Promise<void>(resolve => {
+      signalPullStarted = resolve;
+    });
+    let signalCleanupStarted!: () => void;
+    const cleanupStarted = new Promise<void>(resolve => {
+      signalCleanupStarted = resolve;
+    });
+    let releaseGate!: () => void;
+    const gate = new Promise<void>(resolve => {
+      releaseGate = resolve;
+    });
+
+    try {
+      const { runtime, closedApps } = createCloseTrackingWorkerRuntime(
+        (inner, id) => {
+          if (id !== 1) return;
+          const originalAppFetch = inner.app.fetch.bind(inner.app);
+          inner.app.fetch = (async (request, env, executionCtx) => {
+            if (new URL(request.url).pathname === '/sse-gated-cancel') {
+              const body = new ReadableStream<Uint8Array>({
+                pull() {
+                  signalPullStarted();
+                },
+                async cancel() {
+                  events.push('cleanup started');
+                  signalCleanupStarted();
+                  await gate;
+                  events.push('cleanup completed');
+                },
+              });
+              return new Response(body, {
+                status: 200,
+                headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+              });
+            }
+            return originalAppFetch(request, env, executionCtx);
+          }) as typeof inner.app.fetch;
+        },
+        id => {
+          if (id === 1) {
+            events.push('runtime closed');
+          }
+        },
+      );
+
+      const envV1 = createBaseOAuthEnv({
+        MCP_OAUTH_ENABLED: 'false',
+        MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+      });
+      const envV2 = createBaseOAuthEnv({
+        MCP_OAUTH_ENABLED: 'false',
+        MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+        OPENAI_APPS_CHALLENGE_TOKEN: `challenge-sse-gated-cancel-${mode}`,
+      });
+
+      const ctx1 = createExecutionContext();
+      const old = await runtime.fetch(
+        new Request('https://mcp.presscart.com/sse-gated-cancel', {
+          headers: { host: 'mcp.presscart.com' },
+        }),
+        envV1,
+        ctx1.context,
+      );
+      assert.equal(old.status, 200);
+      assert.ok(old.body !== null, 'expected readable SSE body');
+
+      const ctx2 = createExecutionContext();
+      const resV2 = await runtime.fetch(
+        new Request('https://mcp.presscart.com/health', { headers: { host: 'mcp.presscart.com' } }),
+        envV2,
+        ctx2.context,
+      );
+      assert.equal(resV2.status, 200);
+      assert.deepEqual(await resV2.json(), { ok: true });
+      assert.deepEqual(events, []);
+      assert.deepEqual(closedApps, []);
+
+      let pendingRead: ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']> | undefined;
+      let cancellation: Promise<void>;
+      if (mode === 'reader.read-then-cancel') {
+        const reader = old.body.getReader();
+        pendingRead = reader.read();
+        await pullStarted;
+        cancellation = reader.cancel('client disconnected');
+      } else {
+        cancellation = old.body.cancel('client disconnected');
+      }
+
+      await cleanupStarted;
+      await Promise.resolve();
+      await new Promise<void>(resolve => setImmediate(resolve));
+
+      assert.deepEqual(
+        events,
+        ['cleanup started'],
+        'replaced runtime must NOT close before underlying SSE cancel cleanup completes',
+      );
+      assert.deepEqual(closedApps, []);
+      assert.equal(ctx1.waitUntilPromises.length, 0);
+
+      if (pendingRead !== undefined) {
+        assert.deepEqual(await pendingRead, { value: undefined, done: true });
+      }
+
+      releaseGate();
+      await cancellation;
+      await Promise.all([...ctx1.waitUntilPromises, ...ctx2.waitUntilPromises]);
+
+      assert.deepEqual(events, ['cleanup started', 'cleanup completed', 'runtime closed']);
+      assert.deepEqual(closedApps, [1]);
+      assert.equal(ctx2.waitUntilPromises.length, 0);
+      assert.equal(ctx1.waitUntilPromises.length, 1);
+    } finally {
+      releaseGate();
+    }
+  });
+}

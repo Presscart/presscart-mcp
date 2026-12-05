@@ -84,3 +84,62 @@ export function decodeStrictUtf8(bytes: Uint8Array): string {
     throw new HttpBodyError('invalid_utf8', 'Invalid UTF-8 body', { cause: error });
   }
 }
+
+/**
+ * Wraps a Web-Standard byte stream so `onSettled` runs at most once when the stream
+ * completes normally, errors, or finishes cancelling its underlying source.
+ *
+ * Cancellation sets `cancelled = true` synchronously so any in-flight `pull()` that
+ * resumes when `reader.cancel()` resolves pending reads leaves settlement to `cancel()`'s
+ * `finally` block, strictly after underlying cancellation cleanup finishes.
+ */
+export function wrapReadableStreamWithSettlement(
+  body: ReadableStream<Uint8Array>,
+  onSettled: () => void,
+): ReadableStream<Uint8Array> {
+  let settled = false;
+  let cancelled = false;
+  const settle = () => {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    onSettled();
+  };
+
+  const reader = body.getReader();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (cancelled) {
+          return;
+        }
+        if (done) {
+          settle();
+          controller.close();
+          return;
+        }
+        if (value !== undefined) {
+          controller.enqueue(value);
+        }
+      } catch (error) {
+        if (cancelled) {
+          return;
+        }
+        settle();
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      cancelled = true;
+      try {
+        await reader.cancel(reason);
+      } catch {
+        // Ignore underlying stream cancellation errors; settlement still runs in finally.
+      } finally {
+        settle();
+      }
+    },
+  });
+}

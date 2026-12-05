@@ -42,7 +42,12 @@ import { createSupabaseJwkSet, type SupabaseJwkSet } from './supabase-oauth.js';
 import { utf8ByteLength } from './utils/base64.js';
 import { pruneExpiredEntries, setBoundedTtlEntry } from './utils/bounded-cache.js';
 import { sha256Base64Url } from './utils/crypto.js';
-import { HttpBodyError, decodeStrictUtf8, readBoundedBytes } from './utils/http-body.js';
+import {
+  HttpBodyError,
+  decodeStrictUtf8,
+  readBoundedBytes,
+  wrapReadableStreamWithSettlement,
+} from './utils/http-body.js';
 import { isRecord } from './utils/is-record.js';
 import { formatHostForOrigin, isLoopbackHostname } from './utils/network.js';
 import type { RuntimeApiConfig } from './utils/tool-context.js';
@@ -673,40 +678,12 @@ function monitorSseCompletion(response: Response): {
     };
   }
 
-  let settled = false;
   let resolveDone = () => {};
   const streamDone = new Promise<void>(resolve => {
-    resolveDone = () => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    };
+    resolveDone = resolve;
   });
 
-  const reader = response.body.getReader();
-  const monitoredBody = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        const { done, value } = await reader.read();
-        if (done) {
-          resolveDone();
-          controller.close();
-          return;
-        }
-        if (value !== undefined) {
-          controller.enqueue(value);
-        }
-      } catch (error) {
-        resolveDone();
-        controller.error(error);
-      }
-    },
-    cancel(reason) {
-      resolveDone();
-      return reader.cancel(reason).catch(() => undefined);
-    },
-  });
+  const monitoredBody = wrapReadableStreamWithSettlement(response.body, resolveDone);
 
   return {
     wrappedResponse: new Response(monitoredBody, {
