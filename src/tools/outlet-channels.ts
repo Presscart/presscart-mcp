@@ -17,15 +17,16 @@ const channelTypeSchema = z
     'NEWSLETTER',
     'INSTAGRAM',
     'LINKEDIN',
-    'TWITTER_X',
-    'TIKTOK',
     'YOUTUBE',
+    'TIKTOK',
+    'TWITTER_X',
     'PODCAST',
+    'OTHER',
   ])
   .describe('Distribution channel type.');
 
 const placementTypeSchema = z
-  .enum(['FULL_FEATURE', 'PRESS_RELEASE', 'MENTION', 'QUOTE'])
+  .enum(['FULL_FEATURE', 'PRESS_RELEASE', 'MENTION', 'QUOTE', 'LISTICLE'])
   .nullable()
   .optional()
   .describe('Website placement type. Use null for non-website channels.');
@@ -56,7 +57,7 @@ export function registerOutletChannelTools(server: McpServer, options: ServerOpt
       annotations: readOnlyTool,
     },
     async (input, extra) => {
-      requirePermission(extra, options, 'outlets.read');
+      requirePermission(extra, options, 'outlet_channels.read');
       const api = createPresscartApiClient(extra, options);
       const response = await api.get(
         teamRoute(input.team_slug, `/outlets/${input.outlet_id}/channels`)

@@ -605,3 +605,672 @@ test('products location and product-type tools revalidate against Presscart API 
     await close();
   }
 });
+
+const TAG_ID = '9a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d';
+const TYPE_ID = '11111111-2222-4333-8444-555555555555';
+
+const validSubmissionRequirements = {
+  version: 1 as const,
+  lifespan: {
+    months: 12,
+    permanent: false,
+    guaranteed: true,
+  },
+  availability: {
+    on_hold: false,
+    slight_delay: null,
+  },
+  content: {
+    min_words: 500,
+    max_words: 1500,
+    max_links: 2,
+    original_only: true,
+    ai_content_allowed: false,
+    first_person_allowed: null,
+    subheadings_required: true,
+    title: {
+      min_characters: 20,
+      max_characters: 80,
+      no_special_symbols: true,
+      case: 'title' as const,
+    },
+    subtitle: {
+      required: false,
+      min_characters: null,
+      max_characters: 120,
+    },
+    images: {
+      min: 1,
+      max: 3,
+      width: 1200,
+      height: 630,
+      credit_required: true,
+      ai_generated_allowed: false,
+      allowed_sources: ['Unsplash', 'Original photography'],
+      stock_link_required: false,
+    },
+  },
+  other_requirements: ['Include author bio at end'],
+};
+
+const baseOutletPayload = {
+  team_slug: TEAM_SLUG,
+  outlet_id: OUTLET_ID,
+  name: 'Acme Daily',
+  description: 'Independent tech publication',
+  logo: null,
+  website_url: 'https://acmedaily.example',
+  country: 'US',
+  state: 'NY',
+  city: 'New York',
+  is_indexed: true,
+  has_author: true,
+  has_date: true,
+  tags: [{ tag_id: TAG_ID }],
+};
+
+test('create_outlet_channel and update_outlet_channel accept OTHER channel_type and LISTICLE placement_type', async () => {
+  const createRes = await callTool('create_outlet_channel', {
+    team_slug: TEAM_SLUG,
+    outlet_id: OUTLET_ID,
+    channel_type: 'OTHER',
+    placement_type: 'LISTICLE',
+    channel_url: 'https://acmedaily.example/top-10',
+  });
+
+  assert.notEqual(createRes.result.isError, true);
+  assert.equal(createRes.calls[0]?.method, 'POST');
+  assert.equal(createRes.calls[0]?.url.pathname, `/teams/${TEAM_SLUG}/outlets/${OUTLET_ID}/channels`);
+  assert.deepEqual(getJsonBody(createRes.calls[0]), {
+    channel_type: 'OTHER',
+    placement_type: 'LISTICLE',
+    channel_url: 'https://acmedaily.example/top-10',
+  });
+
+  const updateRes = await callTool('update_outlet_channel', {
+    team_slug: TEAM_SLUG,
+    outlet_id: OUTLET_ID,
+    channel_id: CHANNEL_ID,
+    channel_type: 'OTHER',
+    placement_type: 'LISTICLE',
+  });
+
+  assert.notEqual(updateRes.result.isError, true);
+  assert.equal(updateRes.calls[0]?.method, 'PATCH');
+  assert.equal(
+    updateRes.calls[0]?.url.pathname,
+    `/teams/${TEAM_SLUG}/outlets/${OUTLET_ID}/channels/${CHANNEL_ID}`
+  );
+  assert.deepEqual(getJsonBody(updateRes.calls[0]), {
+    channel_type: 'OTHER',
+    placement_type: 'LISTICLE',
+  });
+});
+
+test('list_outlet_channels reads outlet channels from the publisher route', async () => {
+  const { result, calls } = await callTool('list_outlet_channels', {
+    team_slug: TEAM_SLUG,
+    outlet_id: OUTLET_ID,
+  });
+
+  assert.notEqual(result.isError, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.method, 'GET');
+  assert.equal(calls[0]?.url.pathname, `/teams/${TEAM_SLUG}/outlets/${OUTLET_ID}/channels`);
+});
+
+test('update_product sends a partial PATCH with only provided fields and preserves explicit null', async () => {
+  const { result, calls } = await callTool(
+    'update_product',
+    {
+      team_slug: TEAM_SLUG,
+      product_id: PRODUCT_ID,
+      name: 'Updated Feature',
+      description: null,
+      internal_cost: 350,
+      min_delivery_days: 3,
+      max_delivery_days: 7,
+      llm_aeo: 'DISCRETE',
+      example_links: [{ id: 'link-1', url: 'https://acmedaily.example/sample-1' }],
+    },
+    () => jsonResponse({ id: PRODUCT_ID, name: 'Updated Feature' })
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.method, 'PATCH');
+  assert.equal(calls[0]?.url.pathname, `/teams/${TEAM_SLUG}/products/listings/${PRODUCT_ID}`);
+  assert.deepEqual(getJsonBody(calls[0]), {
+    name: 'Updated Feature',
+    description: null,
+    internal_cost: 350,
+    min_delivery_days: 3,
+    max_delivery_days: 7,
+    llm_aeo: 'DISCRETE',
+    example_links: [{ id: 'link-1', url: 'https://acmedaily.example/sample-1' }],
+  });
+});
+
+test('update_product rejects an empty update body before calling the API', async () => {
+  const { result, calls } = await callTool('update_product', {
+    team_slug: TEAM_SLUG,
+    product_id: PRODUCT_ID,
+  });
+
+  assert.equal(result.isError, true);
+  assert.equal(calls.length, 0);
+  assert.match(readTextContent(result), /at least one editable product field/i);
+});
+
+test('update_product validates delivery day bounds and ordering locally', async () => {
+  const inverted = await callTool('update_product', {
+    team_slug: TEAM_SLUG,
+    product_id: PRODUCT_ID,
+    min_delivery_days: 10,
+    max_delivery_days: 5,
+  });
+  assert.equal(inverted.result.isError, true);
+  assert.equal(inverted.calls.length, 0);
+  assert.match(readTextContent(inverted.result), /min_delivery_days cannot exceed max_delivery_days/);
+
+  const negativeMin = await callTool('update_product', {
+    team_slug: TEAM_SLUG,
+    product_id: PRODUCT_ID,
+    min_delivery_days: -1,
+  });
+  assert.equal(negativeMin.result.isError, true);
+  assert.equal(negativeMin.calls.length, 0);
+
+  const negativeMax = await callTool('update_product', {
+    team_slug: TEAM_SLUG,
+    product_id: PRODUCT_ID,
+    max_delivery_days: -1,
+  });
+  assert.equal(negativeMax.result.isError, true);
+  assert.equal(negativeMax.calls.length, 0);
+
+  const sameDay = await callTool('update_product', {
+    team_slug: TEAM_SLUG,
+    product_id: PRODUCT_ID,
+    min_delivery_days: 0,
+    max_delivery_days: 0,
+  });
+  assert.notEqual(sameDay.result.isError, true);
+  assert.equal(sameDay.calls.length, 1);
+  assert.deepEqual(getJsonBody(sameDay.calls[0]), {
+    min_delivery_days: 0,
+    max_delivery_days: 0,
+  });
+});
+
+test('update_product supports valid v1 submission_requirements, null clearing, and rejects invalid shapes', async () => {
+  const withObject = await callTool('update_product', {
+    team_slug: TEAM_SLUG,
+    product_id: PRODUCT_ID,
+    submission_requirements: validSubmissionRequirements,
+  });
+  assert.notEqual(withObject.result.isError, true);
+  assert.equal(withObject.calls[0]?.method, 'PATCH');
+  assert.deepEqual(getJsonBody(withObject.calls[0]), {
+    submission_requirements: validSubmissionRequirements,
+  });
+
+  const cleared = await callTool('update_product', {
+    team_slug: TEAM_SLUG,
+    product_id: PRODUCT_ID,
+    submission_requirements: null,
+  });
+  assert.notEqual(cleared.result.isError, true);
+  assert.deepEqual(getJsonBody(cleared.calls[0]), { submission_requirements: null });
+
+  const permanentWithMonths = await callTool('update_product', {
+    team_slug: TEAM_SLUG,
+    product_id: PRODUCT_ID,
+    submission_requirements: {
+      ...validSubmissionRequirements,
+      lifespan: { months: 6, permanent: true, guaranteed: true },
+    },
+  });
+  assert.equal(permanentWithMonths.result.isError, true);
+  assert.equal(permanentWithMonths.calls.length, 0);
+
+  const invalidWordRange = await callTool('update_product', {
+    team_slug: TEAM_SLUG,
+    product_id: PRODUCT_ID,
+    submission_requirements: {
+      ...validSubmissionRequirements,
+      content: {
+        ...validSubmissionRequirements.content,
+        min_words: 1500,
+        max_words: 500,
+      },
+    },
+  });
+  assert.equal(invalidWordRange.result.isError, true);
+  assert.equal(invalidWordRange.calls.length, 0);
+});
+
+test('update_product accepts zero internal_cost and rejects null or negative internal_cost locally', async () => {
+  for (const invalidCost of [null, -1, -50]) {
+    const { result, calls } = await callTool('update_product', {
+      team_slug: TEAM_SLUG,
+      product_id: PRODUCT_ID,
+      type_id: TYPE_ID,
+      internal_cost: invalidCost,
+    });
+    assert.equal(result.isError, true, `internal_cost=${String(invalidCost)}`);
+    assert.equal(calls.length, 0, `internal_cost=${String(invalidCost)}`);
+  }
+
+  const zeroCost = await callTool('update_product', {
+    team_slug: TEAM_SLUG,
+    product_id: PRODUCT_ID,
+    internal_cost: 0,
+  });
+  assert.notEqual(zeroCost.result.isError, true);
+  assert.equal(zeroCost.calls.length, 1);
+  assert.deepEqual(getJsonBody(zeroCost.calls[0]), { internal_cost: 0 });
+});
+
+test('update_product description states partial PATCH semantics and USD dollars internal_cost', async () => {
+  const description = await getToolDescription('update_product');
+  assert.match(description, /PATCH/);
+  assert.match(description, /only the fields you want to change/i);
+  assert.match(description, /internal_cost/);
+  assert.match(description, /USD dollars/);
+});
+
+test('update_outlet handles editorial_requirements object, null, omission, and strict validation', async () => {
+  const withRules = await callTool('update_outlet', {
+    ...baseOutletPayload,
+    editorial_requirements: {
+      version: 1,
+      prohibited_topics: ['Gambling', 'Unverified health claims'],
+    },
+  });
+  assert.notEqual(withRules.result.isError, true);
+  assert.equal(withRules.calls[0]?.method, 'PUT');
+  assert.equal(withRules.calls[0]?.url.pathname, `/teams/${TEAM_SLUG}/outlets/${OUTLET_ID}`);
+  assert.deepEqual(getJsonBody(withRules.calls[0]).editorial_requirements, {
+    version: 1,
+    prohibited_topics: ['Gambling', 'Unverified health claims'],
+  });
+
+  const cleared = await callTool('update_outlet', {
+    ...baseOutletPayload,
+    editorial_requirements: null,
+  });
+  assert.notEqual(cleared.result.isError, true);
+  assert.equal(Object.hasOwn(getJsonBody(cleared.calls[0]), 'editorial_requirements'), true);
+  assert.equal(getJsonBody(cleared.calls[0]).editorial_requirements, null);
+
+  const omitted = await callTool('update_outlet', baseOutletPayload);
+  assert.notEqual(omitted.result.isError, true);
+  assert.equal(Object.hasOwn(getJsonBody(omitted.calls[0]), 'editorial_requirements'), false);
+
+  const invalid = await callTool('update_outlet', {
+    ...baseOutletPayload,
+    editorial_requirements: {
+      version: 1,
+      prohibited_topics: ['Gambling'],
+      unexpected_field: true,
+    },
+  });
+  assert.equal(invalid.result.isError, true);
+  assert.equal(invalid.calls.length, 0);
+});
+
+test('update_outlet description warns that PUT replaces tags and documents editorial_requirements', async () => {
+  const description = await getToolDescription('update_outlet');
+  assert.match(description, /PUT replaces tags if omitted/i);
+  assert.match(description, /editorial_requirements/);
+  assert.match(description, /null to clear/i);
+});
+
+test('update_outlet_niche_offer Mode A toggles offered and sanitizes sensitive response fields', async () => {
+  const { result, calls } = await callTool(
+    'update_outlet_niche_offer',
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      niche: 'CRYPTO',
+      offered: true,
+    },
+    () =>
+      jsonResponse({
+        id: '8a1f3d20-4c5e-4b7a-9e12-34567890abcd',
+        niche: 'CRYPTO',
+        offered: true,
+        acceptance: 'YES',
+        notes: 'Must disclose sponsored crypto content',
+        stripe_price_id: 'price_secret_123',
+      })
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.method, 'PATCH');
+  assert.equal(
+    calls[0]?.url.pathname,
+    `/teams/${TEAM_SLUG}/outlets/${OUTLET_ID}/niches/CRYPTO`
+  );
+  assert.deepEqual(getJsonBody(calls[0]), { offered: true });
+  assert.equal(result.structuredContent?.offered, true);
+  assert.doesNotMatch(readTextContent(result), /price_secret_123/);
+});
+
+test('update_outlet_niche_offer Mode B sends acceptance and notes together (including null)', async () => {
+  const withNotes = await callTool('update_outlet_niche_offer', {
+    team_slug: TEAM_SLUG,
+    outlet_id: OUTLET_ID,
+    niche: 'GRAY_AREA_SERVICES',
+    acceptance: 'MAYBE',
+    notes: 'Requires editorial pre-approval',
+  });
+  assert.notEqual(withNotes.result.isError, true);
+  assert.equal(withNotes.calls[0]?.method, 'PATCH');
+  assert.equal(
+    withNotes.calls[0]?.url.pathname,
+    `/teams/${TEAM_SLUG}/outlets/${OUTLET_ID}/niches/GRAY_AREA_SERVICES`
+  );
+  assert.deepEqual(getJsonBody(withNotes.calls[0]), {
+    acceptance: 'MAYBE',
+    notes: 'Requires editorial pre-approval',
+  });
+
+  const cleared = await callTool('update_outlet_niche_offer', {
+    team_slug: TEAM_SLUG,
+    outlet_id: OUTLET_ID,
+    niche: 'CBD',
+    acceptance: null,
+    notes: null,
+  });
+  assert.notEqual(cleared.result.isError, true);
+  assert.deepEqual(getJsonBody(cleared.calls[0]), {
+    acceptance: null,
+    notes: null,
+  });
+});
+
+test('update_outlet_niche_offer rejects mixed, incomplete, and null-byte payloads before calling API', async () => {
+  const invalidPayloads: Array<Record<string, unknown>> = [
+    {},
+    { acceptance: 'YES' },
+    { notes: 'Editor review needed' },
+    { offered: true, acceptance: 'YES', notes: 'Conflict' },
+    { offered: false, acceptance: 'NO' },
+    { offered: false, notes: null },
+    { acceptance: 'YES', notes: 'Bad\u0000note' },
+  ];
+
+  for (const extra of invalidPayloads) {
+    const { result, calls } = await callTool('update_outlet_niche_offer', {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      niche: 'CRYPTO',
+      ...extra,
+    });
+    assert.equal(result.isError, true, JSON.stringify(extra));
+    assert.equal(calls.length, 0, JSON.stringify(extra));
+  }
+});
+
+test('get_publisher_onboarding_status reports an unsigned publisher with agreement_page_url and strips PII', async () => {
+  const { result, calls } = await callTool(
+    'get_publisher_onboarding_status',
+    { team_slug: TEAM_SLUG },
+    call => {
+      if (call.url.pathname === `/teams/slug/${TEAM_SLUG}`) {
+        return jsonResponse({
+          id: TEAM_ID,
+          slug: TEAM_SLUG,
+          name: 'Acme Media',
+          is_publisher: true,
+          applied_at: '2026-09-01T10:00:00.000Z',
+          agreement_signed_at: null,
+          publisher_pending_outlet_cap: 5,
+          billing_email: 'billing@acme.example',
+          stripe_customer_id: 'cus_secret_123',
+        });
+      }
+      if (call.url.pathname === '/agreements/publisher_agreement') {
+        return jsonResponse(unsignedAgreement);
+      }
+      if (call.url.pathname === `/teams/${TEAM_SLUG}/outlets/stats`) {
+        return jsonResponse({
+          total_records: 0,
+          status_counts: { DRAFT: 0, ACTIVE: 0, PENDING_REVIEW: 0 },
+        });
+      }
+      return jsonResponse({ message: 'unexpected' }, 404);
+    }
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0]?.url.pathname, `/teams/slug/${TEAM_SLUG}`);
+  assert.equal(result.structuredContent?.is_publisher, true);
+  assert.equal(result.structuredContent?.application_status, 'approved');
+  assert.equal(result.structuredContent?.publisher_pending_outlet_cap, 5);
+  assert.deepEqual(result.structuredContent?.incomplete_checks, []);
+
+  const agreement = result.structuredContent?.agreement as Record<string, unknown>;
+  assert.equal(agreement.is_accepted, false);
+  assert.equal(agreement.signature_check, 'complete');
+  assert.equal(agreement.agreement_page_url, 'https://app.presscart.test/publisher/settings');
+  assert.match(String(result.structuredContent?.next_step), /agreement_page_url/);
+
+  const text = readTextContent(result);
+  assert.doesNotMatch(text, /billing@acme\.example/);
+  assert.doesNotMatch(text, /cus_secret_123/);
+});
+
+test('get_publisher_onboarding_status reports a signed publisher with active outlets as ready', async () => {
+  const { result, calls } = await callTool(
+    'get_publisher_onboarding_status',
+    { team_slug: TEAM_SLUG },
+    call => {
+      if (call.url.pathname === `/teams/slug/${TEAM_SLUG}`) {
+        return jsonResponse({
+          id: TEAM_ID,
+          slug: TEAM_SLUG,
+          name: 'Acme Media',
+          is_publisher: true,
+          applied_at: '2026-09-01T10:00:00.000Z',
+          agreement_signed_at: '2026-09-10T12:00:00.000Z',
+          publisher_pending_outlet_cap: 10,
+        });
+      }
+      if (call.url.pathname === '/agreements/publisher_agreement') {
+        return jsonResponse(unsignedAgreement);
+      }
+      if (call.url.pathname === `/teams/${TEAM_SLUG}/outlets/stats`) {
+        return jsonResponse({
+          total_records: 2,
+          status_counts: { ACTIVE: 2, DRAFT: 0, PENDING_REVIEW: 0 },
+        });
+      }
+      return jsonResponse({ message: 'unexpected' }, 404);
+    }
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.equal(calls.length, 3);
+  const agreement = result.structuredContent?.agreement as Record<string, unknown>;
+  assert.equal(agreement.is_accepted, true);
+  assert.equal(agreement.signed_via, 'recorded_by_presscart');
+  assert.equal(agreement.signed_at, '2026-09-10T12:00:00.000Z');
+  assert.deepEqual(result.structuredContent?.outlets, {
+    total_records: 2,
+    status_counts: { ACTIVE: 2, DRAFT: 0, PENDING_REVIEW: 0 },
+  });
+  assert.deepEqual(result.structuredContent?.incomplete_checks, []);
+  assert.match(String(result.structuredContent?.next_step), /complete and outlets are live/i);
+});
+
+test('get_publisher_onboarding_status reports incomplete_checks on parallel failures without false unsigned or zero-outlet claims', async () => {
+  const { result } = await callTool(
+    'get_publisher_onboarding_status',
+    { team_slug: TEAM_SLUG },
+    call => {
+      if (call.url.pathname === `/teams/slug/${TEAM_SLUG}`) {
+        return jsonResponse({
+          id: TEAM_ID,
+          slug: TEAM_SLUG,
+          name: 'Acme Media',
+          is_publisher: true,
+          applied_at: null,
+          agreement_signed_at: null,
+          publisher_pending_outlet_cap: 5,
+        });
+      }
+      return jsonResponse({ message: 'internal boom secret' }, 500);
+    }
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.deepEqual(result.structuredContent?.incomplete_checks, [
+    'publisher_agreement',
+    'outlet_stats',
+  ]);
+  assert.equal(result.structuredContent?.outlets, null);
+
+  const agreement = result.structuredContent?.agreement as Record<string, unknown>;
+  assert.equal(agreement.signature_check, 'incomplete');
+  assert.match(String(result.structuredContent?.next_step), /could not be confirmed/i);
+  assert.match(String(result.structuredContent?.next_step), /agreement_page_url/);
+  assert.doesNotMatch(readTextContent(result), /internal boom secret/);
+});
+
+test('get_publisher_onboarding_status skips outlet stats for a non-publisher team', async () => {
+  const { result, calls } = await callTool(
+    'get_publisher_onboarding_status',
+    { team_slug: TEAM_SLUG },
+    call => {
+      if (call.url.pathname === `/teams/slug/${TEAM_SLUG}`) {
+        return jsonResponse({
+          id: TEAM_ID,
+          slug: TEAM_SLUG,
+          name: 'Buyer Agency',
+          is_publisher: false,
+          applied_at: null,
+          agreement_signed_at: null,
+          publisher_pending_outlet_cap: null,
+        });
+      }
+      if (call.url.pathname === '/agreements/publisher_agreement') {
+        return jsonResponse(unsignedAgreement);
+      }
+      return jsonResponse({ message: 'should not be called' }, 500);
+    }
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.equal(calls.length, 2);
+  assert.equal(
+    calls.some(call => call.url.pathname.endsWith('/outlets/stats')),
+    false
+  );
+  assert.equal(result.structuredContent?.is_publisher, false);
+  assert.equal(result.structuredContent?.application_status, 'not_applied');
+  assert.equal(result.structuredContent?.outlets, null);
+  assert.deepEqual(result.structuredContent?.incomplete_checks, []);
+  assert.match(String(result.structuredContent?.next_step), /not a publisher yet/i);
+});
+
+test('get_publisher_onboarding_status reports pending application, zero outlets, and outlet-stats-only failures accurately', async () => {
+  const pendingApp = await callTool(
+    'get_publisher_onboarding_status',
+    { team_slug: TEAM_SLUG },
+    call =>
+      call.url.pathname === `/teams/slug/${TEAM_SLUG}`
+        ? jsonResponse({
+            id: TEAM_ID,
+            slug: TEAM_SLUG,
+            name: 'Pending Pub',
+            is_publisher: false,
+            applied_at: '2026-10-01T00:00:00.000Z',
+            agreement_signed_at: null,
+            publisher_pending_outlet_cap: null,
+          })
+        : jsonResponse(unsignedAgreement)
+  );
+  assert.notEqual(pendingApp.result.isError, true);
+  assert.equal(pendingApp.result.structuredContent?.application_status, 'pending');
+  assert.match(String(pendingApp.result.structuredContent?.next_step), /awaiting Presscart review/i);
+
+  const signedZeroOutlets = await callTool(
+    'get_publisher_onboarding_status',
+    { team_slug: TEAM_SLUG },
+    call => {
+      if (call.url.pathname === `/teams/slug/${TEAM_SLUG}`) {
+        return jsonResponse({
+          id: TEAM_ID,
+          slug: TEAM_SLUG,
+          name: 'New Pub',
+          is_publisher: true,
+          applied_at: '2026-10-01T00:00:00.000Z',
+          agreement_signed_at: null,
+          publisher_pending_outlet_cap: 5,
+        });
+      }
+      if (call.url.pathname === '/agreements/publisher_agreement') {
+        return jsonResponse({
+          template: agreementTemplate,
+          acceptance: { accepted_at: '2026-10-02T00:00:00.000Z' },
+          is_accepted: true,
+        });
+      }
+      return jsonResponse({
+        total_records: 0,
+        status_counts: { DRAFT: 0, ACTIVE: 0, PENDING_REVIEW: 0 },
+      });
+    }
+  );
+  assert.notEqual(signedZeroOutlets.result.isError, true);
+  assert.deepEqual(signedZeroOutlets.result.structuredContent?.incomplete_checks, []);
+  assert.match(
+    String(signedZeroOutlets.result.structuredContent?.next_step),
+    /create_outlet[\s\S]*create_outlet_channel[\s\S]*create_product/
+  );
+
+  const statsFailedOnly = await callTool(
+    'get_publisher_onboarding_status',
+    { team_slug: TEAM_SLUG },
+    call => {
+      if (call.url.pathname === `/teams/slug/${TEAM_SLUG}`) {
+        return jsonResponse({
+          id: TEAM_ID,
+          slug: TEAM_SLUG,
+          name: 'Signed Pub',
+          is_publisher: true,
+          applied_at: null,
+          agreement_signed_at: '2026-10-02T00:00:00.000Z',
+          publisher_pending_outlet_cap: 5,
+        });
+      }
+      if (call.url.pathname === '/agreements/publisher_agreement') {
+        return jsonResponse(unsignedAgreement);
+      }
+      return jsonResponse({ message: 'stats unavailable' }, 503);
+    }
+  );
+  assert.notEqual(statsFailedOnly.result.isError, true);
+  assert.deepEqual(statsFailedOnly.result.structuredContent?.incomplete_checks, ['outlet_stats']);
+  assert.equal(statsFailedOnly.result.structuredContent?.outlets, null);
+  assert.match(
+    String(statsFailedOnly.result.structuredContent?.next_step),
+    /outlet statistics could not be loaded/i
+  );
+});
+
+test('update_product rejects non-URL example_links locally', async () => {
+  const { result, calls } = await callTool('update_product', {
+    team_slug: TEAM_SLUG,
+    product_id: PRODUCT_ID,
+    example_links: [{ url: 'not-a-valid-url' }],
+  });
+
+  assert.equal(result.isError, true);
+  assert.equal(calls.length, 0);
+});

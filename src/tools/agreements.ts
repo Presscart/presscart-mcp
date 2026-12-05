@@ -3,15 +3,18 @@ import { z } from 'zod';
 
 import { PresscartApiError } from '../api.js';
 import { getPresscartAppUrl } from '../utils/article-urls.js';
+import { isRecord } from '../utils/is-record.js';
+import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
+import { teamBySlugRoute, teamRoute } from '../utils/team-routes.js';
 import {
   createPresscartApiClient,
   requirePermission,
   requireTeamId,
   type ServerOptions,
 } from '../utils/tool-context.js';
-import { isRecord } from '../utils/is-record.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { readOnlyTool } from './metadata.js';
+import { teamSlugSchema } from './schemas.js';
 
 const PUBLISHER_AGREEMENT_KEY = 'publisher_agreement';
 const ISO_8601_TIMESTAMP_PATTERN =
@@ -22,10 +25,29 @@ type TeamSignatureRead = { checked: boolean; signedAt: string | null };
 const SIGNATURE_UNCHECKED_STEP =
   "Presscart's own record of a staff-recorded signature could not be checked, so do not tell the publisher the agreement is unsigned. Ask them to check the agreement status at agreement_page_url, or try again.";
 
+const AGREEMENT_UNCHECKED_STEP =
+  'The publisher agreement status could not be checked, so do not tell the publisher the agreement is unsigned. Ask them to check the agreement status at agreement_page_url, or try again.';
+
 type AgreementStatusResponse = {
   template?: { name?: string };
   acceptance?: { accepted_at?: string } | null;
   is_accepted?: boolean;
+};
+
+type AgreementStatusSummary = {
+  agreement_name: string | null;
+  is_accepted: boolean;
+  accepted_at: string | null;
+  signed_at: string | null;
+  signed_via: 'in_app' | 'recorded_by_presscart' | null;
+  agreement_page_url: string;
+  signature_check: 'complete' | 'incomplete';
+  next_step: string | null;
+};
+
+type OutletStatsSummary = {
+  total_records: number;
+  status_counts: Record<string, number>;
 };
 
 export function registerAgreementTools(server: McpServer, options: ServerOptions) {
@@ -54,31 +76,235 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
       const team: TeamSignatureRead = clickThroughAccepted
         ? { checked: true, signedAt: null }
         : await readTeamAgreementSignedAt(api, teamId);
-      const recordedAt = team.signedAt;
-      const isAccepted = clickThroughAccepted || recordedAt !== null;
-      const clickThroughAt = response.acceptance?.accepted_at ?? null;
 
       // Only status fields are returned; the acceptance record also holds the signer's IP and user agent.
-      return jsonResult({
-        agreement_name: response.template?.name ?? null,
-        is_accepted: isAccepted,
-        accepted_at: clickThroughAt,
-        signed_at: clickThroughAccepted ? clickThroughAt : recordedAt,
-        signed_via: clickThroughAccepted
-          ? 'in_app'
-          : recordedAt !== null
-            ? 'recorded_by_presscart'
-            : null,
-        agreement_page_url: new URL('/publisher/settings', getPresscartAppUrl()).toString(),
-        signature_check: team.checked ? 'complete' : 'incomplete',
-        next_step: isAccepted
-          ? null
-          : !team.checked
-            ? SIGNATURE_UNCHECKED_STEP
-            : 'Ask the publisher to read and sign the agreement at agreement_page_url. Do not accept it on their behalf.',
-      });
+      return jsonResult(buildAgreementStatus(response, team));
     }
   );
+
+  server.registerTool(
+    'get_publisher_onboarding_status',
+    {
+      title: 'Get Publisher Onboarding Status',
+      description:
+        "Inspect a publisher team's complete onboarding status in one call: publisher flag, application status, publisher agreement acceptance (with agreement_page_url if unsigned), outlet counts by status, pending outlet cap, any incomplete_checks, and the concrete next_step. Use this before guiding a publisher through onboarding or checking why outlets are not live yet. Use list_teams first if team_slug is unknown.",
+      inputSchema: {
+        team_slug: teamSlugSchema,
+      },
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'teams.read');
+      const api = createPresscartApiClient(extra, options);
+      const team = await api.get<unknown>(teamBySlugRoute(input.team_slug));
+      const teamChecked = isRecord(team);
+      const teamRecord = teamChecked ? team : {};
+
+      const teamId =
+        typeof teamRecord.id === 'string' && teamRecord.id.trim().length > 0
+          ? teamRecord.id.trim()
+          : null;
+      const slug =
+        typeof teamRecord.slug === 'string' && teamRecord.slug.trim().length > 0
+          ? teamRecord.slug.trim()
+          : input.team_slug;
+      const name = typeof teamRecord.name === 'string' ? teamRecord.name : null;
+      const isPublisher = teamRecord.is_publisher === true;
+      const appliedAt = parseOptionalIsoTimestamp(teamRecord.applied_at);
+      const recordedSignedAt = parseTeamAgreementSignedAt(teamRecord);
+      const pendingOutletCap =
+        typeof teamRecord.publisher_pending_outlet_cap === 'number' &&
+        Number.isFinite(teamRecord.publisher_pending_outlet_cap)
+          ? teamRecord.publisher_pending_outlet_cap
+          : null;
+
+      const applicationStatus = isPublisher
+        ? ('approved' as const)
+        : appliedAt !== null
+          ? ('pending' as const)
+          : ('not_applied' as const);
+
+      const [agreementOutcome, outletStatsOutcome] = await Promise.allSettled([
+        teamId !== null
+          ? api.get<AgreementStatusResponse>(`/agreements/${PUBLISHER_AGREEMENT_KEY}`, {
+              team_id: teamId,
+            })
+          : Promise.resolve(null),
+        isPublisher
+          ? api.get<unknown>(teamRoute(input.team_slug, '/outlets/stats'))
+          : Promise.resolve(null),
+      ]);
+
+      const incompleteChecks: string[] = [];
+
+      let agreementResponse: AgreementStatusResponse | null = null;
+      if (teamId === null) {
+        incompleteChecks.push('publisher_agreement');
+      } else if (agreementOutcome.status === 'fulfilled' && isRecord(agreementOutcome.value)) {
+        agreementResponse = agreementOutcome.value as AgreementStatusResponse;
+      } else {
+        incompleteChecks.push('publisher_agreement');
+      }
+
+      let outletStats: OutletStatsSummary | null = null;
+      if (isPublisher) {
+        const parsedStats =
+          outletStatsOutcome.status === 'fulfilled'
+            ? parseOutletStats(outletStatsOutcome.value)
+            : null;
+        if (parsedStats !== null) {
+          outletStats = parsedStats;
+        } else {
+          incompleteChecks.push('outlet_stats');
+        }
+      }
+
+      const agreement = buildAgreementStatus(agreementResponse, {
+        checked: teamChecked,
+        signedAt: recordedSignedAt,
+      });
+
+      const nextStep = resolveOnboardingNextStep({
+        isPublisher,
+        applicationStatus,
+        agreement,
+        outletStats,
+      });
+
+      return jsonResult(
+        sanitizeSensitiveFields({
+          team: {
+            id: teamId,
+            slug,
+            name,
+          },
+          is_publisher: isPublisher,
+          application_status: applicationStatus,
+          applied_at: appliedAt,
+          publisher_pending_outlet_cap: pendingOutletCap,
+          agreement,
+          outlets: outletStats,
+          incomplete_checks: incompleteChecks,
+          next_step: nextStep,
+        })
+      );
+    }
+  );
+}
+
+function getPublisherAgreementPageUrl(): string {
+  return new URL('/publisher/settings', getPresscartAppUrl()).toString();
+}
+
+function buildAgreementStatus(
+  response: AgreementStatusResponse | null,
+  team: TeamSignatureRead
+): AgreementStatusSummary {
+  const clickThroughAccepted = response?.is_accepted === true;
+  const recordedAt = team.signedAt;
+  const isAccepted = clickThroughAccepted || recordedAt !== null;
+  const clickThroughAt = response?.acceptance?.accepted_at ?? null;
+  const checkComplete = isAccepted || (response !== null && team.checked);
+
+  return {
+    agreement_name: response?.template?.name ?? null,
+    is_accepted: isAccepted,
+    accepted_at: clickThroughAt,
+    signed_at: clickThroughAccepted ? clickThroughAt : recordedAt,
+    signed_via: clickThroughAccepted
+      ? 'in_app'
+      : recordedAt !== null
+        ? 'recorded_by_presscart'
+        : null,
+    agreement_page_url: getPublisherAgreementPageUrl(),
+    signature_check: checkComplete ? 'complete' : 'incomplete',
+    next_step: isAccepted
+      ? null
+      : !checkComplete
+        ? response === null
+          ? AGREEMENT_UNCHECKED_STEP
+          : SIGNATURE_UNCHECKED_STEP
+        : 'Ask the publisher to read and sign the agreement at agreement_page_url. Do not accept it on their behalf.',
+  };
+}
+
+function parseOutletStats(value: unknown): OutletStatsSummary | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.total_records !== 'number' || !Number.isFinite(value.total_records)) {
+    return null;
+  }
+
+  const rawCounts = isRecord(value.status_counts) ? value.status_counts : {};
+  const statusCounts: Record<string, number> = {};
+  for (const [key, count] of Object.entries(rawCounts)) {
+    if (typeof count === 'number' && Number.isFinite(count)) {
+      statusCounts[key] = count;
+    }
+  }
+
+  return {
+    total_records: value.total_records,
+    status_counts: statusCounts,
+  };
+}
+
+function resolveOnboardingNextStep(params: {
+  isPublisher: boolean;
+  applicationStatus: 'approved' | 'pending' | 'not_applied';
+  agreement: AgreementStatusSummary;
+  outletStats: OutletStatsSummary | null;
+}): string {
+  const { isPublisher, applicationStatus, agreement, outletStats } = params;
+
+  if (!isPublisher) {
+    if (applicationStatus === 'pending') {
+      return 'This team has applied to become a publisher and is awaiting Presscart review. Check back once the publisher application is approved.';
+    }
+    return `This team is not a publisher yet. Ask the user to apply to become a publisher in the Presscart dashboard (${getPresscartAppUrl()}) before setting up outlets.`;
+  }
+
+  if (!agreement.is_accepted) {
+    if (agreement.signature_check === 'incomplete') {
+      return 'Publisher agreement status could not be confirmed. Do not tell the publisher it is unsigned — ask them to verify at agreement.agreement_page_url or try again.';
+    }
+    return 'Ask the publisher to read and sign the publisher agreement at agreement.agreement_page_url before submitting outlets for review. Do not accept it on their behalf.';
+  }
+
+  if (outletStats === null) {
+    return 'Publisher agreement is signed, but outlet statistics could not be loaded. Call get_outlet_statistics or list_outlets to inspect outlet setup.';
+  }
+
+  if (outletStats.total_records === 0) {
+    return 'Publisher agreement is signed and no outlets exist yet. Create a draft outlet with create_outlet, add distribution channels with create_outlet_channel, and create products with create_product.';
+  }
+
+  const counts = outletStats.status_counts;
+  const active = counts.ACTIVE ?? 0;
+  const pendingVerification = counts.PENDING_VERIFICATION ?? 0;
+  const pendingReview = counts.PENDING_REVIEW ?? 0;
+  const pendingAgreement = counts.PENDING_AGREEMENT ?? 0;
+  const draft = counts.DRAFT ?? 0;
+
+  if (active > 0) {
+    if (pendingVerification > 0 || pendingReview > 0 || draft > 0) {
+      return 'Publisher onboarding is active with live outlets. Continue managing live listings or finish verifying and submitting remaining draft or pending outlets.';
+    }
+    return 'Publisher onboarding is complete and outlets are live.';
+  }
+
+  if (pendingVerification > 0) {
+    return 'Outlets are awaiting ownership verification. Use start_outlet_domain_verification and verify_outlet_domain, or submit_outlet_authorization for pending outlets.';
+  }
+
+  if (pendingReview > 0 || pendingAgreement > 0) {
+    return 'Outlets are submitted and awaiting Presscart review. Wait for approval or add additional outlets if under publisher_pending_outlet_cap.';
+  }
+
+  if (draft > 0) {
+    return 'Draft outlets exist. Add channels with create_outlet_channel and products with create_product, then submit each outlet for review via update_outlet with status=ACTIVE.';
+  }
+
+  return 'Publisher agreement is signed, but no outlets are currently active or pending review. Use list_outlets to inspect existing outlets or create_outlet to add a new publication.';
 }
 
 async function readTeamAgreementSignedAt(
@@ -87,15 +313,22 @@ async function readTeamAgreementSignedAt(
 ): Promise<TeamSignatureRead> {
   try {
     const team: unknown = await api.get<unknown>(`/teams/${encodeURIComponent(teamId)}`);
-    const value = isRecord(team) ? team.agreement_signed_at : undefined;
-    const trimmed = typeof value === 'string' ? value.trim() : '';
-    const signedAt = isValidIsoTimestamp(trimmed) ? trimmed : null;
-    return { checked: true, signedAt };
+    return { checked: true, signedAt: parseTeamAgreementSignedAt(team) };
   } catch (error) {
     // Any API failure (including 401/403) means we cannot tell; never turn that into "unsigned".
     if (error instanceof PresscartApiError) return { checked: false, signedAt: null };
     throw error;
   }
+}
+
+function parseTeamAgreementSignedAt(team: unknown): string | null {
+  const value = isRecord(team) ? team.agreement_signed_at : undefined;
+  return parseOptionalIsoTimestamp(value);
+}
+
+function parseOptionalIsoTimestamp(value: unknown): string | null {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  return isValidIsoTimestamp(trimmed) ? trimmed : null;
 }
 
 function isValidIsoTimestamp(value: string): boolean {
