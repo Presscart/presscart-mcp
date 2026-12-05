@@ -5,6 +5,16 @@ type QueryValue = string | number | boolean | undefined | null;
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 
+export const IDEMPOTENCY_KEY_PATTERN = /^[\x21-\x7e]{1,255}$/;
+
+export type PresscartRequestOptions = {
+  headers?: Record<string, string | undefined>;
+};
+
+const ALLOWED_CUSTOM_HEADERS = new Map<string, string>([
+  ['idempotency-key', 'Idempotency-Key'],
+]);
+
 export type TokenSessionResponse =
   | {
       source: 'api_token';
@@ -54,25 +64,36 @@ export class PresscartApiClient {
         : credential;
   }
 
-  async get<T>(path: string, query?: Record<string, QueryValue>): Promise<T> {
-    return this.request<T>(path, { method: 'GET' }, query);
+  async get<T>(
+    path: string,
+    query?: Record<string, QueryValue>,
+    options?: PresscartRequestOptions
+  ): Promise<T> {
+    return this.request<T>(path, { method: 'GET' }, query, options);
   }
 
-  async post<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T> {
+  async post<T>(
+    path: string,
+    body?: unknown,
+    query?: Record<string, QueryValue>,
+    options?: PresscartRequestOptions
+  ): Promise<T> {
     return this.request<T>(
       path,
       {
         method: 'POST',
         body: body ? JSON.stringify(body) : undefined,
       },
-      query
+      query,
+      options
     );
   }
 
   async postForm<T>(
     path: string,
     formData: FormData,
-    query?: Record<string, QueryValue>
+    query?: Record<string, QueryValue>,
+    options?: PresscartRequestOptions
   ): Promise<T> {
     return this.request<T>(
       path,
@@ -80,45 +101,65 @@ export class PresscartApiClient {
         method: 'POST',
         body: formData,
       },
-      query
+      query,
+      options
     );
   }
 
-  async put<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T> {
+  async put<T>(
+    path: string,
+    body?: unknown,
+    query?: Record<string, QueryValue>,
+    options?: PresscartRequestOptions
+  ): Promise<T> {
     return this.request<T>(
       path,
       {
         method: 'PUT',
         body: body ? JSON.stringify(body) : undefined,
       },
-      query
+      query,
+      options
     );
   }
 
-  async patch<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T> {
+  async patch<T>(
+    path: string,
+    body?: unknown,
+    query?: Record<string, QueryValue>,
+    options?: PresscartRequestOptions
+  ): Promise<T> {
     return this.request<T>(
       path,
       {
         method: 'PATCH',
         body: body ? JSON.stringify(body) : undefined,
       },
-      query
+      query,
+      options
     );
   }
 
-  async delete<T>(path: string, query?: Record<string, QueryValue>): Promise<T> {
-    return this.request<T>(path, { method: 'DELETE' }, query);
+  async delete<T>(
+    path: string,
+    query?: Record<string, QueryValue>,
+    options?: PresscartRequestOptions
+  ): Promise<T> {
+    return this.request<T>(path, { method: 'DELETE' }, query, options);
   }
 
   private async request<T>(
     path: string,
     init: RequestInit,
-    query?: Record<string, QueryValue>
+    query?: Record<string, QueryValue>,
+    options?: PresscartRequestOptions
   ): Promise<T> {
     const url = new URL(path, this.normalizedBaseUrl);
     if (url.origin !== this.baseOrigin) {
       throw new Error('Refusing Presscart API request outside configured base origin.');
     }
+
+    const customHeaders = resolveSafeRequestHeaders(options?.headers);
 
     if (query) {
       for (const [key, value] of Object.entries(query)) {
@@ -135,6 +176,7 @@ export class PresscartApiClient {
         redirect: 'manual',
         signal: init.signal ?? AbortSignal.timeout(this.requestTimeoutMs),
         headers: {
+          ...customHeaders,
           Accept: 'application/json',
           Authorization: `Bearer ${this.credential.bearerToken}`,
           ...(this.credential.oauthGrantId
@@ -179,6 +221,32 @@ export class PresscartApiClient {
   }
 }
 
+function resolveSafeRequestHeaders(
+  headers?: Record<string, string | undefined>
+): Record<string, string> {
+  if (!headers) return {};
+
+  const resolved: Record<string, string> = {};
+  for (const [rawKey, value] of Object.entries(headers)) {
+    const canonicalKey = ALLOWED_CUSTOM_HEADERS.get(rawKey.toLowerCase());
+    if (!canonicalKey) {
+      throw new Error('Refusing disallowed Presscart API request header.');
+    }
+    if (value === undefined) continue;
+    if (Object.hasOwn(resolved, canonicalKey)) {
+      throw new Error(`Duplicate ${canonicalKey} header.`);
+    }
+    if (typeof value !== 'string' || !IDEMPOTENCY_KEY_PATTERN.test(value)) {
+      throw new Error(
+        'Invalid Idempotency-Key header: must be 1 to 255 printable ASCII characters with no spaces.'
+      );
+    }
+    resolved[canonicalKey] = value;
+  }
+
+  return resolved;
+}
+
 function isTimeoutError(error: unknown) {
   return (
     error instanceof DOMException &&
@@ -194,23 +262,69 @@ const MAX_INVALID_FIELDS = 5;
 const MAX_ERROR_REASON_LENGTH = 300;
 const FIELD_NAME_PATTERN = /^[A-Za-z0-9_]{1,64}$/;
 const ERROR_CODE_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
+const CREDIT_META_FIELDS = ['required', 'available', 'shortfall'] as const;
+const ALLOWLISTED_503_MESSAGES = new Map<string, string>([
+  [
+    'APPROVAL_EMAIL_FAILED',
+    'Unable to send the order approval notification email right now. Please retry shortly.',
+  ],
+  [
+    'APPROVAL_EMAIL_PENDING',
+    'An approval notification email for this order is still pending delivery. Please wait before retrying.',
+  ],
+]);
 
 function getClientErrorReason(status: number, body: unknown): string {
-  if (status !== 400 && status !== 409) return '';
-
   const parts: string[] = [];
   const code = getSafeErrorCode(body);
-  const meta = getSafeErrorMeta(body);
-
-  if (code) parts.push(`code ${code}`);
-  if (meta) parts.push(meta);
 
   if (status === 400) {
+    const meta = getSafeErrorMeta(body);
     const message = getSafeErrorMessage(body);
     const invalidFields = getInvalidFields(body);
+    if (code) parts.push(`code ${code}`);
+    if (meta) parts.push(meta);
     if (message) parts.push(message);
     if (invalidFields.length > 0) parts.push(`invalid fields: ${invalidFields.join(', ')}`);
+  } else if (status === 402) {
+    if (code === 'INSUFFICIENT_CREDIT_BALANCE') {
+      parts.push(`code ${code}`);
+      const creditMeta = getSafeCreditBalanceMeta(body);
+      if (creditMeta) parts.push(creditMeta);
+    }
+  } else if (status === 409) {
+    if (code === 'idempotency_key_in_flight') {
+      parts.push(`code ${code}`);
+      parts.push(
+        'A request with this Idempotency-Key is already in progress. Wait briefly and retry with the same key.'
+      );
+    } else {
+      if (code) parts.push(`code ${code}`);
+      if (code === 'DUPLICATE_CREDIT_ORDER') {
+        const meta = getSafeErrorMeta(body);
+        if (meta) parts.push(meta);
+      }
+    }
+  } else if (status === 422) {
+    if (code === 'idempotency_key_reused') {
+      parts.push(`code ${code}`);
+      parts.push(
+        'This Idempotency-Key was already used with a different request payload. Use a new Idempotency-Key for a different request.'
+      );
+    } else {
+      const message = getSafeErrorMessage(body);
+      if (message) parts.push(message);
+    }
+  } else if (status === 503) {
+    const allowlistedMessage = code ? ALLOWLISTED_503_MESSAGES.get(code) : undefined;
+    if (code && allowlistedMessage) {
+      parts.push(`code ${code}`);
+      parts.push(allowlistedMessage);
+    }
+  } else {
+    return '';
   }
+
   if (parts.length === 0) return '';
 
   const reason = parts.join('; ');
@@ -258,6 +372,27 @@ function getSafeErrorMeta(body: unknown): string | null {
     REFERENCE_NUMBER_PATTERN.test(meta.reference_number)
   ) {
     parts.push(`reference_number ${meta.reference_number}`);
+  }
+  return parts.length > 0 ? parts.join(', ') : null;
+}
+
+function getSafeCreditBalanceMeta(body: unknown): string | null {
+  const meta = readErrorField(body, 'meta');
+  const source = isRecord(meta)
+    ? meta
+    : isRecord(body) && isRecord(body.error)
+      ? body.error
+      : isRecord(body)
+        ? body
+        : null;
+  if (!source) return null;
+
+  const parts: string[] = [];
+  for (const field of CREDIT_META_FIELDS) {
+    const value = source[field];
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      parts.push(`${field} ${Object.is(value, -0) ? 0 : value}`);
+    }
   }
   return parts.length > 0 ? parts.join(', ') : null;
 }
