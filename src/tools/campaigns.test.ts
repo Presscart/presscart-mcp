@@ -579,3 +579,517 @@ test('add_order_items_to_campaign prefers order.profile_id for article_page_url 
     );
   }
 });
+
+test('update_campaign keeps backwards-compatible name-only update', async () => {
+  const { result, calls } = await callTool(
+    'update_campaign',
+    { team_slug: TEAM_SLUG, campaign_id: CAMPAIGN_ID, name: '  Renamed Launch  ' },
+    () => jsonResponse({ id: CAMPAIGN_ID, name: 'Renamed Launch' })
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.method, 'PUT');
+  assert.equal(calls[0]?.url.pathname, `/teams/${TEAM_SLUG}/campaigns/${CAMPAIGN_ID}`);
+  assert.deepEqual(getJsonBody(calls[0]), { name: 'Renamed Launch' });
+});
+
+test('update_campaign sends all 8 editable fields and preserves explicit nulls while omitting undefined fields', async () => {
+  const fullPayload = {
+    name: 'Q4 Launch',
+    description: 'Product announcement campaign',
+    objectives: 'Drive awareness across tier-1 tech press',
+    keywords: 'ai, cloud, developer tools',
+    target_audience: 'Engineering leaders',
+    tone: 'Authoritative and concise',
+    writing_samples: 'https://example.com/sample-article',
+    file_id: '77777777-7777-4777-8777-777777777777',
+  };
+
+  const { result: fullResult, calls: fullCalls } = await callTool(
+    'update_campaign',
+    { team_slug: TEAM_SLUG, campaign_id: CAMPAIGN_ID, ...fullPayload },
+    () => jsonResponse({ id: CAMPAIGN_ID, ...fullPayload })
+  );
+
+  assert.notEqual(fullResult.isError, true);
+  assert.equal(fullCalls.length, 1);
+  assert.deepEqual(getJsonBody(fullCalls[0]), fullPayload);
+
+  const nullableClear = {
+    description: null,
+    keywords: null,
+    target_audience: null,
+    tone: null,
+    writing_samples: null,
+    file_id: null,
+  };
+  const { result: clearResult, calls: clearCalls } = await callTool(
+    'update_campaign',
+    { team_slug: TEAM_SLUG, campaign_id: CAMPAIGN_ID, ...nullableClear },
+    () => jsonResponse({ id: CAMPAIGN_ID, ...nullableClear })
+  );
+
+  assert.notEqual(clearResult.isError, true);
+  assert.equal(clearCalls.length, 1);
+  assert.deepEqual(getJsonBody(clearCalls[0]), nullableClear);
+});
+
+test('update_campaign rejects empty updates and non-nullable objectives=null without calling the API', async () => {
+  const { result: emptyResult, calls: emptyCalls } = await callTool('update_campaign', {
+    team_slug: TEAM_SLUG,
+    campaign_id: CAMPAIGN_ID,
+  });
+
+  assert.equal(emptyResult.isError, true);
+  assert.match(readTextContent(emptyResult), /at least one/i);
+  assert.equal(emptyCalls.length, 0);
+
+  const { result: nullObjectivesResult, calls: nullObjectivesCalls } = await callTool(
+    'update_campaign',
+    {
+      team_slug: TEAM_SLUG,
+      campaign_id: CAMPAIGN_ID,
+      objectives: null,
+    }
+  );
+
+  assert.equal(nullObjectivesResult.isError, true);
+  assert.equal(nullObjectivesCalls.length, 0);
+});
+
+test('add_order_items_to_campaign preserves single-campaign output and includes campaign_ids', async () => {
+  const { result, calls } = await callTool(
+    'add_order_items_to_campaign',
+    {
+      team_slug: TEAM_SLUG,
+      profile_id: PROFILE_ID,
+      order_id: ORDER_ID,
+      campaign_name: 'Launch',
+      order_item_ids: [BASE_ITEM, BASE_ITEM_2],
+    },
+    call => respondForUpload(call)
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.equal(result.structuredContent?.campaign_id, CAMPAIGN_ID);
+  assert.deepEqual(result.structuredContent?.campaign_ids, [CAMPAIGN_ID]);
+  assert.deepEqual(getJsonBody(postCalls(calls)[0]), {
+    order_id: ORDER_ID,
+    groups: [{ campaign_name: 'Launch', order_item_ids: [BASE_ITEM, BASE_ITEM_2] }],
+  });
+});
+
+test('add_order_items_to_campaign splits an order across multiple groups and aggregates article_queue with per-campaign URLs', async () => {
+  const articleA = '55555555-5555-4555-8555-555555555551';
+  const articleB = '55555555-5555-4555-8555-555555555552';
+
+  const { result, calls } = await callTool(
+    'add_order_items_to_campaign',
+    {
+      team_slug: TEAM_SLUG,
+      profile_id: PROFILE_ID,
+      order_id: ORDER_ID,
+      groups: [
+        { campaign_id: CAMPAIGN_ID, order_item_ids: [BASE_ITEM] },
+        { campaign_name: 'Second Launch', order_item_ids: [BASE_ITEM_2] },
+      ],
+    },
+    call => {
+      if (call.method === 'GET' && call.url.pathname === `/teams/${TEAM_SLUG}/orders/${ORDER_ID}`) {
+        return jsonResponse(orderResponse);
+      }
+      if (call.method === 'POST' && call.url.pathname === `/teams/${TEAM_SLUG}/campaigns/upload-content`) {
+        return jsonResponse({ campaign_ids: [CAMPAIGN_ID, OTHER_CAMPAIGN_ID] });
+      }
+      if (call.method === 'GET' && call.url.pathname === `/teams/${TEAM_SLUG}/campaigns/${CAMPAIGN_ID}/articles`) {
+        return jsonResponse({
+          total_records: 1,
+          records: [
+            {
+              id: articleA,
+              name: 'Story A',
+              status: [{ name: 'Pending Content Brief', prefix: 'pending-content-brief' }],
+            },
+          ],
+        });
+      }
+      if (
+        call.method === 'GET' &&
+        call.url.pathname === `/teams/${TEAM_SLUG}/campaigns/${OTHER_CAMPAIGN_ID}/articles`
+      ) {
+        return jsonResponse({
+          total_records: 1,
+          records: [
+            {
+              id: articleB,
+              name: 'Story B',
+              status: [{ name: 'Action Required', prefix: 'action-required' }],
+            },
+          ],
+        });
+      }
+      return jsonResponse({ total_records: 0, records: [] });
+    }
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.deepEqual(getJsonBody(postCalls(calls)[0]), {
+    order_id: ORDER_ID,
+    groups: [
+      { campaign_id: CAMPAIGN_ID, order_item_ids: [BASE_ITEM] },
+      { campaign_name: 'Second Launch', order_item_ids: [BASE_ITEM_2] },
+    ],
+  });
+  assert.equal(result.structuredContent?.campaign_id, CAMPAIGN_ID);
+  assert.deepEqual(result.structuredContent?.campaign_ids, [CAMPAIGN_ID, OTHER_CAMPAIGN_ID]);
+  assert.equal(result.structuredContent?.recommended_article_id, articleB);
+  assert.deepEqual(result.structuredContent?.status_counts, {
+    'pending-content-brief': 1,
+    'action-required': 1,
+  });
+
+  const queue = result.structuredContent?.article_queue as Array<Record<string, unknown>>;
+  assert.equal(queue.length, 2);
+  assert.equal(queue[0]?.campaign_id, CAMPAIGN_ID);
+  assert.equal(
+    queue[0]?.article_page_url,
+    `https://app.presscart.test/${TEAM_SLUG}/profiles/${PROFILE_ID}/campaigns/${CAMPAIGN_ID}/articles/${articleA}`
+  );
+  assert.equal(queue[1]?.campaign_id, OTHER_CAMPAIGN_ID);
+  assert.equal(
+    queue[1]?.article_page_url,
+    `https://app.presscart.test/${TEAM_SLUG}/profiles/${PROFILE_ID}/campaigns/${OTHER_CAMPAIGN_ID}/articles/${articleB}`
+  );
+});
+
+test('add_order_items_to_campaign validates multi-group rules before posting', async () => {
+  const invalidCases: Array<{
+    label: string;
+    args: Record<string, unknown>;
+    pattern: RegExp;
+  }> = [
+    {
+      label: 'mixing groups with campaign_id',
+      args: {
+        campaign_id: CAMPAIGN_ID,
+        groups: [{ campaign_name: 'A', order_item_ids: [BASE_ITEM] }],
+      },
+      pattern: /cannot combine groups/i,
+    },
+    {
+      label: 'mixing groups with campaign_name',
+      args: {
+        campaign_name: 'Top Level',
+        groups: [{ campaign_id: CAMPAIGN_ID, order_item_ids: [BASE_ITEM] }],
+      },
+      pattern: /cannot combine groups/i,
+    },
+    {
+      label: 'mixing groups with top-level order_item_ids',
+      args: {
+        order_item_ids: [BASE_ITEM],
+        groups: [{ campaign_name: 'A', order_item_ids: [BASE_ITEM] }],
+      },
+      pattern: /cannot combine groups/i,
+    },
+    {
+      label: 'group with neither campaign_id nor campaign_name',
+      args: {
+        groups: [{ order_item_ids: [BASE_ITEM] }],
+      },
+      pattern: /exactly one of campaign_id or campaign_name/i,
+    },
+    {
+      label: 'group with both campaign_id and campaign_name',
+      args: {
+        groups: [{ campaign_id: CAMPAIGN_ID, campaign_name: 'A', order_item_ids: [BASE_ITEM] }],
+      },
+      pattern: /exactly one of campaign_id or campaign_name/i,
+    },
+    {
+      label: 'duplicate campaign_name across groups (case-insensitive)',
+      args: {
+        groups: [
+          { campaign_name: 'Launch', order_item_ids: [BASE_ITEM] },
+          { campaign_name: '  launch  ', order_item_ids: [BASE_ITEM_2] },
+        ],
+      },
+      pattern: /campaign names must be unique/i,
+    },
+    {
+      label: 'duplicate campaign_id across groups',
+      args: {
+        groups: [
+          { campaign_id: CAMPAIGN_ID, order_item_ids: [BASE_ITEM] },
+          { campaign_id: CAMPAIGN_ID.toUpperCase(), order_item_ids: [BASE_ITEM_2] },
+        ],
+      },
+      pattern: /campaign ids must be unique/i,
+    },
+    {
+      label: 'duplicate order_item_ids within a group',
+      args: {
+        groups: [{ campaign_name: 'Launch', order_item_ids: [BASE_ITEM, BASE_ITEM.toUpperCase()] }],
+      },
+      pattern: /unique within a group/i,
+    },
+    {
+      label: 'duplicate order_item_ids across groups',
+      args: {
+        groups: [
+          { campaign_name: 'Launch A', order_item_ids: [BASE_ITEM] },
+          { campaign_name: 'Launch B', order_item_ids: [BASE_ITEM.toUpperCase()] },
+        ],
+      },
+      pattern: /unique across groups/i,
+    },
+  ];
+
+  for (const testCase of invalidCases) {
+    const { result, calls } = await callTool(
+      'add_order_items_to_campaign',
+      {
+        team_slug: TEAM_SLUG,
+        profile_id: PROFILE_ID,
+        order_id: ORDER_ID,
+        ...testCase.args,
+      },
+      call => respondForUpload(call)
+    );
+    assert.equal(result.isError, true, testCase.label);
+    assert.match(readTextContent(result), testCase.pattern, testCase.label);
+    assert.equal(calls.length, 0, testCase.label);
+  }
+});
+
+test('add_order_items_to_campaign rejects order_item_ids not in the fetched order unassigned items', async () => {
+  const unknownItem = 'b1f27c87-7d8f-4237-bb0d-502b24983943';
+  for (const badId of [ASSIGNED_ITEM, ADD_ON_ITEM, unknownItem]) {
+    const { result, calls } = await callTool(
+      'add_order_items_to_campaign',
+      {
+        team_slug: TEAM_SLUG,
+        profile_id: PROFILE_ID,
+        order_id: ORDER_ID,
+        groups: [
+          { campaign_name: 'Launch A', order_item_ids: [BASE_ITEM] },
+          { campaign_name: 'Launch B', order_item_ids: [badId] },
+        ],
+      },
+      call => respondForUpload(call)
+    );
+
+    assert.equal(result.isError, true);
+    assert.match(readTextContent(result), /not unassigned placements/i);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.method, 'GET');
+    assert.equal(postCalls(calls).length, 0);
+  }
+});
+
+test('assign_order_items_to_campaign posts unique order_item_ids and strips sensitive response fields', async () => {
+  const { result, calls } = await callTool(
+    'assign_order_items_to_campaign',
+    {
+      team_slug: TEAM_SLUG,
+      campaign_id: CAMPAIGN_ID,
+      order_item_ids: [BASE_ITEM, BASE_ITEM_2],
+    },
+    () =>
+      jsonResponse({
+        records: [
+          {
+            createdArticle: {
+              id: '55555555-5555-4555-8555-555555555555',
+              order_item_id: BASE_ITEM,
+              contact_email: 'hidden@example.com',
+            },
+          },
+        ],
+        stripe_customer_id: 'cus_secret',
+      })
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.method, 'POST');
+  assert.equal(calls[0]?.url.pathname, `/teams/${TEAM_SLUG}/campaigns/${CAMPAIGN_ID}/order-items`);
+  assert.deepEqual(getJsonBody(calls[0]), { order_item_ids: [BASE_ITEM, BASE_ITEM_2] });
+  assert.equal('stripe_customer_id' in (result.structuredContent ?? {}), false);
+  const records = result.structuredContent?.records as Array<{ createdArticle: Record<string, unknown> }>;
+  assert.equal(records[0]?.createdArticle.order_item_id, BASE_ITEM);
+  assert.equal('contact_email' in (records[0]?.createdArticle ?? {}), false);
+});
+
+test('assign_order_items_to_campaign rejects empty and duplicate order_item_ids without calling the API', async () => {
+  for (const order_item_ids of [
+    [],
+    [BASE_ITEM, BASE_ITEM],
+    [BASE_ITEM, BASE_ITEM.toUpperCase()],
+  ]) {
+    const { result, calls } = await callTool('assign_order_items_to_campaign', {
+      team_slug: TEAM_SLUG,
+      campaign_id: CAMPAIGN_ID,
+      order_item_ids,
+    });
+    assert.equal(result.isError, true);
+    assert.equal(calls.length, 0);
+  }
+});
+
+test('move_order_items_to_campaign patches unique order_item_ids and strips sensitive response fields', async () => {
+  const { result, calls } = await callTool(
+    'move_order_items_to_campaign',
+    {
+      team_slug: TEAM_SLUG,
+      campaign_id: CAMPAIGN_ID,
+      order_item_ids: [BASE_ITEM, BASE_ITEM_2],
+    },
+    () =>
+      jsonResponse({
+        records: [
+          {
+            article_id: '55555555-5555-4555-8555-555555555555',
+            order_item_id: BASE_ITEM,
+            campaign_id: CAMPAIGN_ID,
+          },
+        ],
+        metadata: { internal: true },
+      })
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.method, 'PATCH');
+  assert.equal(calls[0]?.url.pathname, `/teams/${TEAM_SLUG}/campaigns/${CAMPAIGN_ID}/order-items`);
+  assert.deepEqual(getJsonBody(calls[0]), { order_item_ids: [BASE_ITEM, BASE_ITEM_2] });
+  assert.equal('metadata' in (result.structuredContent ?? {}), false);
+  assert.deepEqual(result.structuredContent?.records, [
+    {
+      article_id: '55555555-5555-4555-8555-555555555555',
+      order_item_id: BASE_ITEM,
+      campaign_id: CAMPAIGN_ID,
+    },
+  ]);
+});
+
+test('move_order_items_to_campaign enforces min(1), max(50), and case-insensitive uniqueness without calling the API', async () => {
+  const fiftyOneIds = Array.from(
+    { length: 51 },
+    (_, index) => `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`
+  );
+  for (const order_item_ids of [
+    [],
+    fiftyOneIds,
+    [BASE_ITEM, BASE_ITEM],
+    [BASE_ITEM, BASE_ITEM.toUpperCase()],
+  ]) {
+    const { result, calls } = await callTool('move_order_items_to_campaign', {
+      team_slug: TEAM_SLUG,
+      campaign_id: CAMPAIGN_ID,
+      order_item_ids,
+    });
+    assert.equal(result.isError, true);
+    assert.equal(calls.length, 0);
+  }
+});
+
+test('add_order_items_to_campaign tolerates partial queue failure in multi-group mode and guards response length mismatch', async () => {
+  const articleA = '55555555-5555-4555-8555-555555555551';
+  const { result: partialResult } = await callTool(
+    'add_order_items_to_campaign',
+    {
+      team_slug: TEAM_SLUG,
+      profile_id: PROFILE_ID,
+      order_id: ORDER_ID,
+      groups: [
+        { campaign_id: CAMPAIGN_ID, order_item_ids: [BASE_ITEM] },
+        { campaign_name: 'Second Launch', order_item_ids: [BASE_ITEM_2] },
+      ],
+    },
+    call => {
+      if (call.method === 'GET' && call.url.pathname === `/teams/${TEAM_SLUG}/orders/${ORDER_ID}`) {
+        return jsonResponse(orderResponse);
+      }
+      if (call.method === 'POST') {
+        return jsonResponse({ campaign_ids: [CAMPAIGN_ID, OTHER_CAMPAIGN_ID] });
+      }
+      if (call.url.pathname === `/teams/${TEAM_SLUG}/campaigns/${CAMPAIGN_ID}/articles`) {
+        return jsonResponse({
+          total_records: 1,
+          records: [
+            {
+              id: articleA,
+              name: 'Story A',
+              status: [{ name: 'Action Required', prefix: 'action-required' }],
+            },
+          ],
+        });
+      }
+      return jsonResponse({ message: 'secret-db-crash' }, 500);
+    }
+  );
+
+  assert.notEqual(partialResult.isError, true);
+  assert.equal(partialResult.structuredContent?.campaign_id, CAMPAIGN_ID);
+  assert.deepEqual(partialResult.structuredContent?.campaign_ids, [CAMPAIGN_ID, OTHER_CAMPAIGN_ID]);
+  assert.equal(partialResult.structuredContent?.article_queue_available, false);
+  assert.equal(partialResult.structuredContent?.article_queue_error, 'Presscart API is unavailable');
+  assert.doesNotMatch(readTextContent(partialResult), /secret-db-crash/);
+  const queue = partialResult.structuredContent?.article_queue as Array<Record<string, unknown>>;
+  assert.equal(queue.length, 1);
+  assert.equal(queue[0]?.campaign_id, CAMPAIGN_ID);
+
+  // Mismatched campaign_ids count (2 groups sent, 1 returned) triggers recovery guidance without fetching articles.
+  const { result: mismatchResult, calls: mismatchCalls } = await callTool(
+    'add_order_items_to_campaign',
+    {
+      team_slug: TEAM_SLUG,
+      profile_id: PROFILE_ID,
+      order_id: ORDER_ID,
+      groups: [
+        { campaign_id: CAMPAIGN_ID, order_item_ids: [BASE_ITEM] },
+        { campaign_name: 'Second Launch', order_item_ids: [BASE_ITEM_2] },
+      ],
+    },
+    call => (call.method === 'POST' ? jsonResponse({ campaign_ids: [CAMPAIGN_ID] }) : respondForUpload(call))
+  );
+
+  assert.equal(mismatchResult.isError, true);
+  assert.match(readTextContent(mismatchResult), NO_CAMPAIGN_ID_ERROR);
+  assert.equal(mismatchCalls.length, 2);
+  assert.equal(mismatchCalls.at(-1)?.method, 'POST');
+});
+
+test('add_order_items_to_campaign validates duplicate and invalid top-level order_item_ids', async () => {
+  const { result: dupResult, calls: dupCalls } = await callTool(
+    'add_order_items_to_campaign',
+    {
+      team_slug: TEAM_SLUG,
+      profile_id: PROFILE_ID,
+      order_id: ORDER_ID,
+      campaign_name: 'Launch',
+      order_item_ids: [BASE_ITEM, BASE_ITEM.toUpperCase()],
+    },
+    call => respondForUpload(call)
+  );
+  assert.equal(dupResult.isError, true);
+  assert.match(readTextContent(dupResult), /must be unique/i);
+  assert.equal(dupCalls.length, 0);
+
+  const { result: badItemResult, calls: badItemCalls } = await callTool(
+    'add_order_items_to_campaign',
+    {
+      team_slug: TEAM_SLUG,
+      profile_id: PROFILE_ID,
+      order_id: ORDER_ID,
+      campaign_name: 'Launch',
+      order_item_ids: [ASSIGNED_ITEM],
+    },
+    call => respondForUpload(call)
+  );
+  assert.equal(badItemResult.isError, true);
+  assert.match(readTextContent(badItemResult), /not unassigned placements/i);
+  assert.equal(postCalls(badItemCalls).length, 0);
+});

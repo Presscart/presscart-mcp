@@ -240,3 +240,301 @@ test('list_publisher_articles strips internal URLs and unsafe live_url even when
     },
   );
 });
+
+const PROFILE_ID = '11111111-1111-4111-8111-111111111111';
+const CAMPAIGN_ID = '22222222-2222-4222-8222-222222222222';
+
+test('get_article returns sanitized buyer view with campaign article_page_url and strips Google Doc URLs', async () => {
+  const tool = getTool('get_article');
+  assert.equal(tool.config.annotations.readOnlyHint, true);
+  assert.match(tool.config.description, /article_page_url/);
+  assert.match(tool.config.description, /Presscart/i);
+
+  const briefFile = { id: 'brief-1', name: 'Brief.pdf', file_url: 'https://files.example/brief.pdf' };
+  const draftFiles = [{ id: 'file-1', name: 'Draft.docx', file_url: 'https://files.example/draft.docx' }];
+
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        id: article.article_id,
+        name: 'Launch Feature',
+        profile_id: PROFILE_ID,
+        campaign_id: CAMPAIGN_ID,
+        brief_google_doc_url: docUrl,
+        draft_google_doc_url: docUrl,
+        google_doc_url: docUrl,
+        brief_file: briefFile,
+        files: draftFiles,
+        live_url: 'https://outlet.example/launch-feature',
+        writer: { id: 'writer-1', first_name: 'Alex', email: 'alex@example.com' },
+        stripe_customer_id: 'cus_secret',
+        status: { name: 'Draft Ready for Review', prefix: 'draft-ready-for-review' },
+      }),
+    async calls => {
+      const result = await tool.handler(article, extra);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.method, 'GET');
+      assert.equal(calls[0]?.url.pathname, `/teams/${article.team_slug}/articles/${article.article_id}`);
+
+      const data = result.structuredContent;
+      assert.equal(
+        data.article_page_url,
+        `https://app.presscart.test/${article.team_slug}/profiles/${PROFILE_ID}/campaigns/${CAMPAIGN_ID}/articles/${article.article_id}`
+      );
+      assert.equal(data.live_url, 'https://outlet.example/launch-feature');
+      assert.equal('brief_google_doc_url' in data, false);
+      assert.equal('draft_google_doc_url' in data, false);
+      assert.equal('google_doc_url' in data, false);
+      assert.equal('stripe_customer_id' in data, false);
+      assert.deepEqual(data.writer, { id: 'writer-1', first_name: 'Alex' });
+      assert.deepEqual(data.brief_file, briefFile);
+      assert.deepEqual(data.files, draftFiles);
+    }
+  );
+});
+
+test('get_article buyer view nullifies unsafe live_url and omits article_page_url when campaign context is missing', async () => {
+  const tool = getTool('get_article');
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        id: article.article_id,
+        name: 'Untitled',
+        profile_id: '',
+        campaign_id: CAMPAIGN_ID,
+        live_url: 'javascript:alert(1)',
+        draft_google_doc_url: docUrl,
+        live_article_check: {
+          status: 'passed',
+          audience_messages: {
+            client: { title: 'Verified live', body: 'Your article is live.' },
+          },
+          issues: [],
+        },
+        brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
+        files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
+      }),
+    async () => {
+      const result = await tool.handler(article, extra);
+      assert.equal(result.structuredContent.article_page_url, null);
+      assert.equal(result.structuredContent.live_url, null);
+      assert.equal('draft_google_doc_url' in result.structuredContent, false);
+      // Client live_article_check must NOT misclassify the response as publisher view.
+      assert.ok(result.structuredContent.brief_file);
+      assert.ok(result.structuredContent.files);
+    }
+  );
+});
+
+test('get_article strips brief_file, files, and Google Doc URLs for publisher views detected via publisher_payout or live_article_check', async () => {
+  const tool = getTool('get_article');
+  const publisherResponses = [
+    {
+      label: 'publisher_payout number',
+      payload: {
+        id: article.article_id,
+        name: 'Publisher Story',
+        profile_id: PROFILE_ID,
+        campaign_id: CAMPAIGN_ID,
+        publisher_payout: 450,
+        brief_google_doc_url: docUrl,
+        draft_google_doc_url: docUrl,
+        google_doc_url: docUrl,
+        brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
+        files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
+        live_url: 'https://outlet.example/published',
+      },
+    },
+    {
+      label: 'publisher_payout null',
+      payload: {
+        id: article.article_id,
+        name: 'Publisher Story Null Payout',
+        profile_id: PROFILE_ID,
+        campaign_id: CAMPAIGN_ID,
+        publisher_payout: null,
+        draft_google_doc_url: docUrl,
+        brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
+        files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
+        live_url: 'javascript:alert(1)',
+      },
+    },
+    {
+      label: 'publisher live_article_check audience',
+      payload: {
+        id: article.article_id,
+        name: 'Publisher Live Check Story',
+        profile_id: PROFILE_ID,
+        campaign_id: CAMPAIGN_ID,
+        live_article_check: {
+          status: 'needs_review',
+          audience_messages: {
+            publisher: { title: 'Backlink missing', body: 'Check the published article.' },
+          },
+          issues: [{ issue_type: 'missing_backlink', severity: 'error', title: 'Missing link' }],
+        },
+        brief_google_doc_url: docUrl,
+        draft_google_doc_url: docUrl,
+        google_doc_url: docUrl,
+        brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
+        files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
+        live_url: 'https://outlet.example/live',
+      },
+    },
+  ];
+
+  for (const testCase of publisherResponses) {
+    await withStubbedFetch(
+      () => jsonResponse(testCase.payload),
+      async () => {
+        const result = await tool.handler(article, extra);
+        const data = result.structuredContent;
+        assert.equal(
+          data.article_page_url,
+          `https://app.presscart.test/publisher/articles/${article.article_id}`,
+          testCase.label
+        );
+        assert.equal('brief_google_doc_url' in data, false, testCase.label);
+        assert.equal('draft_google_doc_url' in data, false, testCase.label);
+        assert.equal('google_doc_url' in data, false, testCase.label);
+        assert.equal('brief_file' in data, false, testCase.label);
+        assert.equal('files' in data, false, testCase.label);
+        assert.equal(
+          data.live_url,
+          testCase.payload.live_url.startsWith('https://') ? testCase.payload.live_url : null,
+          testCase.label
+        );
+      }
+    );
+  }
+});
+
+test('get_article_order_line_items fetches order line items, normalizes prices, and strips sensitive fields', async () => {
+  const tool = getTool('get_article_order_line_items');
+  assert.equal(tool.config.annotations.readOnlyHint, true);
+
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        article_order_line_item: {
+          id: '33333333-3333-4333-8333-333333333333',
+          order_id: '44444444-4444-4444-8444-444444444444',
+          product_id: '55555555-5555-4555-8555-555555555555',
+          quantity: 1,
+          price: 1500,
+          is_add_on: false,
+          linked_order_line_item_id: null,
+          prices: [{ unit_amount: 1500, currency: 'usd', pricing_tier: 'basic' }],
+          stripe_price_id: 'price_secret',
+        },
+        add_on_order_line_item: {
+          id: '66666666-6666-4666-8666-666666666666',
+          order_id: '44444444-4444-4444-8444-444444444444',
+          product_id: '77777777-7777-4777-8777-777777777777',
+          quantity: 1,
+          price: 250,
+          is_add_on: true,
+          linked_order_line_item_id: '33333333-3333-4333-8333-333333333333',
+          customer_email: 'buyer@example.com',
+        },
+      }),
+    async calls => {
+      const result = await tool.handler(article, extra);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.method, 'GET');
+      assert.equal(
+        calls[0]?.url.pathname,
+        `/teams/${article.team_slug}/articles/${article.article_id}/order-line-items`
+      );
+
+      const lineItem = result.structuredContent.article_order_line_item as Record<string, unknown>;
+      const addOnItem = result.structuredContent.add_on_order_line_item as Record<string, unknown>;
+      assert.equal('stripe_price_id' in lineItem, false);
+      assert.equal('customer_email' in addOnItem, false);
+      assert.deepEqual(lineItem.default_price, {
+        price: 1500,
+        display_price: '$1,500.00',
+        currency: 'USD',
+        pricing_tier: 'basic',
+        is_default_price: true,
+      });
+    }
+  );
+});
+
+test('rename_article sends only { name }, rejects invalid names, and sanitizes the response', async () => {
+  const tool = getTool('rename_article');
+  assert.equal(tool.config.annotations.readOnlyHint, false);
+
+  // Input schema MUST NOT expose content_status_id or live_url.
+  assert.equal('content_status_id' in tool.config.inputSchema, false);
+  assert.equal('live_url' in tool.config.inputSchema, false);
+
+  const schema = z.object(tool.config.inputSchema);
+  assert.equal(schema.safeParse({ ...article, name: '' }).success, false);
+  assert.equal(schema.safeParse({ ...article, name: '   ' }).success, false);
+  assert.equal(schema.safeParse({ ...article, name: 'a'.repeat(501) }).success, false);
+  assert.equal(schema.safeParse({ ...article, name: 'a'.repeat(500) }).success, true);
+
+  const parsedInput = schema.parse({
+    ...article,
+    name: '  Updated Headline  ',
+    content_status_id: '99999999-9999-4999-8999-999999999999',
+    live_url: 'https://evil.example/publish',
+  });
+
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        id: article.article_id,
+        name: 'Updated Headline',
+        brief_google_doc_url: docUrl,
+        draft_google_doc_url: docUrl,
+        google_doc_url: docUrl,
+        contact_email: 'editor@example.com',
+        publisher_payout: 200,
+        brief_file: { id: 'brief-1', file_url: 'https://files.example/brief.pdf' },
+        files: [{ id: 'file-1', file_url: 'https://files.example/draft.docx' }],
+        live_url: 'javascript:alert(1)',
+      }),
+    async calls => {
+      const result = await tool.handler(parsedInput, extra);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.method, 'PUT');
+      assert.equal(calls[0]?.url.pathname, `/teams/${article.team_slug}/articles/${article.article_id}`);
+      assert.deepEqual(JSON.parse(String(calls[0]?.body)), { name: 'Updated Headline' });
+
+      const data = result.structuredContent;
+      assert.equal(data.name, 'Updated Headline');
+      assert.equal('brief_google_doc_url' in data, false);
+      assert.equal('draft_google_doc_url' in data, false);
+      assert.equal('google_doc_url' in data, false);
+      assert.equal('contact_email' in data, false);
+      assert.equal('brief_file' in data, false);
+      assert.equal('files' in data, false);
+      assert.equal(data.live_url, null);
+    }
+  );
+});
+
+test('in-app-only article approval and publisher workflow tools are not registered', () => {
+  const registeredNames = new Set<string>();
+  registerArticleTools(
+    {
+      registerTool(name: string) {
+        registeredNames.add(name);
+      },
+    } as never,
+    {}
+  );
+
+  for (const forbidden of [
+    'approve_article_brief',
+    'approve_article_draft',
+    'request_article_update',
+    'publish_article',
+    'reject_article',
+  ]) {
+    assert.equal(registeredNames.has(forbidden), false, `${forbidden} must not be registered`);
+  }
+});

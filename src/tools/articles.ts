@@ -7,12 +7,15 @@ import {
   type ServerOptions,
 } from '../utils/tool-context.js';
 import {
+  buildCampaignArticlePageUrl,
   buildPublisherArticlePageUrl,
   getArticleLiveUrl,
   omitInternalArticleUrls,
 } from '../utils/article-urls.js';
 import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
 import { assertGoogleDocUrl } from '../utils/file-upload.js';
+import { isRecord } from '../utils/is-record.js';
+import { normalizePriceFields } from '../utils/price-fields.js';
 import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
@@ -98,6 +101,88 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
       const query = appendQueryFilters(params as QueryParams, filters);
       const response = await api.get(teamRoute(team_slug, '/articles'), query);
       return jsonResult(withPublisherArticleUrls(response));
+    }
+  );
+
+  server.registerTool(
+    'get_article',
+    {
+      title: 'Get Article',
+      description:
+        'Fetch status, metadata, compliance/live-check state, and the Presscart article_page_url for one article. Requires article_id; call list_campaign_articles or list_publisher_articles first if you do not have it. Publishers must review, approve, request revisions, decline, or publish articles directly in the Presscart web app at article_page_url; Google Doc links and publisher draft/brief files are never exposed through MCP.',
+      inputSchema: {
+        team_slug: teamSlugSchema,
+        article_id: z
+          .string()
+          .uuid()
+          .describe('Article ID from list_campaign_articles or list_publisher_articles.'),
+      },
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'articles.read');
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.get(
+        teamRoute(input.team_slug, `/articles/${input.article_id}`)
+      );
+      return jsonResult(sanitizeArticleDetailResponse(response, input.team_slug, input.article_id));
+    }
+  );
+
+  server.registerTool(
+    'get_article_order_line_items',
+    {
+      title: 'Get Article Order Line Items',
+      description:
+        'Fetch the article order line item and linked writing add-on line item for one article to check pricing and whether internal writing was purchased. Requires orders.read access and article_id from list_campaign_articles, list_publisher_articles, or get_article.',
+      inputSchema: {
+        team_slug: teamSlugSchema,
+        article_id: z
+          .string()
+          .uuid()
+          .describe('Article ID from list_campaign_articles, list_publisher_articles, or get_article.'),
+      },
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'orders.read');
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.get(
+        teamRoute(input.team_slug, `/articles/${input.article_id}/order-line-items`)
+      );
+      return jsonResult(sanitizeSensitiveFields(normalizePriceFields(response)));
+    }
+  );
+
+  server.registerTool(
+    'rename_article',
+    {
+      title: 'Rename Article',
+      description:
+        'Rename an article by setting a new title (for example, to set a missing title before running start_article_compliance_check). Only updates the article name; does not change article status or publish articles.',
+      inputSchema: {
+        team_slug: teamSlugSchema,
+        article_id: z
+          .string()
+          .uuid()
+          .describe('Article ID from list_campaign_articles or get_article.'),
+        name: z
+          .string()
+          .trim()
+          .min(1)
+          .max(500)
+          .describe('New non-empty title for the article (max 500 characters).'),
+      },
+      annotations: updateTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'articles.update');
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.put(
+        teamRoute(input.team_slug, `/articles/${input.article_id}`),
+        { name: input.name }
+      );
+      return jsonResult(sanitizeArticleMutationResponse(response));
     }
   );
 
@@ -282,6 +367,112 @@ function safeBuildPublisherArticlePageUrl(articleId: string): string | null {
   }
 }
 
+function safeBuildCampaignArticlePageUrl(params: {
+  teamSlug: string;
+  profileId: string;
+  campaignId: string;
+  articleId: string;
+}): string | null {
+  try {
+    return buildCampaignArticlePageUrl(params);
+  } catch {
+    return null;
+  }
+}
+
+function hasPublisherLiveCheckAudience(record: Record<string, unknown>): boolean {
+  const liveCheck = record.live_article_check;
+  if (!isRecord(liveCheck)) return false;
+  if (liveCheck.audience === 'publisher') return true;
+  const audienceMessages = liveCheck.audience_messages;
+  return (
+    isRecord(audienceMessages) &&
+    Object.hasOwn(audienceMessages, 'publisher') &&
+    audienceMessages.publisher !== undefined &&
+    audienceMessages.publisher !== null
+  );
+}
+
+function isPublisherArticleView(record: Record<string, unknown>): boolean {
+  return Object.hasOwn(record, 'publisher_payout') || hasPublisherLiveCheckAudience(record);
+}
+
+function stripPublisherArticleFiles(record: Record<string, unknown>): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    if (key === 'brief_file' || key === 'files') continue;
+    result[key] = record[key];
+  }
+  return result;
+}
+
+function sanitizeArticleDetailResponse(
+  data: unknown,
+  teamSlug: string,
+  requestedArticleId: string
+): unknown {
+  if (!isRecord(data)) return sanitizeSensitiveFields(data);
+
+  const isPublisherView = isPublisherArticleView(data);
+  const withoutInternalUrls = omitInternalArticleUrls(data);
+  const cleaned = isPublisherView
+    ? stripPublisherArticleFiles(withoutInternalUrls)
+    : withoutInternalUrls;
+  const sanitized = sanitizeSensitiveFields(cleaned);
+  if (!isRecord(sanitized)) return sanitized;
+
+  const rawId = Object.hasOwn(data, 'id') ? data.id : requestedArticleId;
+  const articleId = typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : null;
+
+  let articlePageUrl: string | null = null;
+  if (articleId) {
+    if (isPublisherView) {
+      articlePageUrl = safeBuildPublisherArticlePageUrl(articleId);
+    } else {
+      const profileId =
+        typeof data.profile_id === 'string' && data.profile_id.trim().length > 0
+          ? data.profile_id.trim()
+          : null;
+      const campaignId =
+        typeof data.campaign_id === 'string' && data.campaign_id.trim().length > 0
+          ? data.campaign_id.trim()
+          : null;
+      if (profileId && campaignId) {
+        articlePageUrl = safeBuildCampaignArticlePageUrl({
+          teamSlug,
+          profileId,
+          campaignId,
+          articleId,
+        });
+      }
+    }
+  }
+
+  return {
+    ...sanitized,
+    article_page_url: articlePageUrl,
+    live_url: getArticleLiveUrl(data),
+  };
+}
+
+function sanitizeArticleMutationResponse(data: unknown): unknown {
+  if (!isRecord(data)) return sanitizeSensitiveFields(data);
+
+  const isPublisherView = isPublisherArticleView(data);
+  const withoutInternalUrls = omitInternalArticleUrls(data);
+  const cleaned = isPublisherView
+    ? stripPublisherArticleFiles(withoutInternalUrls)
+    : withoutInternalUrls;
+  const sanitized = sanitizeSensitiveFields(cleaned);
+  if (!isRecord(sanitized)) return sanitized;
+
+  return {
+    ...sanitized,
+    ...(Object.hasOwn(data, 'live_url') ? { live_url: getArticleLiveUrl(data) } : {}),
+  };
+}
+
 function withPublisherArticleUrls(data: unknown) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
 
@@ -298,7 +489,7 @@ function withPublisherArticleUrls(data: unknown) {
         typeof article.id === 'string' ? safeBuildPublisherArticlePageUrl(article.id) : null;
 
       return {
-        ...omitInternalArticleUrls(article),
+        ...stripPublisherArticleFiles(omitInternalArticleUrls(article)),
         article_page_url: articlePageUrl,
         live_url: getArticleLiveUrl(article),
       };
