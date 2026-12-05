@@ -4,12 +4,18 @@ import { test } from 'node:test';
 process.env.PRESSCART_API_URL = 'https://api.example.com';
 delete process.env.MCP_DIRECTORY_PROFILES;
 delete process.env.OPENAI_APPS_CHALLENGE_TOKEN;
+delete process.env.POSTHOG_KEY;
 delete process.env.POSTHOG_PROJECT_TOKEN;
 delete process.env.POSTHOG_HOST;
 delete process.env.POSTHOG_MCP_SERVER_BUILD;
 
-const { booleanEnvSchema, env, optionalTrimmedEnvSchema, optionalTrimmedUrlEnvSchema } =
-  await import('./env.js');
+const {
+  booleanEnvSchema,
+  env,
+  optionalTrimmedEnvSchema,
+  optionalTrimmedUrlEnvSchema,
+  resolvePostHogProjectToken,
+} = await import('./env.js');
 
 test('parses explicit true environment values', () => {
   for (const value of [true, 'true', '1']) {
@@ -48,6 +54,54 @@ test('defaults PostHog analytics env vars to undefined when unset', () => {
   assert.equal(env.POSTHOG_PROJECT_TOKEN, undefined);
   assert.equal(env.POSTHOG_HOST, undefined);
   assert.equal(env.POSTHOG_MCP_SERVER_BUILD, undefined);
+});
+
+test('resolvePostHogProjectToken returns trimmed POSTHOG_KEY when set alone', () => {
+  assert.equal(
+    resolvePostHogProjectToken({ POSTHOG_KEY: '  phc_key_only\n' }),
+    'phc_key_only',
+  );
+});
+
+test('resolvePostHogProjectToken returns trimmed POSTHOG_PROJECT_TOKEN when set alone', () => {
+  assert.equal(
+    resolvePostHogProjectToken({ POSTHOG_PROJECT_TOKEN: '  phc_alias_only\n' }),
+    'phc_alias_only',
+  );
+});
+
+test('resolvePostHogProjectToken prefers POSTHOG_KEY when both are set', () => {
+  assert.equal(
+    resolvePostHogProjectToken({
+      POSTHOG_KEY: '  phc_primary\n',
+      POSTHOG_PROJECT_TOKEN: 'phc_alias',
+    }),
+    'phc_primary',
+  );
+});
+
+test('resolvePostHogProjectToken falls back to POSTHOG_PROJECT_TOKEN when POSTHOG_KEY is blank', () => {
+  for (const blankKey of ['', '   ', '\n\t']) {
+    assert.equal(
+      resolvePostHogProjectToken({
+        POSTHOG_KEY: blankKey,
+        POSTHOG_PROJECT_TOKEN: '  phc_fallback\n',
+      }),
+      'phc_fallback',
+    );
+  }
+});
+
+test('resolvePostHogProjectToken returns undefined when both are unset or blank', () => {
+  assert.equal(resolvePostHogProjectToken({}), undefined);
+  assert.equal(
+    resolvePostHogProjectToken({ POSTHOG_KEY: undefined, POSTHOG_PROJECT_TOKEN: undefined }),
+    undefined,
+  );
+  assert.equal(
+    resolvePostHogProjectToken({ POSTHOG_KEY: '   ', POSTHOG_PROJECT_TOKEN: '\n' }),
+    undefined,
+  );
 });
 
 test('treats blank optional URL values as unset, trims valid URLs, and rejects invalid URLs', () => {

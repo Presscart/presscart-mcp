@@ -1,7 +1,7 @@
 // Production Worker that fronts the presscart-mcp container.
 // Set CLOUDFLARE_ACCOUNT_ID in the shell or CI instead of committing an account id.
 // The secret MCP_INTERNAL_AUTH_TOKEN is set with `wrangler secret put` and is kept across deploys.
-// The secret POSTHOG_PROJECT_TOKEN is set with `wrangler secret put POSTHOG_PROJECT_TOKEN` and is kept across deploys.
+// The secret POSTHOG_KEY (matching presscart-app; POSTHOG_PROJECT_TOKEN is also supported as an alias) is set with `wrangler secret put POSTHOG_KEY` and is kept across deploys.
 // Routes and custom domains are managed in the Cloudflare dashboard, so none are listed here.
 {
   "name": "presscart-mcp",

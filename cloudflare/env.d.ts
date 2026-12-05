@@ -15,6 +15,7 @@ interface Env {
   MCP_SESSION_IDLE_TTL_MS?: string;
   OPENAI_APPS_CHALLENGE_TOKEN?: string;
   POSTHOG_HOST?: string;
+  POSTHOG_KEY?: string;
   POSTHOG_MCP_SERVER_BUILD?: string;
   POSTHOG_PROJECT_TOKEN?: string;
   PRESSCART_API_URL: string;
