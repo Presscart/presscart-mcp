@@ -1,8 +1,8 @@
 {
   "extends": "../tsconfig.json",
   "compilerOptions": {
-    "rootDir": ".",
+    "rootDir": "..",
     "noEmit": true
   },
-  "include": ["./forwarding.ts", "./readiness.ts", "./*.test.ts"]
+  "include": ["./forwarding.ts", "./readiness.ts", "./runtime.ts", "./*.test.ts"]
 }
