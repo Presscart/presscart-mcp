@@ -34,12 +34,33 @@ const APPROVAL_ID = '55555555-5555-4555-8555-555555555555';
 const USER_SUB = '66666666-6666-4666-8666-666666666666';
 const DCR_CLIENT_ID = '77777777-7777-4777-8777-777777777777';
 
+type WranglerEnvConfig = {
+  name?: string;
+  workers_dev?: boolean;
+  preview_urls?: boolean;
+  triggers?: { crons?: string[] };
+  vars?: Record<string, string>;
+  ratelimits?: Array<{
+    name: string;
+    namespace_id: string;
+    simple: { limit: number; period: number };
+  }>;
+  services?: Array<{
+    binding: string;
+    service: string;
+  }>;
+  durable_objects?: { bindings?: Array<{ name: string; class_name: string }> };
+  exports?: Record<string, Record<string, unknown>>;
+  containers?: unknown;
+};
+
 type WranglerConfig = {
   name: string;
   main: string;
   compatibility_date: string;
   compatibility_flags: string[];
   workers_dev: boolean;
+  preview_urls?: boolean;
   triggers?: { crons?: string[] };
   vars: Record<string, string>;
   ratelimits?: Array<{
@@ -54,6 +75,7 @@ type WranglerConfig = {
   durable_objects?: { bindings?: Array<{ name: string; class_name: string }> };
   exports?: Record<string, Record<string, unknown>>;
   containers?: unknown;
+  env?: Record<string, WranglerEnvConfig>;
 };
 
 type TeamGate = {
@@ -598,7 +620,7 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
   const wranglerConfig = loadWranglerConfig();
   const bundle = await bundleWorkerForWorkerd();
 
-  await t.test('validates production wrangler.jsonc contract and workerd bundle shims', () => {
+  await t.test('validates production and staging wrangler.jsonc contracts and workerd bundle shims', () => {
     assert.equal(wranglerConfig.compatibility_date, '2026-10-22');
     assert.ok(wranglerConfig.compatibility_flags.includes('nodejs_als'));
     assert.ok(wranglerConfig.compatibility_flags.includes('enable_request_signal'));
@@ -626,6 +648,57 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
         { name: 'OAUTH_TOKEN_LIMITER', namespace_id: '3103', simple: { limit: 120, period: 60 } },
       ],
     );
+
+    const stagingConfig = wranglerConfig.env?.staging;
+    assert.ok(stagingConfig !== undefined, 'wrangler.jsonc must define explicit env.staging');
+    assert.equal(stagingConfig.name, 'presscart-mcp-staging');
+    assert.equal(stagingConfig.workers_dev, true);
+    assert.equal(stagingConfig.preview_urls, false);
+    assert.deepEqual(stagingConfig.triggers?.crons, []);
+    assert.deepEqual(stagingConfig.services, [
+      { binding: 'PRESSCART_API', service: 'presscart-api-staging' },
+    ]);
+    assert.deepEqual(
+      stagingConfig.ratelimits?.map(entry => ({
+        name: entry.name,
+        namespace_id: entry.namespace_id,
+        simple: entry.simple,
+      })),
+      [
+        { name: 'OAUTH_AUTHORIZE_LIMITER', namespace_id: '3111', simple: { limit: 60, period: 60 } },
+        { name: 'OAUTH_REGISTER_LIMITER', namespace_id: '3112', simple: { limit: 20, period: 60 } },
+        { name: 'OAUTH_TOKEN_LIMITER', namespace_id: '3113', simple: { limit: 120, period: 60 } },
+      ],
+    );
+    assert.deepEqual(stagingConfig.durable_objects, {
+      bindings: [{ name: 'MCP_CONTAINER', class_name: 'McpContainer' }],
+    });
+    assert.deepEqual(stagingConfig.exports?.McpContainer, {
+      type: 'durable-object',
+      storage: 'sqlite',
+    });
+    assert.equal(
+      stagingConfig.vars?.MCP_ALLOWED_HOSTS,
+      'mcp-staging.presscart.com,presscart-mcp-staging.edgar-e6b.workers.dev',
+    );
+    assert.equal(stagingConfig.vars?.MCP_DIRECTORY_PROFILES, 'openai,claude-directory');
+    assert.equal(
+      stagingConfig.vars?.MCP_OAUTH_ISSUER_URL,
+      'https://wwdegqpmflgnuwycbglh.supabase.co/auth/v1',
+    );
+    assert.equal(
+      stagingConfig.vars?.MCP_SERVER_URL,
+      'https://presscart-mcp-staging.edgar-e6b.workers.dev/mcp',
+    );
+    assert.equal(
+      stagingConfig.vars?.MCP_OAUTH_AUDIENCE,
+      'https://presscart-mcp-staging.edgar-e6b.workers.dev/mcp',
+    );
+    assert.equal(
+      stagingConfig.vars?.PRESSCART_API_URL,
+      'https://presscart-api-staging.edgar-e6b.workers.dev',
+    );
+    assert.equal(stagingConfig.vars?.PRESSCART_APP_URL, 'https://staging.presscart.com');
 
     assert.ok(
       bundle.inputFiles.some(file => file.endsWith('shimsWorkerd.mjs')),
