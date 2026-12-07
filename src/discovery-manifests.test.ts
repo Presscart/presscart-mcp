@@ -50,6 +50,21 @@ async function readRepoFile(relativePath: string): Promise<string> {
   return readFile(new URL(relativePath, REPO_ROOT), 'utf8');
 }
 
+function matchesDockerignorePattern(rawPattern: string, filePath: string): boolean {
+  const normalized = rawPattern.replace(/^(?:\.\/|\/)+/, '').replace(/\/+$/, '');
+  if (normalized.length === 0) return false;
+
+  const escaped = normalized.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  const regexSource = escaped.replace(/\*\*\/|\*\*|\*|\?/g, (token) => {
+    if (token === '**/') return '(?:.*/)?';
+    if (token === '**') return '.*';
+    if (token === '*') return '[^/]*';
+    return '[^/]';
+  });
+
+  return new RegExp(`^${regexSource}$`).test(filePath);
+}
+
 test('glama.json declares the Glama server schema and both maintainers', async () => {
   const raw = await readRepoFile('glama.json');
   const manifest = glamaManifestSchema.parse(JSON.parse(raw));
@@ -89,6 +104,22 @@ test('llms-install.md provides a valid Cline streamableHttp config without hyphe
   assert.doesNotMatch(content, /streamable-http/i);
   assert.match(content, /OAuth 2\.1/i);
   assert.match(content, /no manual API key/i);
+  assert.match(content, /MCP Servers/i);
+
+  const authenticateIndex = content.search(/click\s+\*\*Authenticate\*\*/i);
+  const browserSignInIndex = content.search(/complete\s+OAuth 2\.1\s+sign-in[^\n]*browser/i);
+  assert.ok(
+    authenticateIndex >= 0,
+    'expected llms-install.md to instruct clicking **Authenticate**',
+  );
+  assert.ok(
+    browserSignInIndex >= 0,
+    'expected llms-install.md to describe completing OAuth 2.1 sign-in in the browser',
+  );
+  assert.ok(
+    authenticateIndex < browserSignInIndex,
+    'expected llms-install.md to instruct clicking **Authenticate** before completing browser sign-in',
+  );
 
   const jsonBlockMatch = content.match(/```json\r?\n([\s\S]*?)\r?\n```/);
   assert.ok(jsonBlockMatch?.[1], 'expected a copy-pasteable ```json snippet in llms-install.md');
@@ -212,4 +243,60 @@ test('scripts/sync-version.mjs updates src/version.ts and gemini-extension.json 
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
+});
+
+test('Dockerfile copies gemini-extension.json into builder before npm run build and .dockerignore keeps it', async () => {
+  const [dockerfile, dockerignore] = await Promise.all([
+    readRepoFile('Dockerfile'),
+    readRepoFile('.dockerignore'),
+  ]);
+
+  const dockerfileLines = dockerfile
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'));
+
+  const builderStart = dockerfileLines.findIndex((line) => /^FROM\s+.+\s+AS\s+builder$/i.test(line));
+  assert.ok(builderStart >= 0, 'expected a builder stage in Dockerfile');
+
+  const nextStageOffset = dockerfileLines
+    .slice(builderStart + 1)
+    .findIndex((line) => /^FROM\s+/i.test(line));
+  const builderLines =
+    nextStageOffset === -1
+      ? dockerfileLines.slice(builderStart + 1)
+      : dockerfileLines.slice(builderStart + 1, builderStart + 1 + nextStageOffset);
+
+  const buildIndex = builderLines.findIndex((line) => /^RUN\s+npm\s+run\s+build\b/.test(line));
+  assert.ok(buildIndex >= 0, 'expected RUN npm run build in Dockerfile builder stage');
+
+  const copyGeminiIndex = builderLines.findIndex((line) => {
+    if (!/^COPY\s+/i.test(line)) return false;
+    const args = line
+      .replace(/^COPY\s+/i, '')
+      .split(/\s+/)
+      .filter((token) => !token.startsWith('--'));
+    const sources = args.slice(0, -1);
+    return sources.some(
+      (src) => src === 'gemini-extension.json' || src === './gemini-extension.json',
+    );
+  });
+
+  assert.ok(
+    copyGeminiIndex >= 0 && copyGeminiIndex < buildIndex,
+    'expected Dockerfile builder stage to COPY gemini-extension.json before RUN npm run build',
+  );
+
+  let isIgnored = false;
+  for (const rawLine of dockerignore.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0 || line.startsWith('#')) continue;
+    const isNegation = line.startsWith('!');
+    const pattern = isNegation ? line.slice(1).trim() : line;
+    if (matchesDockerignorePattern(pattern, 'gemini-extension.json')) {
+      isIgnored = !isNegation;
+    }
+  }
+
+  assert.equal(isIgnored, false, 'expected .dockerignore not to ignore gemini-extension.json');
 });

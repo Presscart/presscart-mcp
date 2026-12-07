@@ -19,6 +19,6 @@ Presscart MCP is a hosted remote MCP server using Streamable HTTP and OAuth 2.1.
 
    Use camelCase `"type": "streamableHttp"` so Cline connects over Streamable HTTP instead of falling back to SSE.
 
-2. Authentication uses OAuth 2.1 browser sign-in — no manual API key header is required. When your client connects, complete sign-in with your Presscart account in the browser window that opens.
+2. No manual API key header is required. Open Cline's MCP Servers panel, click **Authenticate** on the `presscart` server entry, and complete OAuth 2.1 sign-in with your Presscart account in the browser window that opens.
 
 3. Full setup guide and client documentation: https://docs.presscart.com/ai/mcp-server
