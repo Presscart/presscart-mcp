@@ -17,8 +17,7 @@ import {
 import { defineDirectoryTool, directoryPaginationSchema, directoryTeamSlugSchema } from './definition.js';
 
 const campaignIdSchema = z
-  .string()
-  .uuid()
+  .guid()
   .describe('Campaign id from list_campaigns or get_order.');
 
 export const listCampaignsTool = defineDirectoryTool({
@@ -28,7 +27,7 @@ export const listCampaignsTool = defineDirectoryTool({
     "List a profile's campaigns: id, name, reference, created and updated dates, article_count, and published_count (articles with a live URL). Requires team_slug from list_teams and profile_id from list_profiles. Next: get_campaign for details, list_campaign_articles for each article's status.",
   inputSchema: {
     team_slug: directoryTeamSlugSchema,
-    profile_id: z.string().uuid().describe('Profile id from list_profiles or list_teams.'),
+    profile_id: z.guid().describe('Profile id from list_profiles or list_teams.'),
     ...directoryPaginationSchema,
     search: z
       .string()
@@ -74,8 +73,7 @@ export const listCampaignArticlesTool = defineDirectoryTool({
     team_slug: directoryTeamSlugSchema,
     campaign_id: campaignIdSchema,
     profile_id: z
-      .string()
-      .uuid()
+      .guid()
       .optional()
       .describe('Optional profile id; when provided, each article includes article_page_url.'),
     ...directoryPaginationSchema,
@@ -87,11 +85,15 @@ export const listCampaignArticlesTool = defineDirectoryTool({
       teamRoute(input.team_slug, `/campaigns/${encodeURIComponent(input.campaign_id)}/articles`),
       { limit: input.limit, page: input.page }
     );
-    return buildListCampaignArticlesResult(response, {
-      teamSlug: input.team_slug,
-      campaignId: input.campaign_id,
-      profileId: input.profile_id,
-    });
+    return buildListCampaignArticlesResult(
+      response,
+      {
+        teamSlug: input.team_slug,
+        campaignId: input.campaign_id,
+        profileId: input.profile_id,
+      },
+      options.runtimeEnv
+    );
   },
 });
 

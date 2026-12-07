@@ -1,144 +1,124 @@
-import { parseEnabledDirectoryProfiles } from './directory/policy.js';
-import { env } from './env.js';
-import { createHttpApp, type HttpAppOAuthConfig } from './http-app.js';
-import {
-  resolveOAuthAudiences,
-  validatePublicOAuthUrl,
-  validateUpstreamIssuer,
-} from './oauth-protocol.js';
-import { SupabaseOAuthVerifier } from './supabase-oauth.js';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { TLSSocket } from 'node:tls';
 
-const SESSION_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
-const KNOWN_REMOTE_MCP_CLIENT_ORIGINS = ['https://claude.ai', 'https://claude.com'];
+import { getRequestListener } from '@hono/node-server';
 
-const mcpServerUrl = resolveMcpServerUrl();
-const directoryProfiles = parseEnabledDirectoryProfiles(env.MCP_DIRECTORY_PROFILES);
-const oauthConfig = resolveOAuthRuntimeConfig();
-const allowedOrigins = resolveAllowedOrigins(mcpServerUrl);
+import { getProcessEnv } from './env.js';
+import { createHttpApp } from './http-app.js';
+import { isNodeRequestSecure, resolveNodeClientIp } from './node-proxy.js';
+import { resolveRuntimeConfig, toHttpAppConfig } from './runtime-config.js';
 
-const httpApp = createHttpApp({
-  host: env.MCP_HOST,
-  mcpServerUrl,
-  allowedHosts: env.MCP_ALLOWED_HOSTS ? resolveAllowedHostnames(mcpServerUrl) : undefined,
-  allowedOrigins,
-  sessionIdleTtlMs: env.MCP_SESSION_IDLE_TTL_MS,
-  presscartApiUrl: env.PRESSCART_API_URL,
-  presscartApiTimeoutMs: env.PRESSCART_API_TIMEOUT_MS,
-  directoryProfiles,
-  oauth: oauthConfig,
-  openaiAppsChallengeToken: env.OPENAI_APPS_CHALLENGE_TOKEN,
+const TOKEN_CACHE_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
+const SHUTDOWN_TIMEOUT_MS = 10_000;
+
+const appEnv = getProcessEnv();
+const runtime = resolveRuntimeConfig(appEnv);
+
+const incomingByRequest = new WeakMap<Request, IncomingMessage>();
+
+const httpApp = createHttpApp(
+  toHttpAppConfig(runtime, {
+    resolveClientIp: request =>
+      resolveNodeClientIp(
+        request,
+        incomingByRequest.get(request)?.socket.remoteAddress,
+        runtime.trustProxy,
+      ),
+    isSecureRequest: request => {
+      const incoming = incomingByRequest.get(request);
+      return isNodeRequestSecure(
+        request,
+        (incoming?.socket as TLSSocket | undefined)?.encrypted === true,
+        incoming?.socket.remoteAddress,
+        runtime.trustProxy,
+      );
+    },
+  }),
+);
+
+const requestListener = getRequestListener(
+  (request, bindings) => {
+    const incoming = 'incoming' in bindings ? (bindings.incoming as IncomingMessage) : undefined;
+    if (incoming !== undefined) {
+      incomingByRequest.set(request, incoming);
+    }
+    return httpApp.fetch(request, incoming?.url);
+  },
+  { overrideGlobalObjects: false },
+);
+
+const server = createServer((incoming, outgoing) => {
+  // Validate Host before @hono/node-server constructs new URL(), so malformed Host headers
+  // (e.g. userinfo, path, out-of-range port, obfuscated IPv4) receive 403 JSON-RPC consistently.
+  const hostRejection = httpApp.validateHostHeader(incoming.headers.host);
+  if (hostRejection !== undefined) {
+    void writeWebResponse(hostRejection, outgoing);
+    return;
+  }
+  void requestListener(incoming, outgoing);
 });
 
-const cleanupTimer = setInterval(() => httpApp.cleanupExpiredState(), SESSION_CLEANUP_INTERVAL_MS);
+const cleanupTimer = setInterval(
+  () => httpApp.cleanupExpiredState(),
+  TOKEN_CACHE_CLEANUP_INTERVAL_MS,
+);
 cleanupTimer.unref();
 
-// Express 5 passes bind errors (e.g. EADDRINUSE) to this callback instead of throwing.
-const server = httpApp.app.listen(env.MCP_PORT, env.MCP_HOST, error => {
-  if (error) {
-    console.error(`Presscart MCP server failed to listen on ${env.MCP_HOST}:${env.MCP_PORT}: ${error.message}`);
-    process.exit(1);
+server.on('error', (error: NodeJS.ErrnoException) => {
+  console.error(
+    `Presscart MCP server failed to listen on ${runtime.host}:${runtime.port}: ${error.message}`,
+  );
+  process.exit(1);
+});
+
+server.listen(runtime.port, runtime.host, () => {
+  console.info(`Presscart MCP server listening on http://${runtime.host}:${runtime.port}/mcp`);
+  if (runtime.analytics) {
+    console.info('PostHog MCP analytics enabled.');
   }
-  console.info(`Presscart MCP server listening on http://${env.MCP_HOST}:${env.MCP_PORT}/mcp`);
-  for (const profile of directoryProfiles) {
+  for (const profile of runtime.directoryProfiles) {
     console.info(`Directory profile "${profile.id}" mounted at ${profile.path}`);
   }
 });
 
+let shuttingDown = false;
 process.on('SIGINT', () => void shutdown());
 process.on('SIGTERM', () => void shutdown());
 
 async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const forceExitTimer = setTimeout(() => process.exit(1), SHUTDOWN_TIMEOUT_MS);
+  forceExitTimer.unref();
   clearInterval(cleanupTimer);
-  await httpApp.closeAllSessions();
-  server.close(() => process.exit(0));
-}
 
-function resolveMcpServerUrl() {
-  if (env.MCP_SERVER_URL) return new URL(env.MCP_SERVER_URL);
-
-  const host =
-    env.MCP_HOST === '0.0.0.0' || env.MCP_HOST === '::' ? '127.0.0.1' : env.MCP_HOST;
-  const protocol = host === '127.0.0.1' || host === 'localhost' || host === '::1' ? 'http' : 'https';
-  return new URL(`${protocol}://${host}:${env.MCP_PORT}/mcp`);
-}
-
-function resolveIssuerUrl() {
-  if (!env.MCP_OAUTH_ISSUER_URL) {
-    throw new Error('MCP_OAUTH_ISSUER_URL is required when MCP_OAUTH_ENABLED=true.');
-  }
-
-  return new URL(env.MCP_OAUTH_ISSUER_URL);
-}
-
-function resolveOAuthRuntimeConfig(): HttpAppOAuthConfig | undefined {
-  if (env.MCP_OAUTH_TRANSLATOR_ENABLED && !env.MCP_OAUTH_ENABLED) {
-    throw new Error('MCP_OAUTH_TRANSLATOR_ENABLED requires MCP_OAUTH_ENABLED=true.');
-  }
-
-  if (!env.MCP_OAUTH_ENABLED) return undefined;
-
-  validatePublicOAuthUrl(mcpServerUrl, 'MCP_SERVER_URL');
-  const issuer = resolveIssuerUrl();
-  validateUpstreamIssuer(issuer);
-  const resource = new URL(env.MCP_OAUTH_AUDIENCE);
-  validatePublicOAuthUrl(resource, 'MCP_OAUTH_AUDIENCE');
-  validateOAuthResourceUrl(resource, mcpServerUrl);
-  const legacy = env.MCP_OAUTH_LEGACY_AUDIENCE
-    ? new URL(env.MCP_OAUTH_LEGACY_AUDIENCE)
-    : undefined;
-  const audiences = resolveOAuthAudiences({
-    resource,
-    serverUrl: mcpServerUrl,
-    legacyAudience: legacy,
+  const serverClosed = new Promise<void>(resolve => {
+    server.close(() => resolve());
   });
-  return {
-    issuer,
-    resource,
-    audiences,
-    translatorEnabled: env.MCP_OAUTH_TRANSLATOR_ENABLED,
-    upstreamTimeoutMs: env.MCP_OAUTH_UPSTREAM_TIMEOUT_MS,
-    createVerifier: ({ resource: verifierResource, audiences: verifierAudiences }) =>
-      new SupabaseOAuthVerifier({
-        issuerUrl: issuer,
-        audiences: verifierAudiences,
-        resource: verifierResource,
-      }),
-  };
-}
 
-function validateOAuthResourceUrl(resource: URL, serverUrl: URL) {
-  if (normalizeUrlForComparison(resource) !== normalizeUrlForComparison(serverUrl)) {
-    throw new Error(
-      'MCP_OAUTH_AUDIENCE must match MCP_SERVER_URL, allowing only a trailing-slash difference.'
+  await httpApp.close();
+
+  try {
+    await runtime.analytics?.shutdown();
+  } catch (error) {
+    const reason =
+      error instanceof Error || error instanceof DOMException ? error.name : typeof error;
+    console.warn(
+      JSON.stringify({ message: 'Failed to shut down PostHog MCP analytics cleanly.', reason }),
     );
   }
+
+  await serverClosed;
+  clearTimeout(forceExitTimer);
+  process.exit(0);
 }
 
-function normalizeUrlForComparison(url: URL) {
-  return url.href.endsWith('/') ? url.href.slice(0, -1) : url.href;
-}
-
-function resolveAllowedHostnames(serverUrl: URL) {
-  if (env.MCP_ALLOWED_HOSTS) return parseCsvList(env.MCP_ALLOWED_HOSTS);
-  return [serverUrl.hostname];
-}
-
-function resolveAllowedOrigins(serverUrl: URL) {
-  if (env.MCP_ALLOWED_ORIGINS) return parseCsvList(env.MCP_ALLOWED_ORIGINS);
-
-  if (serverUrl.hostname === '127.0.0.1' || serverUrl.hostname === 'localhost' || serverUrl.hostname === '::1') {
-    return [
-      `${serverUrl.protocol}//127.0.0.1:${serverUrl.port}`,
-      `${serverUrl.protocol}//localhost:${serverUrl.port}`,
-    ];
-  }
-
-  return [serverUrl.origin, ...KNOWN_REMOTE_MCP_CLIENT_ORIGINS];
-}
-
-function parseCsvList(value: string) {
-  return value
-    .split(',')
-    .map(entry => entry.trim())
-    .filter(Boolean);
+async function writeWebResponse(response: Response, outgoing: ServerResponse): Promise<void> {
+  const headers: Record<string, string> = {};
+  response.headers.forEach((value, key) => {
+    headers[key] = value;
+  });
+  const body = Buffer.from(await response.arrayBuffer());
+  outgoing.writeHead(response.status, headers);
+  outgoing.end(body);
 }

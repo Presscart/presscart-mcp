@@ -1,6 +1,7 @@
-import { isIP } from 'node:net';
-
 import { z } from 'zod';
+
+import { utf8ByteLength } from './utils/base64.js';
+import { isLoopbackHostname } from './utils/network.js';
 
 export const FACADE_SCOPE = 'profile offline_access';
 export const UPSTREAM_SCOPE = 'profile';
@@ -15,12 +16,13 @@ const grantTypesSchema = z.array(
   z.enum(['authorization_code', 'refresh_token']),
 ).length(2).refine(values => new Set(values).size === 2);
 const responseTypesSchema = z.array(z.literal('code')).length(1);
-const uriSchema = z.string().min(1).url();
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+const uriSchema = z.string().min(1).refine(isAllowedMetadataUri);
 const redirectUriSchema = z.string().min(1).refine(isAllowedRedirectUri);
 const textSchema = z.string().min(1);
-const clientNameSchema = textSchema.refine(value => Buffer.byteLength(value, 'utf8') <= 1_024);
+const clientNameSchema = textSchema.refine(value => utf8ByteLength(value) <= 1_024);
 const clientMetadataUriSchema = uriSchema.refine(
-  value => Buffer.byteLength(value, 'utf8') <= 2_048,
+  value => utf8ByteLength(value) <= 2_048,
 );
 const redirectUrisSchema = z.array(redirectUriSchema)
   .min(1)
@@ -32,16 +34,16 @@ const supportedRegistrationMetadataFields = {
   logo_uri: clientMetadataUriSchema.optional(),
 } as const;
 const ignoredRegistrationRequestMetadataFields = {
-  contacts: uniqueStringArray(z.string().email()).optional(),
+  contacts: uniqueStringArray(z.email()).optional(),
   tos_uri: uriSchema.optional(),
   policy_uri: uriSchema.optional(),
   jwks_uri: uriSchema.optional(),
-  jwks: z.record(z.unknown()).optional(),
+  jwks: z.record(z.string(), z.unknown()).optional(),
   software_id: textSchema.optional(),
   software_version: textSchema.optional(),
 } as const;
 
-const registrationRequestSchema = z.object({
+const registrationRequestSchema = z.strictObject({
   redirect_uris: redirectUrisSchema,
   token_endpoint_auth_method: tokenEndpointAuthMethodSchema.default('client_secret_basic'),
   grant_types: grantTypesSchema.default(['authorization_code', 'refresh_token']),
@@ -52,22 +54,22 @@ const registrationRequestSchema = z.object({
   // Supabase DCR does not accept it, so it is stripped before forwarding upstream
   application_type: z.enum(['native', 'web']).optional(),
   scope: z.string().optional(),
-}).strict();
+});
 
-const registrationResponseSchema = z.object({
+const registrationResponseSchema = z.strictObject({
   redirect_uris: redirectUrisSchema,
   token_endpoint_auth_method: tokenEndpointAuthMethodSchema,
   grant_types: grantTypesSchema,
   response_types: responseTypesSchema,
   ...supportedRegistrationMetadataFields,
   scope: z.string().optional(),
-  client_id: z.string().uuid(),
+  client_id: z.guid(),
   client_secret: z.string().min(1).optional(),
   client_type: clientTypeSchema,
   registration_type: z.literal('dynamic'),
-  created_at: z.string().datetime({ offset: true }),
-  updated_at: z.string().datetime({ offset: true }),
-}).strict().superRefine((response, context) => {
+  created_at: z.iso.datetime({ offset: true }),
+  updated_at: z.iso.datetime({ offset: true }),
+}).superRefine((response, context) => {
   const hasClientSecret = response.client_secret !== undefined;
   const credentialsMatchAuthMethod = response.token_endpoint_auth_method === 'none'
     ? !hasClientSecret
@@ -75,7 +77,7 @@ const registrationResponseSchema = z.object({
 
   if (!credentialsMatchAuthMethod) {
     context.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       message: 'client credentials do not match token endpoint authentication method',
     });
   }
@@ -85,19 +87,19 @@ const registrationResponseSchema = z.object({
     : 'confidential';
   if (response.client_type !== expectedClientType) {
     context.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       message: 'client type does not match token endpoint authentication method',
     });
   }
 });
 
-const tokenResponseSchema = z.object({
+const tokenResponseSchema = z.strictObject({
   access_token: z.string().min(1),
   token_type: z.string().regex(/^bearer$/i),
   expires_in: z.number().int().nonnegative(),
   refresh_token: z.string().min(1).optional(),
   scope: z.string().optional(),
-}).strict();
+});
 
 export class OAuthProtocolError extends Error {
   constructor(
@@ -283,24 +285,53 @@ function sameStringSet(left: readonly string[], right: readonly string[]) {
   return left.length === right.length && left.every(value => right.includes(value));
 }
 
-function isAllowedRedirectUri(value: string) {
+function isAllowedMetadataUri(value: string) {
+  if (value !== value.trim() || CONTROL_CHAR_PATTERN.test(value) || !/^https?:\/\//i.test(value)) {
+    return false;
+  }
   try {
-    const redirectUri = new URL(value);
-    if (redirectUri.username.length > 0 || redirectUri.password.length > 0 || value.includes('#')) {
+    const parsed = new URL(value);
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
       return false;
     }
-    if (redirectUri.protocol === 'https:') return true;
-    return redirectUri.protocol === 'http:' && isLoopbackHostname(redirectUri.hostname);
+    if (parsed.protocol === 'https:') return true;
+    return parsed.protocol === 'http:' && isCanonicalLoopbackUri(value, parsed);
   } catch {
     return false;
   }
 }
 
-function isLoopbackHostname(hostname: string) {
-  const normalized = hostname.toLowerCase();
-  return normalized === 'localhost'
-    || normalized === '[::1]'
-    || (isIP(normalized) === 4 && normalized.startsWith('127.'));
+function isAllowedRedirectUri(value: string) {
+  return !value.includes('#') && isAllowedMetadataUri(value);
+}
+
+function extractRawAuthorityHost(value: string): string | null {
+  const schemeSeparator = value.indexOf('://');
+  if (schemeSeparator === -1) return null;
+  const authorityStart = schemeSeparator + 3;
+  let authorityEnd = value.length;
+  for (let index = authorityStart; index < value.length; index += 1) {
+    const char = value[index];
+    if (char === '\\') return null;
+    if (char === '/' || char === '?' || char === '#') {
+      authorityEnd = index;
+      break;
+    }
+  }
+  const authority = value.slice(authorityStart, authorityEnd);
+  if (authority.length === 0 || authority.includes('@')) return null;
+  if (authority.startsWith('[')) {
+    const closeBracket = authority.indexOf(']');
+    return closeBracket === -1 ? null : authority.slice(0, closeBracket + 1);
+  }
+  const colonIndex = authority.indexOf(':');
+  return colonIndex === -1 ? authority : authority.slice(0, colonIndex);
+}
+
+function isCanonicalLoopbackUri(value: string, url: URL) {
+  if (!isLoopbackHostname(url.hostname)) return false;
+  const rawHost = extractRawAuthorityHost(value);
+  return rawHost !== null && rawHost.toLowerCase() === url.hostname.toLowerCase();
 }
 
 function validateHttpsOrLoopbackHttp(url: URL, message: string) {

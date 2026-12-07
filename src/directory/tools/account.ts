@@ -73,7 +73,7 @@ export const listProfilesTool = defineDirectoryTool({
   description:
     'List the profiles (brands) in a Presscart team: id, name, type, and website_url. Requires team_id from list_teams. Use a returned profile id with list_campaigns or list_profile_orders.',
   inputSchema: {
-    team_id: z.string().uuid().describe('Team id from list_teams.'),
+    team_id: z.guid().describe('Team id from list_teams.'),
     ...directoryPaginationSchema,
   },
   outputSchema: listProfilesResultSchema,

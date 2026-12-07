@@ -1,10 +1,16 @@
-import type { RequestHandler, Router } from 'express';
-import { getOAuthProtectedResourceMetadataUrl } from '@modelcontextprotocol/sdk/server/auth/router.js';
-import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
-import type { OAuthTokenVerifier } from '@modelcontextprotocol/sdk/server/auth/provider.js';
-import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
+import {
+  bearerAuthChallengeResponse,
+  getOAuthProtectedResourceMetadataUrl,
+  verifyBearerToken,
+  type AuthInfo,
+  type OAuthTokenVerifier,
+} from '@modelcontextprotocol/server';
 
-import { createOAuthRouter, type OAuthRouterOptions } from './oauth-router.js';
+import {
+  createOAuthRouter,
+  type OAuthRouter,
+  type OAuthRouterOptions,
+} from './oauth-router.js';
 
 export type OAuthProtectedResource = {
   resource: URL;
@@ -20,12 +26,12 @@ export type OAuthHttpLayerOptions = Omit<OAuthRouterOptions, 'resources'> & {
 
 export type OAuthResourceGuard = {
   resource: URL;
-  bearerAuth: RequestHandler;
   resourceMetadataUrl: string;
+  authenticate: (request: Request) => Promise<AuthInfo | Response>;
 };
 
 export type OAuthHttpLayer = {
-  router: Router;
+  router: OAuthRouter;
   guards: readonly [OAuthResourceGuard, ...OAuthResourceGuard[]];
 };
 
@@ -50,26 +56,40 @@ export function createOAuthHttpLayer(options: OAuthHttpLayerOptions): OAuthHttpL
     guards: [
       createGuard(canonical, getOAuthProtectedResourceMetadataUrl(serverUrl)),
       ...directories.map(entry =>
-        createGuard(entry, getOAuthProtectedResourceMetadataUrl(entry.resource))),
+        createGuard(entry, getOAuthProtectedResourceMetadataUrl(entry.resource)),
+      ),
     ],
   };
 }
 
-function createGuard(entry: OAuthProtectedResource, resourceMetadataUrl: string): OAuthResourceGuard {
+function createGuard(
+  entry: OAuthProtectedResource,
+  resourceMetadataUrl: string,
+): OAuthResourceGuard {
   return {
     resource: entry.resource,
-    bearerAuth: requireBearerAuth({
-      verifier: entry.verifier,
-      requiredScopes: [],
-      resourceMetadataUrl,
-    }),
     resourceMetadataUrl,
+    async authenticate(request: Request): Promise<AuthInfo | Response> {
+      try {
+        return await verifyBearerToken(request.headers.get('authorization'), {
+          verifier: entry.verifier,
+          expectedResource: entry.resource,
+          requiredScopes: [],
+          resourceMetadataUrl,
+        });
+      } catch (error) {
+        return bearerAuthChallengeResponse(error, {
+          requiredScopes: [],
+          resourceMetadataUrl,
+        });
+      }
+    },
   };
 }
 
 export function validateOAuthSessionAuth(
   sessionAuthInfo: AuthInfo | undefined,
-  requestAuthInfo: AuthInfo | undefined
+  requestAuthInfo: AuthInfo | undefined,
 ): AuthInfo {
   if (!requestAuthInfo) {
     throw new OAuthSessionAuthError('Missing Authorization header');
@@ -108,6 +128,6 @@ function readOAuthSessionIdentity(authInfo: AuthInfo) {
 
 function sessionIdentityError() {
   return new OAuthSessionAuthError(
-    'Authorization token does not match the OAuth grant bound to the active MCP session.'
+    'Authorization token does not match the OAuth grant bound to the active MCP session.',
   );
 }

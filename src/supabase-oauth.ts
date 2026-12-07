@@ -1,55 +1,128 @@
 import { createRemoteJWKSet, errors as joseErrors, jwtVerify, type JWTPayload } from 'jose';
-import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
+import { OAuthError, OAuthErrorCode, type AuthInfo } from '@modelcontextprotocol/server';
 
-type SupabaseOAuthVerifierOptions = {
+import { setBoundedTtlEntry } from './utils/bounded-cache.js';
+
+export type SupabaseJwkSet = ReturnType<typeof createRemoteJWKSet>;
+
+export type SupabaseOAuthVerifierOptions = {
   issuerUrl: URL;
   audiences: readonly [URL, ...URL[]];
   resource: URL;
+  jwks?: SupabaseJwkSet;
+  now?: () => number;
+};
+
+const ALLOWED_JWT_ALGORITHMS = ['ES256', 'RS256', 'ES384', 'RS384', 'ES512', 'RS512'];
+const VERIFIED_TOKEN_CACHE_TTL_MS = 15_000;
+const MAX_VERIFIED_TOKEN_CACHE_ENTRIES = 2_000;
+
+export function createSupabaseJwkSet(issuerUrl: URL): SupabaseJwkSet {
+  return createRemoteJWKSet(new URL('.well-known/jwks.json', ensureTrailingSlash(issuerUrl)));
+}
+
+type CachedVerifiedToken = {
+  resolved: Promise<AuthInfo>;
+  expiresAtMs: number;
 };
 
 export class SupabaseOAuthVerifier {
-  private readonly jwks: ReturnType<typeof createRemoteJWKSet>;
+  private readonly jwks: SupabaseJwkSet;
+  private readonly normalizedIssuer: string;
+  private readonly acceptedAudiences: string[];
+  private readonly customNow: (() => number) | undefined;
+  private readonly verifiedCache = new Map<string, CachedVerifiedToken>();
 
   constructor(private readonly options: SupabaseOAuthVerifierOptions) {
-    this.jwks = createRemoteJWKSet(new URL('.well-known/jwks.json', ensureTrailingSlash(options.issuerUrl)));
+    this.jwks = options.jwks ?? createSupabaseJwkSet(options.issuerUrl);
+    this.normalizedIssuer = normalizeIssuer(options.issuerUrl);
+    this.acceptedAudiences = options.audiences.map(normalizeAudience);
+    this.customNow = options.now;
   }
 
-  async verifyAccessToken(token: string): Promise<AuthInfo> {
+  verifyAccessToken(token: string): Promise<AuthInfo> {
+    const cached = this.verifiedCache.get(token);
+    if (cached !== undefined) {
+      const nowMs = this.customNow === undefined ? Date.now() : this.customNow();
+      if (nowMs < cached.expiresAtMs) {
+        return cached.resolved;
+      }
+      this.verifiedCache.delete(token);
+    }
+
+    return this.verifyAccessTokenUncached(token);
+  }
+
+  private async verifyAccessTokenUncached(token: string): Promise<AuthInfo> {
+    const nowMs = this.customNow === undefined ? Date.now() : this.customNow();
     try {
-      const acceptedAudiences = this.options.audiences.map(normalizeAudience);
       const { payload } = await jwtVerify(token, this.jwks, {
-        issuer: normalizeIssuer(this.options.issuerUrl),
-        audience: acceptedAudiences,
+        issuer: this.normalizedIssuer,
+        audience: this.acceptedAudiences,
+        algorithms: ALLOWED_JWT_ALGORITHMS,
+        ...(this.customNow === undefined ? {} : { currentDate: new Date(nowMs) }),
       });
 
-      return toAuthInfo(token, payload, this.options.resource);
+      const authInfo = toAuthInfo(token, payload, this.options.resource);
+      const postVerifyNowMs = this.customNow === undefined ? Date.now() : this.customNow();
+      const ttlMs = Math.min(
+        VERIFIED_TOKEN_CACHE_TTL_MS,
+        authInfo.expiresAt * 1_000 - postVerifyNowMs,
+      );
+      if (ttlMs > 0) {
+        this.cacheVerifiedToken(token, authInfo, postVerifyNowMs + ttlMs, postVerifyNowMs);
+      }
+
+      return authInfo;
     } catch (error) {
-      if (error instanceof InvalidTokenError) throw error;
+      if (error instanceof OAuthError) throw error;
       if (error instanceof joseErrors.JOSEError) {
-        throw new InvalidTokenError('Invalid or expired token');
+        throw new OAuthError(OAuthErrorCode.InvalidToken, 'Invalid or expired token');
       }
 
       throw error;
     }
   }
+
+  private cacheVerifiedToken(
+    token: string,
+    authInfo: AuthInfo,
+    expiresAtMs: number,
+    nowMs: number,
+  ) {
+    setBoundedTtlEntry(
+      this.verifiedCache,
+      token,
+      {
+        resolved: Promise.resolve(authInfo),
+        expiresAtMs,
+      },
+      MAX_VERIFIED_TOKEN_CACHE_ENTRIES,
+      entry => nowMs >= entry.expiresAtMs,
+    );
+  }
 }
 
-function toAuthInfo(token: string, payload: JWTPayload, resource: URL): AuthInfo {
+function toAuthInfo(
+  token: string,
+  payload: JWTPayload,
+  resource: URL,
+): AuthInfo & { expiresAt: number } {
   const clientId = readStringClaim(payload, 'client_id');
   const grantId = readStringClaim(payload, 'grant_id');
   const subject = readStringClaim(payload, 'sub');
   const scopes = readScopeClaim(payload);
+  const exp = payload.exp;
 
-  if (!clientId || !grantId || !subject) {
-    throw new InvalidTokenError('Invalid token claims');
+  if (!clientId || !grantId || !subject || typeof exp !== 'number' || !Number.isFinite(exp)) {
+    throw new OAuthError(OAuthErrorCode.InvalidToken, 'Invalid token claims');
   }
 
   return {
     token,
     clientId,
     scopes,
-    expiresAt: payload.exp,
+    expiresAt: exp,
     resource,
     extra: {
       source: 'mcp',
@@ -60,6 +133,7 @@ function toAuthInfo(token: string, payload: JWTPayload, resource: URL): AuthInfo
       email: readStringClaim(payload, 'email'),
       first_name: readUserMetadataStringClaim(payload, 'first_name'),
       last_name: readUserMetadataStringClaim(payload, 'last_name'),
+      has_publisher_team: readBooleanClaim(payload, 'has_publisher_team'),
     },
   };
 }
@@ -67,6 +141,11 @@ function toAuthInfo(token: string, payload: JWTPayload, resource: URL): AuthInfo
 function readStringClaim(payload: JWTPayload, key: string) {
   const value = payload[key];
   return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function readBooleanClaim(payload: JWTPayload, key: string): boolean | undefined {
+  const value = payload[key];
+  return typeof value === 'boolean' ? value : undefined;
 }
 
 function readScopeClaim(payload: JWTPayload) {
