@@ -123,7 +123,7 @@ test('update_comment and archive_comment validate and percent-encode comment_id'
       assert.ok(tool);
       const schema = tool.config.inputSchema;
 
-      for (const badId of ['../other', 'a/b', 'a\\b', 'a?x=1', 'a#h', 'a%2Fb', '..', '.', 'a b', 'a\nb']) {
+      for (const badId of ['../other', 'a/b', 'a\\b', 'a?x=1', 'a#h', 'a%2Fb', 'a&b=1', '..', '.', 'a b', 'a\nb']) {
         const payload =
           toolName === 'update_comment'
             ? { article_id: articleId, comment_id: badId, comment_text: 'hi' }
