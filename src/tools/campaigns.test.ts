@@ -3,9 +3,11 @@ import test from 'node:test';
 
 process.env.PRESSCART_API_URL = 'https://api.presscart.test';
 
-const { buildAddOrderItemsToCampaignResult, buildCampaignArticlesResult } = await import(
-  './campaigns.js'
-);
+const {
+  buildAddOrderItemsToCampaignResult,
+  buildCampaignArticlesResult,
+  registerCampaignTools,
+} = await import('./campaigns.js');
 
 test('returns app and live article URLs without brief or draft document URLs', () => {
   const result = buildCampaignArticlesResult(
@@ -240,4 +242,52 @@ test('describes revision and info statuses as needing user response', () => {
     assert.equal(result.recommended_article_id, `${statusPrefix}-id`);
     assert.match(result.next_step, /needs a user response/);
   }
+});
+
+test('add_order_items_to_campaign sanitizes queue-fetch failures instead of leaking raw errors', async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  let callCount = 0;
+  globalThis.fetch = (async () => {
+    callCount += 1;
+    if (callCount === 1) {
+      return new Response(
+        JSON.stringify({ campaign_id: '8a42709c-dcdf-4a07-9d92-f3da9f82a902' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    throw new Error('connect ECONNREFUSED https://api.presscart.test/teams?token=secret_value');
+  }) as typeof fetch;
+
+  const tools = new Map<string, (input: Record<string, unknown>, extra: unknown) => Promise<{ structuredContent?: Record<string, unknown> }>>();
+  registerCampaignTools(
+    {
+      registerTool(
+        name: string,
+        _config: unknown,
+        handler: (input: Record<string, unknown>, extra: unknown) => Promise<{ structuredContent?: Record<string, unknown> }>
+      ) {
+        tools.set(name, handler);
+      },
+    } as never,
+    {}
+  );
+
+  const handler = tools.get('add_order_items_to_campaign');
+  assert.ok(handler);
+  const result = await handler(
+    {
+      team_slug: 'raintech',
+      profile_id: '11111111-1111-4111-8111-111111111111',
+      order_id: '22222222-2222-4222-8222-222222222222',
+      campaign_name: 'Spring',
+    },
+    { authInfo: { token: 'api-token' } }
+  );
+
+  assert.equal(result.structuredContent?.article_queue_available, false);
+  assert.equal(result.structuredContent?.article_queue_error, 'Internal server error');
 });

@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 
 process.env.PRESSCART_API_URL ??= 'https://api.presscart.test';
 
-const { requirePermission, requireTeamId, resolveProfileId } = await import('./tool-context.js');
+const {
+  MissingSessionCredentialError,
+  createPresscartApiClient,
+  requirePermission,
+  requireTeamId,
+  resolveProfileId,
+} = await import('./tool-context.js');
 
 test('leaves MCP sessions to upstream API authorization checks', () => {
   assert.doesNotThrow(() =>
@@ -66,5 +72,14 @@ test('requires explicit profile_id for profile-scoped workflows', () => {
   assert.throws(
     () => resolveProfileId(undefined),
     /profile_id is required\. Call list_teams, then list_profiles/
+  );
+});
+
+test('throws typed MissingSessionCredentialError when no credential is bound', () => {
+  assert.throws(
+    () => createPresscartApiClient(undefined, {}),
+    error =>
+      error instanceof MissingSessionCredentialError &&
+      error.message.startsWith('No Presscart API credential is bound to the MCP session')
   );
 });

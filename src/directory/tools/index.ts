@@ -3,7 +3,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { PresscartApiError } from '../../api.js';
 import { formatServerError } from '../../utils/errors.js';
-import type { ServerOptions } from '../../utils/tool-context.js';
+import { MissingSessionCredentialError, type ServerOptions } from '../../utils/tool-context.js';
 import { DIRECTORY_PROFILES, type DirectoryProfile, type DirectoryToolName } from '../policy.js';
 import { getTeamTool, getUserTool, listProfilesTool, listTeamsTool } from './account.js';
 import {
@@ -120,8 +120,6 @@ export function registerDirectoryToolDefinition(
   );
 }
 
-const MISSING_CREDENTIAL_MESSAGE_PREFIX = 'No Presscart API credential is bound to the MCP session';
-
 export function formatDirectoryToolError(error: unknown) {
   if (error instanceof PresscartApiError) {
     if (error.status === 401 || error.status === 403) return 'Unauthorized';
@@ -134,9 +132,7 @@ export function formatDirectoryToolError(error: unknown) {
     return 'Internal server error';
   }
 
-  // createPresscartApiClient throws a plain Error when no credential is bound;
-  // that is an auth failure. Matched by message prefix to leave legacy code untouched.
-  if (error instanceof Error && error.message.startsWith(MISSING_CREDENTIAL_MESSAGE_PREFIX)) {
+  if (error instanceof MissingSessionCredentialError) {
     return 'Unauthorized';
   }
 

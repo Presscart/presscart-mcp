@@ -186,3 +186,31 @@ test('lists at most five invalid fields once each', async t => {
 
   assert.match(error.message, /invalid fields: a, b, c, d, e$/);
 });
+
+test('never copies uncontrolled upstream statusText into PresscartApiError messages', async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  for (const [status, hostileStatusText, expectedPhrase] of [
+    [400, 'SQLSTATE password=secret_value', '400 Bad Request'],
+    [422, 'internal https://db.internal/creds', '422 Unprocessable Entity'],
+    [302, 'Redirect secret=token_123', '302 Found'],
+  ] as const) {
+    globalThis.fetch = (() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ message: 'body secret' }), {
+          status,
+          statusText: hostileStatusText,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )) as typeof fetch;
+
+    const client = new PresscartApiClient('https://api.presscart.test', 'token', 1_000);
+    const error = await client.get('/teams').catch((caught: unknown) => caught);
+    assert.ok(error instanceof PresscartApiError);
+    assert.equal(error.message, `Presscart API request failed: ${expectedPhrase}`);
+    assert.doesNotMatch(error.message, /secret|SQLSTATE|db\.internal/);
+  }
+});
