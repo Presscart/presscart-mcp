@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { request as nodeHttpRequest } from 'node:http';
 import { afterEach, test } from 'node:test';
 
-import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
+import {
+  OAuthError,
+  OAuthErrorCode,
+  type AuthInfo,
+} from '@modelcontextprotocol/server';
 
 process.env.PRESSCART_API_URL = 'https://api.presscart.test';
 process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
@@ -10,14 +14,16 @@ delete process.env.PRESSCART_APP_URL;
 
 const { createHttpApp } = await import('./http-app.js');
 const { DIRECTORY_PROFILES, STAGE_A_TOOLS } = await import('./directory/policy.js');
+const { LEGACY_TOOL_COUNT } = await import('./legacy-tools.fixtures.js');
 const {
   apiJson,
   initializeRequest,
-  initializeSession,
+  legacyProtocolHeaders,
   listToolNames,
   listenOnLoopback,
+  readResult,
   sendMcp,
-  sessionHeaders,
+  sendModernMcp,
   stubPresscartApi,
   TEST_PRESSCART_API_SETTINGS,
 } = await import('./http-app.fixtures.js');
@@ -42,14 +48,13 @@ async function start(overrides: Partial<HttpAppConfig> = {}) {
     host: '127.0.0.1',
     mcpServerUrl: CANONICAL,
     allowedOrigins: [ALLOWED_ORIGIN],
-    sessionIdleTtlMs: 60_000,
     ...TEST_PRESSCART_API_SETTINGS,
     directoryProfiles: [DIRECTORY_PROFILES.openai, DIRECTORY_PROFILES['claude-directory']],
     ...overrides,
   });
-  const server = await listenOnLoopback(httpApp.app);
+  const server = await listenOnLoopback(httpApp);
   cleanups.push(async () => {
-    await httpApp.closeAllSessions();
+    await httpApp.close();
     await server.close();
   });
   return { httpApp, base: server.base };
@@ -82,58 +87,70 @@ function stubApi() {
   return api;
 }
 
+// Raw node:http request preserves dot segments (/mcp/./openai, /mcp/x/../openai) and double slashes
+// without Undici/URL client-side path normalization.
+function sendRawPath(
+  base: string,
+  rawPath: string,
+  method = 'GET',
+  headers: Record<string, string> = {},
+) {
+  const parsed = new URL(base);
+  return new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>(
+    (resolve, reject) => {
+      const req = nodeHttpRequest(
+        {
+          hostname: parsed.hostname,
+          port: Number(parsed.port),
+          path: rawPath,
+          method,
+          headers,
+        },
+        res => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', chunk => {
+            body += chunk;
+          });
+          res.on('end', () =>
+            resolve({
+              status: res.statusCode ?? 0,
+              headers: res.headers,
+              body,
+            }),
+          );
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    },
+  );
+}
+
 const STAGE_A = [...STAGE_A_TOOLS];
 
-test('each route lists only its own tool surface', async () => {
+test('each route lists only its own tool surface across both 2025-11-25 and 2026-07-28 eras', async () => {
   stubApi();
-  const { base, httpApp } = await start();
+  const { base } = await start();
 
-  const legacy = await initializeSession(base, '/mcp', tokenHeader);
-  const openai = await initializeSession(base, '/mcp/openai', tokenHeader);
-  const claude = await initializeSession(base, '/mcp/claude-directory', tokenHeader);
+  assert.equal(STAGE_A.length, 10);
+  assert.equal((await listToolNames(base, '/mcp', tokenHeader)).length, LEGACY_TOOL_COUNT);
+  assert.deepEqual(await listToolNames(base, '/mcp/openai', tokenHeader), STAGE_A);
+  assert.deepEqual(await listToolNames(base, '/mcp/claude-directory', tokenHeader), STAGE_A);
 
-  assert.equal((await listToolNames(base, '/mcp', legacy)).length, 61);
-  assert.deepEqual(await listToolNames(base, '/mcp/openai', openai), STAGE_A);
-  assert.deepEqual(await listToolNames(base, '/mcp/claude-directory', claude), STAGE_A);
-  assert.equal(httpApp.sessions.get(legacy)?.profile, 'legacy');
-  assert.equal(httpApp.sessions.get(openai)?.profile, 'openai');
-  assert.equal(httpApp.sessions.get(claude)?.profile, 'claude-directory');
-});
+  // 2026-07-28 modern tools/list on directory routes returns the exact 10 tools with public cacheHints
+  const modernOpenAi = await sendModernMcp(base, '/mcp/openai', 'tools/list', {}, tokenHeader);
+  assert.equal(modernOpenAi.status, 200);
+  const modernNames = readResult(modernOpenAi.body, 'tools').map(t => (t as { name: string }).name);
+  assert.deepEqual(modernNames, STAGE_A);
+  const modernResult = (modernOpenAi.body as { result: { ttlMs?: number; cacheScope?: string } }).result;
+  assert.equal(modernResult.ttlMs, 300_000);
+  assert.equal(modernResult.cacheScope, 'public');
 
-test('a session cannot be driven through another route in any direction', async () => {
-  stubApi();
-  const { base, httpApp } = await start();
-  const sessions = {
-    '/mcp': await initializeSession(base, '/mcp', tokenHeader),
-    '/mcp/openai': await initializeSession(base, '/mcp/openai', tokenHeader),
-    '/mcp/claude-directory': await initializeSession(base, '/mcp/claude-directory', tokenHeader),
-  };
-  const paths = Object.keys(sessions) as Array<keyof typeof sessions>;
-
-  for (const owner of paths) {
-    for (const target of paths) {
-      if (owner === target) continue;
-      const sessionId = sessions[owner];
-      const label = `${owner} session on ${target}`;
-
-      const post = await sendMcp(base, target, {
-        body: { jsonrpc: '2.0', id: 9, method: 'tools/list', params: {} },
-        headers: sessionHeaders(sessionId),
-      });
-      assert.equal(post.status, 404, `POST ${label}`);
-      assert.deepEqual(post.body, {
-        jsonrpc: '2.0',
-        error: { code: -32001, message: 'Session not found' },
-        id: null,
-      });
-      assert.equal((await sendMcp(base, target, { method: 'GET', headers: sessionHeaders(sessionId) })).status, 404, `GET ${label}`);
-      assert.equal((await sendMcp(base, target, { method: 'DELETE', headers: sessionHeaders(sessionId) })).status, 404, `DELETE ${label}`);
-    }
-  }
-
-  assert.equal(httpApp.sessions.size, 3);
-  assert.equal((await listToolNames(base, '/mcp', sessions['/mcp'])).length, 61);
-  assert.deepEqual(await listToolNames(base, '/mcp/openai', sessions['/mcp/openai']), STAGE_A);
+  // Directory profiles NEVER attach Skills over MCP.
+  const directorySkills = await sendModernMcp(base, '/mcp/openai', 'skills/list', {}, tokenHeader);
+  const skillsError = (directorySkills.body as { error?: { code: number } }).error;
+  assert.ok(skillsError !== undefined, 'expected directory route to reject skills/list');
 });
 
 test('a disabled profile path is not mounted', async () => {
@@ -156,51 +173,33 @@ test('a disabled profile path is not mounted', async () => {
   );
 });
 
-test('no header, query parameter, user agent, or body field changes the session profile', async () => {
+test('no header, query parameter, user agent, or body field changes the route profile', async () => {
   stubApi();
-  const { base, httpApp } = await start();
+  const { base } = await start();
   const spoofHeaders = {
     ...tokenHeader,
     'x-presscart-profile': 'legacy',
     'x-mcp-profile': 'legacy',
     'user-agent': 'presscart-legacy-client profile=legacy',
   };
-  const spoofedInitialize = {
-    ...initializeRequest(),
-    params: { ...initializeRequest().params, profile: 'legacy', _meta: { profile: 'legacy' } },
-  };
 
-  const directory = await sendMcp(base, '/mcp/openai?profile=legacy', {
-    body: spoofedInitialize,
-    headers: spoofHeaders,
-  });
-  assert.equal(directory.status, 200);
-  const directorySession = directory.headers.get('mcp-session-id');
-  assert.ok(directorySession);
-  assert.equal(httpApp.sessions.get(directorySession)?.profile, 'openai');
   assert.deepEqual(
-    await listToolNames(base, '/mcp/openai', directorySession, { 'x-presscart-profile': 'legacy' }),
+    await listToolNames(base, '/mcp/openai?profile=legacy', spoofHeaders),
     STAGE_A,
   );
-
-  const legacy = await sendMcp(base, '/mcp?profile=openai', {
-    body: { ...initializeRequest(), params: { ...initializeRequest().params, profile: 'openai' } },
-    headers: { ...tokenHeader, 'x-presscart-profile': 'openai' },
-  });
-  const legacySession = legacy.headers.get('mcp-session-id');
-  assert.ok(legacySession);
-  assert.equal(httpApp.sessions.get(legacySession)?.profile, 'legacy');
-  assert.equal((await listToolNames(base, '/mcp', legacySession)).length, 61);
+  assert.equal(
+    (await listToolNames(base, '/mcp?profile=openai', { ...tokenHeader, 'x-presscart-profile': 'openai' })).length,
+    LEGACY_TOOL_COUNT,
+  );
 });
 
 test('directory tools run through HTTP and excluded tools never reach the API', async () => {
   const api = stubApi();
   const { base } = await start();
-  const sessionId = await initializeSession(base, '/mcp/openai', tokenHeader);
 
   const listTeams = await sendMcp(base, '/mcp/openai', {
     body: { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'list_teams', arguments: {} } },
-    headers: sessionHeaders(sessionId),
+    headers: legacyProtocolHeaders(tokenHeader),
   });
   assert.equal(listTeams.status, 200);
   assert.deepEqual((listTeams.body as { result: { structuredContent: unknown } }).result.structuredContent, {
@@ -217,12 +216,17 @@ test('directory tools run through HTTP and excluded tools never reach the API', 
   const callsBefore = api.calls.length;
   const createOrder = await sendMcp(base, '/mcp/openai', {
     body: { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'create_order', arguments: {} } },
-    headers: sessionHeaders(sessionId),
+    headers: legacyProtocolHeaders(tokenHeader),
   });
   assert.equal(createOrder.status, 200);
-  const result = (createOrder.body as { result: { isError: boolean; content: Array<{ text: string }> } }).result;
-  assert.equal(result.isError, true);
-  assert.match(result.content[0]?.text ?? '', /Tool create_order not found/);
+  const body = createOrder.body as {
+    result?: { isError?: boolean; content?: Array<{ text: string }> };
+    error?: { code: number; message: string };
+  };
+  const rejectionText = body.result?.isError
+    ? (body.result.content?.[0]?.text ?? '')
+    : (body.error?.message ?? '');
+  assert.match(rejectionText, /Tool create_order not found/);
   assert.equal(api.calls.length, callsBefore);
 });
 
@@ -237,6 +241,10 @@ test('directory paths get CORS preflight, origin validation, and the 405 fallbac
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get('access-control-allow-origin'), ALLOWED_ORIGIN);
   assert.equal(preflight.headers.get('access-control-allow-methods'), 'GET, POST, DELETE, OPTIONS');
+  assert.equal(
+    preflight.headers.get('access-control-expose-headers'),
+    'mcp-protocol-version, mcp-session-id, www-authenticate',
+  );
 
   const blocked = await sendMcp(base, '/mcp/claude-directory', {
     body: initializeRequest(),
@@ -273,7 +281,7 @@ function oauthConfig(args: {
         async verifyAccessToken(token): Promise<AuthInfo> {
           const claims = args.tokens[token];
           if (claims === undefined || !audiences.some(audience => audience.href === claims.aud)) {
-            throw new InvalidTokenError('Invalid or expired token');
+            throw new OAuthError(OAuthErrorCode.InvalidToken, 'Invalid or expired token');
           }
           return {
             token,
@@ -297,18 +305,34 @@ const TOKENS: Record<string, TokenClaims> = {
   'openai-aud-other-grant': { aud: OPENAI, grant: 'grant-2' },
 };
 
-test('each directory route challenges with its own protected-resource metadata', async () => {
+test('each directory route challenges unauthenticated POST/GET/DELETE with its own protected-resource metadata', async () => {
   const { base } = await start({
     directoryProfiles: [DIRECTORY_PROFILES.openai],
     oauth: oauthConfig({ tokens: TOKENS }),
   });
 
-  const directory = await sendMcp(base, '/mcp/openai', { body: initializeRequest() });
-  assert.equal(directory.status, 401);
-  assert.match(
-    directory.headers.get('www-authenticate') ?? '',
-    /resource_metadata="https:\/\/mcp\.presscart\.test\/\.well-known\/oauth-protected-resource\/mcp\/openai"/,
-  );
+  for (const method of ['POST', 'GET', 'DELETE'] as const) {
+    const directory = await sendMcp(base, '/mcp/openai', {
+      method,
+      body: method === 'POST' ? initializeRequest() : undefined,
+    });
+    assert.equal(directory.status, 401, `directory ${method}`);
+    assert.match(
+      directory.headers.get('www-authenticate') ?? '',
+      /resource_metadata="https:\/\/mcp\.presscart\.test\/\.well-known\/oauth-protected-resource\/mcp\/openai"/,
+      `directory ${method}`,
+    );
+  }
+
+  // Authenticated GET/DELETE on a directory route returns stateless 405.
+  for (const method of ['GET', 'DELETE'] as const) {
+    const response = await sendMcp(base, '/mcp/openai', {
+      method,
+      headers: { authorization: 'Bearer openai-aud' },
+    });
+    assert.equal(response.status, 405, `authenticated directory ${method}`);
+  }
+
   const legacy = await sendMcp(base, '/mcp', { body: initializeRequest() });
   assert.match(
     legacy.headers.get('www-authenticate') ?? '',
@@ -355,7 +379,7 @@ test('a directory route accepts only its own audience while /mcp keeps the canon
   );
 });
 
-test('an OAuth directory session rejects API-token headers and names its own metadata on grant mismatch', async () => {
+test('an OAuth directory route rejects API-token headers', async () => {
   const { base } = await start({
     directoryProfiles: [DIRECTORY_PROFILES.openai],
     oauth: oauthConfig({ tokens: TOKENS }),
@@ -375,96 +399,20 @@ test('an OAuth directory session rejects API-token headers and names its own met
     id: null,
   });
 
-  const sessionId = await initializeSession(base, '/mcp/openai', { authorization: 'Bearer openai-aud' });
   assert.deepEqual(
-    await listToolNames(base, '/mcp/openai', sessionId, { authorization: 'Bearer openai-aud' }),
-    STAGE_A,
-  );
-
-  const mismatch = await sendMcp(base, '/mcp/openai', {
-    body: { jsonrpc: '2.0', id: 7, method: 'tools/list', params: {} },
-    headers: sessionHeaders(sessionId, { authorization: 'Bearer openai-aud-other-grant' }),
-  });
-  assert.equal(mismatch.status, 401);
-  assert.match(
-    mismatch.headers.get('www-authenticate') ?? '',
-    /resource_metadata="https:\/\/mcp\.presscart\.test\/\.well-known\/oauth-protected-resource\/mcp\/openai"/,
-  );
-});
-
-const IDENTITY_MISMATCH = /Authorization token does not match the OAuth grant bound to the active MCP session/;
-
-async function readMismatch(base: string, path: string, sessionId: string, token: string) {
-  return sendMcp(base, path, {
-    body: { jsonrpc: '2.0', id: 8, method: 'tools/list', params: {} },
-    headers: sessionHeaders(sessionId, { authorization: `Bearer ${token}` }),
-  });
-}
-
-test('legacy /mcp with OAuth rejects a session reused with a different grant', async () => {
-  const { base } = await start({
-    directoryProfiles: [],
-    oauth: oauthConfig({ tokens: TOKENS }),
-  });
-  const sessionId = await initializeSession(base, '/mcp', { authorization: 'Bearer canonical-aud' });
-
-  const reused = await readMismatch(base, '/mcp', sessionId, 'canonical-aud-other-grant');
-  assert.equal(reused.status, 401);
-  assert.match(reused.headers.get('www-authenticate') ?? '', /resource_metadata="https:\/\/mcp\.presscart\.test\/\.well-known\/oauth-protected-resource\/mcp"/);
-  const message = JSON.stringify(reused.body);
-  assert.match(message, IDENTITY_MISMATCH);
-  assert.equal(
-    (await listToolNames(base, '/mcp', sessionId, { authorization: 'Bearer canonical-aud' })).length,
-    61,
-  );
-});
-
-test('directory route with OAuth rejects a session reused with a different grant', async () => {
-  const { base } = await start({
-    directoryProfiles: [DIRECTORY_PROFILES.openai],
-    oauth: oauthConfig({ tokens: TOKENS }),
-  });
-  const sessionId = await initializeSession(base, '/mcp/openai', { authorization: 'Bearer openai-aud' });
-
-  const reused = await readMismatch(base, '/mcp/openai', sessionId, 'openai-aud-other-grant');
-  assert.equal(reused.status, 401);
-  assert.match(reused.headers.get('www-authenticate') ?? '', /resource_metadata="https:\/\/mcp\.presscart\.test\/\.well-known\/oauth-protected-resource\/mcp\/openai"/);
-  assert.match(JSON.stringify(reused.body), IDENTITY_MISMATCH);
-  assert.deepEqual(
-    await listToolNames(base, '/mcp/openai', sessionId, { authorization: 'Bearer openai-aud' }),
+    await listToolNames(base, '/mcp/openai', { authorization: 'Bearer openai-aud' }),
     STAGE_A,
   );
 });
 
-test('legacy /mcp without OAuth rejects a session reused with a different API token', async () => {
-  stubApi();
-  const { base } = await start({ directoryProfiles: [] });
-  const sessionId = await initializeSession(base, '/mcp', { 'x-presscart-api-token': 'token-one-placeholder' });
-
-  const reused = await sendMcp(base, '/mcp', {
-    body: { jsonrpc: '2.0', id: 8, method: 'tools/list', params: {} },
-    headers: sessionHeaders(sessionId, { 'x-presscart-api-token': 'token-two-placeholder' }),
-  });
-  assert.equal(reused.status, 400);
-  assert.deepEqual(reused.body, {
-    jsonrpc: '2.0',
-    error: {
-      code: -32000,
-      message: 'X-Presscart-API-Token does not match the credential bound to the active MCP session.',
-    },
-    id: null,
-  });
-});
-
-test('legacy /mcp verifies a repeated API token once within the cache TTL', async () => {
+test('canonical /mcp verifies a repeated API token once within the cache TTL', async () => {
   const api = stubApi();
   const { base } = await start({ directoryProfiles: [] });
   const headers = { 'x-presscart-api-token': 'cache-token-placeholder' };
 
-  const sessionId = await initializeSession(base, '/mcp', headers);
-  await listToolNames(base, '/mcp', sessionId, headers);
-  await listToolNames(base, '/mcp', sessionId, headers);
-  await initializeSession(base, '/mcp', headers);
+  await listToolNames(base, '/mcp', headers);
+  await listToolNames(base, '/mcp', headers);
+  await sendMcp(base, '/mcp', { body: initializeRequest(), headers });
 
   assert.equal(api.calls.filter(call => call.url.pathname === '/auth/token').length, 1);
 });
@@ -503,7 +451,6 @@ test('createHttpApp fails fast when the OAuth resource origin differs from the M
         host: '127.0.0.1',
         mcpServerUrl: CANONICAL,
         allowedOrigins: [ALLOWED_ORIGIN],
-        sessionIdleTtlMs: 60_000,
         ...TEST_PRESSCART_API_SETTINGS,
         directoryProfiles: [DIRECTORY_PROFILES.openai],
         oauth: {
@@ -515,49 +462,44 @@ test('createHttpApp fails fast when the OAuth resource origin differs from the M
   );
 });
 
-test('directory session without OAuth rejects reuse with a different API token', async () => {
+test('directory MCP paths match literally: case, trailing-slash, percent-encoded, double-slash, and dot-segment aliases 404', async () => {
   stubApi();
   const { base } = await start({ directoryProfiles: [DIRECTORY_PROFILES.openai] });
-  const sessionId = await initializeSession(base, '/mcp/openai', { 'x-presscart-api-token': 'token-one-placeholder' });
-
-  const reused = await sendMcp(base, '/mcp/openai', {
-    body: { jsonrpc: '2.0', id: 8, method: 'tools/list', params: {} },
-    headers: sessionHeaders(sessionId, { 'x-presscart-api-token': 'token-two-placeholder' }),
-  });
-  assert.equal(reused.status, 400);
-  assert.deepEqual(reused.body, {
-    jsonrpc: '2.0',
-    error: {
-      code: -32000,
-      message: 'X-Presscart-API-Token does not match the credential bound to the active MCP session.',
-    },
-    id: null,
-  });
-});
-
-test('directory MCP paths match exactly: case and trailing-slash variants 404 without creating sessions', async () => {
-  stubApi();
-  const { base, httpApp } = await start({ directoryProfiles: [DIRECTORY_PROFILES.openai] });
   assert.equal((await sendMcp(base, '/mcp/openai', { body: initializeRequest(), headers: tokenHeader })).status, 200);
-  const before = httpApp.sessions.size;
 
-  for (const path of ['/mcp/OpenAI', '/mcp/openai/', '/mcp/OPENAI']) {
-    const post = await sendMcp(base, path, { body: initializeRequest(), headers: tokenHeader });
-    assert.equal(post.status, 404, `POST ${path}`);
-    assert.deepEqual(post.body, { error: 'Not found' }, `POST ${path}`);
-    assert.equal((await sendMcp(base, path, { method: 'GET' })).status, 404, `GET ${path}`);
-    assert.equal((await sendMcp(base, path, { method: 'DELETE' })).status, 404, `DELETE ${path}`);
-    assert.equal((await sendMcp(base, path, { method: 'PUT', body: {} })).status, 404, `PUT ${path}`);
-    const preflight = await fetch(`${base}${path}`, {
-      method: 'OPTIONS',
-      headers: { origin: ALLOWED_ORIGIN, 'access-control-request-method': 'POST' },
+  for (const path of [
+    '/mcp/OpenAI',
+    '/mcp/openai/',
+    '/mcp/OPENAI',
+    '/mcp/open%61i',
+    '/mcp%2fopenai',
+    '//mcp/openai',
+    '/mcp//openai',
+    '/mcp/./openai',
+    '/mcp/x/../openai',
+  ]) {
+    const get = await sendRawPath(base, path, 'GET');
+    assert.equal(get.status, 404, `GET ${path}`);
+    assert.deepEqual(JSON.parse(get.body), { error: 'Not found' }, `GET ${path}`);
+    assert.equal(get.headers['access-control-allow-origin'], undefined, `GET ${path}`);
+
+    const post = await sendRawPath(base, path, 'POST', {
+      'content-type': 'application/json',
+      origin: ALLOWED_ORIGIN,
     });
-    assert.equal(preflight.status, 404, `OPTIONS ${path}`);
+    assert.equal(post.status, 404, `POST ${path}`);
+    assert.equal(post.headers['access-control-allow-origin'], undefined, `POST ${path}`);
+
+    const options = await sendRawPath(base, path, 'OPTIONS', {
+      origin: ALLOWED_ORIGIN,
+      'access-control-request-method': 'POST',
+    });
+    assert.equal(options.status, 404, `OPTIONS ${path}`);
+    assert.equal(options.headers['access-control-allow-origin'], undefined, `OPTIONS ${path}`);
   }
-  assert.equal(httpApp.sessions.size, before);
 });
 
-test('directory metadata and path-inserted AS/OIDC aliases match exactly', async () => {
+test('directory metadata and path-inserted AS/OIDC aliases match literally and emit zero CORS on invalid aliases', async () => {
   const { base } = await start({
     directoryProfiles: [DIRECTORY_PROFILES.openai],
     oauth: oauthConfig({ tokens: TOKENS }),
@@ -569,22 +511,29 @@ test('directory metadata and path-inserted AS/OIDC aliases match exactly', async
     '/.well-known/openid-configuration/mcp/openai',
   ]) {
     assert.equal((await fetch(`${base}${path}`)).status, 200, path);
-    for (const variant of [path.replace('openai', 'OpenAI'), path.replace('openai', 'OPENAI'), `${path}/`]) {
-      const response = await fetch(`${base}${variant}`);
+    for (const variant of [
+      path.replace('openai', 'OpenAI'),
+      path.replace('openai', 'OPENAI'),
+      path.replace('openai', 'open%61i'),
+      `${path}/`,
+      path.replace('/mcp/', '/mcp/./'),
+      path.replace('/mcp/', '/mcp//'),
+    ]) {
+      const response = await sendRawPath(base, variant, 'GET');
       assert.equal(response.status, 404, variant);
-      assert.deepEqual(await response.json(), { error: 'Not found' }, variant);
+      assert.equal(response.headers['access-control-allow-origin'], undefined, variant);
+      assert.deepEqual(JSON.parse(response.body), { error: 'Not found' }, variant);
     }
   }
 });
 
-test('legacy and canonical routes keep their existing case-insensitive, slash-tolerant matching', async () => {
+test('legacy and canonical routes keep their existing case-insensitive, single-slash-tolerant matching', async () => {
   stubApi();
   const { base } = await start({
     directoryProfiles: [DIRECTORY_PROFILES.openai],
     oauth: oauthConfig({ tokens: TOKENS }),
   });
 
-  // Pinned from the behavior at 8cd9d33, before directory routes became exact.
   for (const path of ['/mcp/', '/MCP']) {
     const response = await sendMcp(base, path, { body: initializeRequest() });
     assert.equal(response.status, 401, `POST ${path}`);
@@ -600,4 +549,43 @@ test('legacy and canonical routes keep their existing case-insensitive, slash-to
   ]) {
     assert.equal((await fetch(`${base}${path}`)).status, 200, path);
   }
+});
+
+test('canonical and directory verifiers receive one shared JWKS fetcher', async () => {
+  const receivedJwks: unknown[] = [];
+  const baseOAuth = oauthConfig({ tokens: TOKENS });
+  await start({
+    directoryProfiles: [DIRECTORY_PROFILES.openai, DIRECTORY_PROFILES['claude-directory']],
+    oauth: {
+      ...baseOAuth,
+      createVerifier: args => {
+        receivedJwks.push(args.jwks);
+        return baseOAuth.createVerifier(args);
+      },
+    },
+  });
+
+  assert.equal(receivedJwks.length, 3);
+  assert.notEqual(receivedJwks[0], undefined);
+  assert.equal(new Set(receivedJwks).size, 1);
+});
+
+test('malformed JSON on a directory route returns HTTP 400 JSON-RPC -32700', async () => {
+  stubApi();
+  const { base } = await start({ directoryProfiles: [DIRECTORY_PROFILES.openai] });
+
+  const response = await fetch(`${base}/mcp/openai`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    },
+    body: '{invalid-json',
+  });
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), {
+    jsonrpc: '2.0',
+    error: { code: -32700, message: 'Invalid JSON request body' },
+    id: null,
+  });
 });

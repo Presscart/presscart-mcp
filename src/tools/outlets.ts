@@ -1,9 +1,12 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { PresscartApiError } from '../api.js';
+import { filterActiveCatalogRecords } from '../utils/active-records.js';
 import { buildUploadFormData } from '../utils/file-upload.js';
 import { isRecord } from '../utils/is-record.js';
+import { appendQueryFilters } from '../utils/query-filters.js';
+import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import {
   createPresscartApiClient,
   requirePermission,
@@ -12,11 +15,39 @@ import {
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
 import { additiveWriteTool, readOnlyTool, updateTool } from './metadata.js';
-import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
+import { CANONICAL_TOOL_OUTPUT_SCHEMAS } from './output-schemas.js';
+import { paginationSchema, sortSchema, teamSlugSchema, uuidSchema } from './schemas.js';
 
 const outletTagSchema = z.object({
-  tag_id: z.string().uuid(),
+  tag_id: uuidSchema,
 });
+
+const editorialRequirementsSchema = z.strictObject({
+  version: z.literal(1),
+  prohibited_topics: z.array(z.string().trim().min(1).max(2000)).max(50),
+});
+
+const outletNicheSchema = z.enum([
+  'CRYPTO',
+  'CBD',
+  'GAMBLING',
+  'ADULT_CONTENT',
+  'SUPPLEMENTS',
+  'MEDICAL',
+  'INVESTING',
+  'POLITICAL',
+  'WEIGHT_LOSS',
+  'GRAY_AREA_SERVICES',
+]);
+
+const outletNicheAcceptanceSchema = z.enum(['YES', 'MAYBE', 'NO']);
+
+const outletNicheNotesSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(2000)
+  .refine(value => !value.includes('\u0000'), 'Notes cannot contain null bytes.');
 
 const outletPayloadSchema = {
   name: z.string().trim().min(1),
@@ -30,7 +61,7 @@ const outletPayloadSchema = {
   has_author: z.boolean(),
   has_date: z.boolean(),
   tags: z.array(outletTagSchema),
-  metadata_id: z.string().uuid().nullable().optional(),
+  metadata_id: uuidSchema.nullable().optional(),
 };
 
 const authorizationDocumentSchema = z.object({
@@ -73,12 +104,13 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
       title: 'List Outlets',
       description:
         'List outlet records owned by the selected team. Use this for publisher/team outlet management. For buyer marketplace discovery, use list_product_listings instead.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
         ...paginationSchema,
         ...sortSchema,
         search: z.string().trim().optional(),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_outlets,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -96,10 +128,11 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
       title: 'Get Outlet',
       description:
         'Fetch one outlet record owned by the selected team. Use this before editing an outlet or creating outlet channels/product listings.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        outlet_id: z.string().uuid(),
-      },
+        outlet_id: uuidSchema,
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_outlet,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -115,12 +148,13 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Create Outlet',
       description:
-        'Create an outlet for the selected team. The API associates it with the authenticated publisher provider team. Collect the outlet name, website URL, location fields, index/date/author flags, and tag IDs before calling this tool. Use status=DRAFT when the user wants to save without submitting/publishing.',
-      inputSchema: {
+        'Create an outlet for the selected team. The API associates it with the authenticated publisher provider team. Collect the outlet name, website URL, location fields, index/date/author flags, and tag IDs before calling this tool. Call list_tags first to look up valid active tag_id UUIDs. Use status=DRAFT when the user wants to save without submitting for review.',
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
         ...outletPayloadSchema,
         status: z.literal('DRAFT').optional(),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.create_outlet,
       annotations: additiveWriteTool,
     },
     async (input, extra) => {
@@ -137,13 +171,20 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Update Outlet',
       description:
-        'Update an outlet owned by the selected team. Send the full outlet payload, not just changed fields. Use get_outlet first if the user only wants to change one value. Use status=DRAFT to keep it as a draft, or status=ACTIVE only when the user explicitly wants to publish and get_publisher_agreement_status shows the publisher agreement is signed.',
-      inputSchema: {
+        'Update an outlet owned by the selected team (PUT). Send the full outlet payload, not just changed fields — PUT replaces tags if omitted, so always call get_outlet first and include existing tags, and call list_tags to look up valid active tag_id UUIDs when adding or changing tags. For editorial_requirements, omit the field to keep existing editorial rules unchanged, or pass null to clear them. Use status=DRAFT to keep it as a draft, or status=ACTIVE only when the user explicitly wants to submit it for review and get_publisher_agreement_status shows the publisher agreement is signed. It is not live until Presscart approves it. Report the returned status to the user: a submit returns PENDING_REVIEW, whether or not the agreement is signed. PENDING_AGREEMENT is set later, only if Presscart approves the outlet while the agreement is still unsigned. Do not say it is live. When Presscart approves, every linked product is switched on, so use set_product_active afterwards for any product that should stay off.',
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        outlet_id: z.string().uuid(),
+        outlet_id: uuidSchema,
         ...outletPayloadSchema,
         status: z.enum(['DRAFT', 'ACTIVE']).optional(),
-      },
+        editorial_requirements: editorialRequirementsSchema
+          .nullable()
+          .optional()
+          .describe(
+            'Structured v1 editorial rules (prohibited_topics). Omit to keep unchanged, or pass null to clear.'
+          ),
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.update_outlet,
       annotations: updateTool,
     },
     async (input, extra) => {
@@ -156,14 +197,52 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
   );
 
   server.registerTool(
+    'update_outlet_niche',
+    {
+      title: 'Update Outlet Niche Topic Restriction',
+      description:
+        'Update an informational editorial topic restriction (acceptance and notes) for a niche on an outlet owned by the selected publisher team (PATCH). Sets informational topic restrictions only — publishers can only submit acceptance and notes and cannot offer paid niche add-ons or change pricing via MCP (nor enable paid niche add-ons). Side effect: setting acceptance to NO or null automatically withdraws (offered: false) any existing Presscart-configured paid add-on for that niche and queues repricing for unpaid orders. Always provide both acceptance (YES, MAYBE, NO, or null to clear) and notes (trimmed 1-2000 chars without null bytes, or null to clear).',
+      inputSchema: z.object({
+        team_slug: teamSlugSchema,
+        outlet_id: uuidSchema,
+        niche: outletNicheSchema.describe('Niche topic identifier.'),
+        acceptance: outletNicheAcceptanceSchema
+          .nullable()
+          .describe('Informational topic acceptance: YES, MAYBE, NO, or null to clear.'),
+        notes: outletNicheNotesSchema
+          .nullable()
+          .describe(
+            'Informational editorial notes (trimmed 1-2000 chars without null bytes) or null to clear.'
+          ),
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.update_outlet_niche,
+      annotations: updateTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'outlets.update');
+
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.patch(
+        teamRoute(
+          input.team_slug,
+          `/outlets/${input.outlet_id}/niches/${encodeURIComponent(input.niche)}`
+        ),
+        { acceptance: input.acceptance, notes: input.notes }
+      );
+      return jsonResult(sanitizeSensitiveFields(response));
+    }
+  );
+
+  server.registerTool(
     'get_outlet_statistics',
     {
       title: 'Get Outlet Statistics',
       description:
         'Count the outlets owned by the selected publisher team by publication status, such as DRAFT, PENDING_VERIFICATION, PENDING_REVIEW, PENDING_AGREEMENT, and ACTIVE. Use this when a publisher asks how many of their outlets are live, pending, or stuck.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_outlet_statistics,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -180,10 +259,11 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
       title: 'Start Outlet Domain Verification',
       description:
         "Start or fetch domain ownership verification for an outlet owned by the selected publisher team. Returns three ways to prove ownership: a meta tag, a DNS TXT record (dns_host and dns_value), or an HTML file (html_file_path and html_file_content). Give the publisher the exact values for one method, then call verify_outlet_domain after they confirm they've added it.",
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        outlet_id: z.string().uuid(),
-      },
+        outlet_id: uuidSchema,
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.start_outlet_domain_verification,
       annotations: additiveWriteTool,
     },
     async (input, extra) => {
@@ -202,10 +282,11 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
       title: 'Verify Outlet Domain',
       description:
         "Ask Presscart to check the outlet's website, verification file, and DNS TXT record now. Call this only after the publisher says they added the meta tag, DNS record, or file from start_outlet_domain_verification. DNS changes can take a while to appear; if the status is not verified, relay last_error and suggest trying again later.",
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        outlet_id: z.string().uuid(),
-      },
+        outlet_id: uuidSchema,
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.verify_outlet_domain,
       annotations: updateTool,
     },
     async (input, extra) => {
@@ -224,10 +305,11 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
       title: 'Get Outlet Authorization',
       description:
         "Get the ownership authorization document submitted for an outlet owned by the selected publisher team, with its review status and any review notes from the Presscart team. Relay review_notes when the status needs the publisher's attention. When nothing has been submitted yet, it returns submitted=false and the next step.",
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        outlet_id: z.string().uuid(),
-      },
+        outlet_id: uuidSchema,
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_outlet_authorization,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -258,14 +340,21 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
       title: 'Submit Outlet Authorization',
       description:
         "Submit proof that the publisher may represent an outlet when they can't verify its domain: a signed letter or saved email from the outlet's owner or editor (PDF, DOC, or DOCX), plus that person's name, work email, and role. The Presscart team reviews it. Use only the details the publisher gave you; never infer or fill in the authorizer's name, email, or role. The MCP connection only carries documents up to about 70 KB; for a larger file, ask the publisher to upload it on the publication's page in the Presscart dashboard.",
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        outlet_id: z.string().uuid(),
+        outlet_id: uuidSchema,
         document: authorizationDocumentSchema,
         authorizer_name: z.string().trim().min(1),
-        authorizer_email: z.string().trim().email(),
+        authorizer_email: z
+          .string()
+          .trim()
+          .pipe(z.email())
+          .describe(
+            'Work email address of the outlet owner or editor authorizing representation (e.g. editor@publication.com).'
+          ),
         authorizer_role: z.string().trim().min(1),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.submit_outlet_authorization,
       annotations: additiveWriteTool,
     },
     async (input, extra) => {
@@ -286,6 +375,80 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
         ...authorizer,
       });
       return jsonResult(response);
+    }
+  );
+
+  server.registerTool(
+    'list_tags',
+    {
+      title: 'List Tags',
+      description:
+        'List active Presscart outlet/topic tags. Archived tags are never included and include_archived is not supported. Sorting (sort_by/order_by) is ignored when fetch_all=true. Full tag records with `id` UUIDs, names, prefixes, and categories are returned for MCP OAuth sessions; direct API-key auth returns tag names only, so MCP OAuth is required to look up valid active `tag_id` UUIDs for create_outlet or update_outlet.',
+      inputSchema: z.strictObject({
+        ...paginationSchema,
+        sort_by: z
+          .enum(['id', 'name', 'prefix', 'category', 'created_at', 'updated_at'])
+          .optional()
+          .describe('Field to sort active tags by. Ignored when fetch_all=true.'),
+        order_by: z.enum(['asc', 'desc']).optional(),
+        search: z.string().trim().min(1).optional().describe('Search active tags by name.'),
+        category: z
+          .enum(['TOPIC', 'AUDIENCE', 'LOCATION', 'ROLE', 'COMPANY_SIZE'])
+          .optional()
+          .describe('Filter active tags by category.'),
+        fetch_all: z
+          .boolean()
+          .optional()
+          .describe('When true, return all active tags without pagination (sorting is ignored).'),
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_tags,
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'tags.lists');
+      const api = createPresscartApiClient(extra, options);
+      const query = appendQueryFilters(
+        {
+          limit: input.limit,
+          page: input.page,
+          sort_by: input.sort_by,
+          order_by: input.order_by,
+        },
+        {
+          search: input.search,
+          category: input.category,
+          fetch_all: input.fetch_all,
+        }
+      );
+      const response = await api.get('/tags', query);
+      return jsonResult(sanitizeSensitiveFields(filterActiveCatalogRecords(response)));
+    }
+  );
+
+  server.registerTool(
+    'get_publisher_scoreboard',
+    {
+      title: 'Get Publisher Scoreboard',
+      description:
+        'Fetch operational fulfillment health, overdue/live-link alarms, and publisher payables summary for a publisher team over a selected period (today, sevenDays, or monthToDate). Requires a publisher team (is_publisher=true); call list_teams first if team_slug is unknown. Units: payables.*_minor amounts (earned_in_period_minor, owed_balance_minor, paid_in_period_minor) are integer USD cents (divide by 100 for USD dollars), and *_bps rates are basis points (100 bps = 1%, divide by 100 for percentages; null when the cohort is empty).',
+      inputSchema: z.object({
+        team_slug: teamSlugSchema,
+        period: z
+          .enum(['today', 'sevenDays', 'monthToDate'])
+          .optional()
+          .describe('Scoreboard period: today, sevenDays, or monthToDate (defaults to monthToDate).'),
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_publisher_scoreboard,
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'outlets.read');
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.get(
+        teamRoute(input.team_slug, '/overview/scoreboard'),
+        input.period ? { period: input.period } : undefined
+      );
+      return jsonResult(sanitizeSensitiveFields(response));
     }
   );
 }

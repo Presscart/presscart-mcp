@@ -1,4 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import {
@@ -9,7 +9,8 @@ import {
 import { teamRoute } from '../utils/team-routes.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { additiveWriteTool, readOnlyTool, replaceTool, updateTool } from './metadata.js';
-import { teamSlugSchema } from './schemas.js';
+import { CANONICAL_TOOL_OUTPUT_SCHEMAS } from './output-schemas.js';
+import { teamSlugSchema, uuidSchema } from './schemas.js';
 
 const folderNameSchema = z.string().trim().min(1).describe('Folder name in the media library.');
 
@@ -20,10 +21,11 @@ export function registerFolderTools(server: McpServer, options: ServerOptions) {
       title: 'List Folders',
       description:
         'List folders in the team media library. Use this before upload_files when the user wants uploaded files placed into an existing folder.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
         q: z.string().trim().min(1).optional().describe('Optional folder name search.'),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_folders,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -42,10 +44,11 @@ export function registerFolderTools(server: McpServer, options: ServerOptions) {
       title: 'Create Folder',
       description:
         'Create a folder in the team media library for organizing uploaded files. Use the returned folder id as folder_id in upload_files.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
         name: folderNameSchema,
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.create_folder,
       annotations: additiveWriteTool,
     },
     async (input, extra) => {
@@ -63,11 +66,12 @@ export function registerFolderTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Rename Folder',
       description: 'Rename a folder in the team media library. This does not move or modify files.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        folder_id: z.string().uuid(),
+        folder_id: uuidSchema,
         name: folderNameSchema,
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.rename_folder,
       annotations: updateTool,
     },
     async (input, extra) => {
@@ -86,10 +90,11 @@ export function registerFolderTools(server: McpServer, options: ServerOptions) {
       title: 'Archive Folder',
       description:
         'Archive a folder in the team media library. This soft-deletes the folder only; files inside the folder are not deleted. Use only after the user confirms.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        folder_id: z.string().uuid(),
-      },
+        folder_id: uuidSchema,
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.archive_folder,
       annotations: replaceTool,
     },
     async (input, extra) => {

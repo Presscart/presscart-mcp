@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 process.env.PRESSCART_API_URL = 'https://api.presscart.test';
@@ -179,7 +179,9 @@ for (const item of handlerCases) {
           assert.equal(request.headers.get('x-presscart-oauth-grant-id'), 'grant-1');
           assert.deepEqual(result.structuredContent, item.expected);
           assert.equal(requireDefinition(item.tool).outputSchema.safeParse(result.structuredContent).success, true);
-          assert.deepEqual(JSON.parse(readTextContent(result)), item.expected);
+          const text = readTextContent(result);
+          assert.equal(text, JSON.stringify(item.expected));
+          assert.deepEqual(JSON.parse(text), item.expected);
         } finally {
           await close();
         }
@@ -360,6 +362,109 @@ test('error boundary maps API failures to fixed messages without bodies, URLs, o
   }
 });
 
+test('error boundary includes a sanitized 400 reason from the API body', async () => {
+  await withStubbedFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          name: 'BadRequestError',
+          message: 'Order items must be covered exactly once',
+          secret: 'should-not-leak',
+        }),
+        { status: 400, statusText: 'Bad Request', headers: { 'content-type': 'application/json' } },
+      ),
+    async () => {
+      const { client, close } = await connectInMemoryClient(directoryServer());
+      try {
+        const result = await client.callTool({
+          name: 'get_team',
+          arguments: { team_slug: ids.teamSlug },
+        });
+        assert.equal(result.isError, true);
+        assert.match(readTextContent(result), /Presscart API request failed: 400/);
+        assert.match(readTextContent(result), /Order items must be covered exactly once/);
+        assert.doesNotMatch(readTextContent(result), /should-not-leak/);
+      } finally {
+        await close();
+      }
+    },
+  );
+});
+
+test('error boundary strips write-only idempotency_key_in_flight retry text from 409 responses', async () => {
+  for (const body of [
+    {
+      code: 'idempotency_key_in_flight',
+      message: 'internal detail',
+      meta: { order_id: ids.orderId, reference_number: 'NXT0D6VV' },
+    },
+    { error: { code: 'idempotency_key_in_flight', message: 'internal detail' } },
+  ]) {
+    await withStubbedFetch(
+      () =>
+        new Response(JSON.stringify(body), {
+          status: 409,
+          statusText: 'Conflict secret=sk_live_abc',
+          headers: { 'content-type': 'application/json' },
+        }),
+      async () => {
+        const { client, close } = await connectInMemoryClient(directoryServer());
+        try {
+          const result = await client.callTool({
+            name: 'get_team',
+            arguments: { team_slug: ids.teamSlug },
+          });
+          assert.equal(result.isError, true);
+          const text = readTextContent(result);
+          assert.equal(text, 'Presscart API rejected the request (409)');
+          assert.doesNotMatch(text, /idempotency_key_in_flight|Idempotency-Key|retry|sk_live_abc/i);
+        } finally {
+          await close();
+        }
+      },
+    );
+  }
+
+  // Ordinary 409 conflicts preserve safe code, order_id, and reference_number metadata without leaking unsafe fields or statusText.
+  await withStubbedFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          code: 'CONFLICT_STATE',
+          message: 'hidden detail',
+          meta: {
+            order_id: ids.orderId,
+            reference_number: 'NXT0D6VV',
+            secret_token: 'sk_test_leak',
+          },
+        }),
+        {
+          status: 409,
+          statusText: 'Conflict secret=sk_live_abc',
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+    async () => {
+      const { client, close } = await connectInMemoryClient(directoryServer());
+      try {
+        const result = await client.callTool({
+          name: 'get_team',
+          arguments: { team_slug: ids.teamSlug },
+        });
+        assert.equal(result.isError, true);
+        const text = readTextContent(result);
+        assert.equal(
+          text,
+          `Presscart API request failed: 409 Conflict: code CONFLICT_STATE; order_id ${ids.orderId}, reference_number NXT0D6VV`,
+        );
+        assert.doesNotMatch(text, /sk_live_abc|sk_test_leak|hidden detail/);
+      } finally {
+        await close();
+      }
+    },
+  );
+});
+
 test('error boundary maps API timeouts and unexpected errors to fixed messages', async () => {
   await withStubbedFetch(
     () => {
@@ -520,21 +625,21 @@ test('coverage check rejects duplicate definition names even when no profile lis
   );
 });
 
-function assertStrictDeep(schema: z.ZodTypeAny, path: string): void {
+function assertStrictDeep(schema: z.ZodType, path: string): void {
   if (schema instanceof z.ZodObject) {
-    assert.equal(schema._def.unknownKeys, 'strict', `${path} must be strict`);
-    const shape: Record<string, z.ZodTypeAny> = schema.shape;
+    assert.ok(schema.def.catchall instanceof z.ZodNever, `${path} must be strict`);
+    const shape = schema.shape as Record<string, z.ZodType>;
     for (const [key, child] of Object.entries(shape)) {
       assertStrictDeep(child, `${path}.${key}`);
     }
     return;
   }
   if (schema instanceof z.ZodArray) {
-    assertStrictDeep(schema.element, `${path}[]`);
+    assertStrictDeep(schema.element as z.ZodType, `${path}[]`);
     return;
   }
   if (schema instanceof z.ZodNullable || schema instanceof z.ZodOptional) {
-    assertStrictDeep(schema.unwrap(), path);
+    assertStrictDeep(schema.unwrap() as z.ZodType, path);
     return;
   }
   assert.ok(
@@ -560,7 +665,23 @@ const slugTools: Array<{ name: string; args: Record<string, unknown>; response: 
 
 for (const tool of slugTools) {
   test(`${tool.name} rejects malformed team_slug values before any API call`, async () => {
-    const malformed = ['acme/../admin', 'acme?x=1', 'acme team', 'acme%2F', 'a'.repeat(129), 'a\\b', 'a#b', 'a&b', 'a=b', 'a\u0000b'];
+    const malformed = [
+      'acme/../admin',
+      'acme?x=1',
+      'acme team',
+      'acme%2F',
+      'a'.repeat(129),
+      'a\\b',
+      'a#b',
+      'a&b',
+      'a=b',
+      'a\u0000b',
+      '\uD800',
+      'acme\uD800co',
+      'a\uDC00b',
+      '\uDC00',
+      '\uDC00\uD800',
+    ];
     for (const team_slug of malformed) {
       await withStubbedFetch(
         () => jsonResponse(tool.response()),
@@ -580,7 +701,7 @@ for (const tool of slugTools) {
   });
 
   test(`${tool.name} accepts real-world team slugs and encodes them in the path`, async () => {
-    for (const team_slug of ['acme-co', 'k3j9x0p2qa', "o'neil.co"]) {
+    for (const team_slug of ['acme-co', 'k3j9x0p2qa', "o'neil.co", 'studio-𠮷']) {
       await withStubbedFetch(
         () => jsonResponse(tool.response()),
         async requests => {
@@ -624,6 +745,65 @@ for (const [tool, extra] of [
     );
   });
 }
+
+test('list_campaign_articles threads ServerOptions.runtimeEnv into article_page_url and API client', async () => {
+  const server = new McpServer({ name: 'presscart-directory-test', version: '1.0.0' });
+  registerDirectoryTools(server, DIRECTORY_PROFILES.openai, {
+    getSessionAuthInfo: () => oauthAuthInfo,
+    runtimeEnv: {
+      presscartApiUrl: 'https://worker-api.presscart.test',
+      presscartAppUrl: 'https://worker-app.presscart.test',
+      presscartApiTimeoutMs: 5000,
+      mcpInternalAuthToken: 'worker-internal-token',
+    },
+  });
+
+  await withStubbedFetch(
+    () => jsonResponse(fixtures.campaignArticlesResponse()),
+    async requests => {
+      const { client, close } = await connectInMemoryClient(server);
+      try {
+        const result = await client.callTool({
+          name: 'list_campaign_articles',
+          arguments: {
+            team_slug: ids.teamSlug,
+            campaign_id: ids.campaignId,
+            profile_id: ids.profileId,
+          },
+        });
+        assert.equal(result.isError, undefined, readTextContent(result));
+        assert.equal(requests[0]?.url.origin, 'https://worker-api.presscart.test');
+        assert.equal(requests[0]?.headers.get('authorization'), 'Bearer worker-internal-token');
+        const records = (result.structuredContent as { records?: Array<{ article_page_url?: string | null }> })?.records;
+        assert.equal(
+          records?.[0]?.article_page_url,
+          `https://worker-app.presscart.test/${ids.teamSlug}/profiles/${ids.profileId}/campaigns/${ids.campaignId}/articles/${ids.articleId}`
+        );
+      } finally {
+        await close();
+      }
+    }
+  );
+});
+
+test('every directory tool advertises a closed additionalProperties=false JSON outputSchema', async () => {
+  const { client, close } = await connectInMemoryClient(directoryServer());
+  try {
+    const listed = await client.listTools();
+    assert.equal(listed.tools.length, 10);
+    for (const tool of listed.tools) {
+      assert.ok(tool.outputSchema, `${tool.name} missing outputSchema`);
+      assert.equal(tool.outputSchema.type, 'object', `${tool.name} outputSchema must be object`);
+      assert.equal(
+        tool.outputSchema.additionalProperties,
+        false,
+        `${tool.name} outputSchema must set additionalProperties: false`
+      );
+    }
+  } finally {
+    await close();
+  }
+});
 
 test('team slugs with internal dots still pass validation', async () => {
   await withStubbedFetch(

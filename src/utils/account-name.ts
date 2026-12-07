@@ -1,6 +1,10 @@
 import { PresscartApiError } from '../api.js';
 import { appendQueryFilters } from './query-filters.js';
-import { createPresscartApiClient, type ServerOptions, type ToolExtraLike } from './tool-context.js';
+import {
+  createPresscartApiClient,
+  type ServerOptions,
+  type ToolExtraLike,
+} from './tool-context.js';
 
 // Presscart keeps names on its users table, and OAuth token claims often carry none.
 // GET /teams already serves MCP grants (teams.lists); include_membership adds the caller's own
@@ -18,7 +22,9 @@ export async function fetchAccountName(
 ): Promise<string | null> {
   try {
     const api = createPresscartApiClient(extra, options);
-    return readAccountNameFromTeams(await api.get<unknown>(ACCOUNT_NAME_ROUTE, ACCOUNT_NAME_QUERY));
+    return readAccountNameFromTeams(
+      await api.get<unknown>(ACCOUNT_NAME_ROUTE, ACCOUNT_NAME_QUERY)
+    );
   } catch (error) {
     console.error(
       JSON.stringify({

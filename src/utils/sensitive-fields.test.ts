@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { sanitizeSensitiveFields } from './sensitive-fields.js';
+import { sanitizeSensitiveFields, toSnakeCase } from './sensitive-fields.js';
 
 test('removes nested order payment and invoice fields from MCP responses', () => {
   const sanitized = sanitizeSensitiveFields({
@@ -325,4 +325,268 @@ test('keeps order amounts, statuses, identifiers and publisher business fields',
   };
 
   assert.deepEqual(sanitizeSensitiveFields(keptFields), keptFields);
+});
+
+test('strips acronym plurals, delimited variants, numbered tokens, and high-risk credential/banking keys', () => {
+  assert.deepEqual(
+    sanitizeSensitiveFields({
+      id: 'order-1',
+      EMAILs: ['a@example.com'],
+      userEMAILs: ['b@example.com'],
+      EMAILsCount: 2,
+      EMAILs2: ['c@example.com'],
+      EMAILId: 'em-1',
+      SECRETs: ['shh'],
+      INVOICEs: ['in_1'],
+      CUSTOMERs: ['cus_1'],
+      STRIPEs: ['st_1'],
+      '  guest.email  ': 'x@example.com',
+      'user/email': 'y@example.com',
+      'payment:intent': 'pi_1',
+      'e-mail': 'z@example.com',
+      eMails: ['w@example.com'],
+      customer2: 'cus_2',
+      invoice_1: 'in_2',
+      email1: 'e1@example.com',
+      checkout_url: 'https://checkout.example',
+      checkout_session: 'cs_1',
+      payment_link: 'https://pay.example',
+      card_last4: '4242',
+      bank_account: '123456',
+      iban: 'DE89370400440532013000',
+      routing_number: '110000000',
+      ssn: '123-45-6789',
+      tax_id: 'tx_1',
+      vat_id: 'EU123',
+      billing_address: '123 Main St',
+      receipt_link: 'https://receipt.example',
+      charge_url: 'https://charge.example',
+      access_token: 'tok_1',
+      refresh_token: 'rtok_1',
+      api_key: 'key_1',
+      password: 'pw',
+      HTTPResponse: 'ok',
+    }),
+    {
+      id: 'order-1',
+      HTTPResponse: 'ok',
+    }
+  );
+});
+
+test('scopes keepCheckoutLink strictly to depth 0', () => {
+  const input = {
+    id: 'order-1',
+    checkout_link: 'https://app.presscart.com/orders/checkout/TOP',
+    nested: {
+      id: 'nested-1',
+      checkout_link: 'https://app.presscart.com/orders/checkout/NESTED',
+    },
+    items: [
+      {
+        id: 'item-1',
+        checkout_link: 'https://app.presscart.com/orders/checkout/ITEM',
+      },
+    ],
+  };
+
+  assert.deepEqual(sanitizeSensitiveFields(input, { keepCheckoutLink: true }), {
+    id: 'order-1',
+    checkout_link: 'https://app.presscart.com/orders/checkout/TOP',
+    nested: { id: 'nested-1' },
+    items: [{ id: 'item-1' }],
+  });
+});
+
+test('guards against __proto__, circular references, and preserves non-plain objects', () => {
+  const withProto = Object.defineProperty({ id: 'order-1' }, '__proto__', {
+    value: { polluted: true },
+    enumerable: true,
+  });
+  const protoResult = sanitizeSensitiveFields(withProto) as Record<string, unknown>;
+  assert.equal('polluted' in protoResult, false);
+  assert.equal(Object.getPrototypeOf(protoResult), Object.prototype);
+
+  const created = new Date('2026-01-01T00:00:00.000Z');
+  const pattern = /abc/i;
+  const cyclic: Record<string, unknown> = {
+    id: 'order-1',
+    client_secret: 'secret',
+    created,
+    pattern,
+  };
+  cyclic.self = cyclic;
+
+  const result = sanitizeSensitiveFields(cyclic) as Record<string, unknown>;
+  assert.equal(result.id, 'order-1');
+  assert.equal('client_secret' in result, false);
+  assert.equal(result.created, created);
+  assert.equal(result.pattern, pattern);
+  assert.equal(result.self, undefined);
+  assert.doesNotThrow(() => JSON.stringify(result));
+});
+
+test('toSnakeCase handles delimited/padded keys and runs in linear time on long uppercase runs', () => {
+  assert.equal(toSnakeCase('google.doc.url'), 'google_doc_url');
+  assert.equal(toSnakeCase('content.base64'), 'content_base64');
+  assert.equal(toSnakeCase('  brief.google/doc:url  '), 'brief_google_doc_url');
+  assert.equal(toSnakeCase('HTTPResponse'), 'http_response');
+  assert.equal(toSnakeCase('EMAILs'), 'emails');
+  assert.equal(toSnakeCase('userEMAILs'), 'user_emails');
+  assert.equal(toSnakeCase('EMAILId'), 'email_id');
+
+  const longUpper = 'A'.repeat(32_768);
+  const startedAt = performance.now();
+  const normalized = toSnakeCase(longUpper);
+  const elapsedMs = performance.now() - startedAt;
+
+  assert.equal(normalized, 'a'.repeat(32_768));
+  assert.ok(elapsedMs < 100, `expected linear-time toSnakeCase (<100ms), took ${elapsedMs.toFixed(1)}ms`);
+});
+
+test('preserves exact customer_retention_strategy key while stripping customer identifiers, emails, and Stripe fields', () => {
+  assert.deepEqual(
+    sanitizeSensitiveFields({
+      id: 'profile-1',
+      additional_information: {
+        customer_retention_strategy: 'Quarterly business reviews and dedicated onboarding.',
+        customerRetentionStrategy: 'Annual renewal workshops.',
+        customer_id: 'cus_123',
+        stripe_customer_id: 'cus_stripe_123',
+        customer_email: 'customer@example.com',
+        customers: ['cus_1'],
+        customer_retention_strategy_email: 'leak@example.com',
+      },
+    }),
+    {
+      id: 'profile-1',
+      additional_information: {
+        customer_retention_strategy: 'Quarterly business reviews and dedicated onboarding.',
+        customerRetentionStrategy: 'Annual renewal workshops.',
+      },
+    }
+  );
+});
+
+test('preserves payment_url variants by default and strips them at any depth when stripPaymentUrl is set', () => {
+  const payload = {
+    id: 'order-1',
+    checkout_link: 'https://app.presscart.com/orders/checkout/ABC123',
+    payment_url: 'https://checkout.presscart.com/top',
+    paymentUrl: 'https://checkout.presscart.com/camel',
+    'payment-url': 'https://checkout.presscart.com/kebab',
+    PaymentURL: 'https://checkout.presscart.com/pascal',
+    'payment.url': 'https://checkout.presscart.com/dotted',
+    payment_link: 'https://checkout.presscart.com/link',
+    swaps: [
+      {
+        id: 'swap-1',
+        payment_url: 'https://checkout.presscart.com/swap/1',
+        paymentUrl: 'https://checkout.presscart.com/swap/camel',
+        'payment-url': 'https://checkout.presscart.com/swap/kebab',
+        nested: {
+          id: 'nested-1',
+          payment_url: 'https://checkout.presscart.com/swap/deep',
+        },
+      },
+    ],
+  };
+
+  // Default behavior: preserves payment_url variants at every depth (e.g. get_order swaps[].payment_url)
+  // while still stripping checkout_link and payment_link.
+  const preserved = {
+    id: 'order-1',
+    payment_url: 'https://checkout.presscart.com/top',
+    paymentUrl: 'https://checkout.presscart.com/camel',
+    'payment-url': 'https://checkout.presscart.com/kebab',
+    PaymentURL: 'https://checkout.presscart.com/pascal',
+    'payment.url': 'https://checkout.presscart.com/dotted',
+    swaps: [
+      {
+        id: 'swap-1',
+        payment_url: 'https://checkout.presscart.com/swap/1',
+        paymentUrl: 'https://checkout.presscart.com/swap/camel',
+        'payment-url': 'https://checkout.presscart.com/swap/kebab',
+        nested: {
+          id: 'nested-1',
+          payment_url: 'https://checkout.presscart.com/swap/deep',
+        },
+      },
+    ],
+  };
+  assert.deepEqual(sanitizeSensitiveFields(payload), preserved);
+  assert.deepEqual(sanitizeSensitiveFields(payload, { stripPaymentUrl: false }), preserved);
+
+  // Opt-in stripPaymentUrl: true omits payment_url variants at every depth.
+  const stripped = {
+    id: 'order-1',
+    swaps: [
+      {
+        id: 'swap-1',
+        nested: { id: 'nested-1' },
+      },
+    ],
+  };
+  assert.deepEqual(sanitizeSensitiveFields(payload, { stripPaymentUrl: true }), stripped);
+
+  // Calling default again after stripPaymentUrl: true verifies keyClassificationCache does not leak the opt-in flag.
+  assert.deepEqual(sanitizeSensitiveFields(payload), preserved);
+
+  // Combined with keepCheckoutLink: true still strips payment_url variants at depth 0 and nested depths.
+  assert.deepEqual(
+    sanitizeSensitiveFields(payload, { keepCheckoutLink: true, stripPaymentUrl: true }),
+    {
+      ...stripped,
+      checkout_link: 'https://app.presscart.com/orders/checkout/ABC123',
+    }
+  );
+  assert.deepEqual(
+    sanitizeSensitiveFields(payload, { keepCheckoutLink: true, stripPaymentUrl: false }),
+    {
+      ...preserved,
+      checkout_link: 'https://app.presscart.com/orders/checkout/ABC123',
+    }
+  );
+});
+
+test('strips payment_token variants everywhere while preserving payment_url by default', () => {
+  const payload = {
+    id: 'order-1',
+    payment_url: 'https://checkout.presscart.com/order/1',
+    payment_token: 'tok_top_secret',
+    paymentToken: 'tok_camel_secret',
+    'payment-token': 'tok_kebab_secret',
+    swap_payment_token: 'tok_swap_secret',
+    swap_payment_tokens: ['tok_arr_1'],
+    swaps: [
+      {
+        id: 'swap-1',
+        payment_url: 'https://checkout.presscart.com/swap/1',
+        payment_token: 'tok_nested_swap',
+        paymentToken: 'tok_nested_camel',
+        swap_payment_token: 'tok_nested_prefixed',
+      },
+    ],
+  };
+
+  const expectedDefault = {
+    id: 'order-1',
+    payment_url: 'https://checkout.presscart.com/order/1',
+    swaps: [
+      {
+        id: 'swap-1',
+        payment_url: 'https://checkout.presscart.com/swap/1',
+      },
+    ],
+  };
+
+  assert.deepEqual(sanitizeSensitiveFields(payload), expectedDefault);
+  assert.deepEqual(
+    sanitizeSensitiveFields(payload, { keepCheckoutLink: true, stripPaymentUrl: false }),
+    expectedDefault
+  );
+  assert.deepEqual(sanitizeSensitiveFields(payload, { stripPaymentUrl: true }), {
+    id: 'order-1',
+    swaps: [{ id: 'swap-1' }],
+  });
 });

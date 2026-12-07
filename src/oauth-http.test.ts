@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { createServer, type Server } from 'node:http';
-import { afterEach, test } from 'node:test';
+import { test } from 'node:test';
 
-import express from 'express';
-import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import type { OAuthTokenVerifier } from '@modelcontextprotocol/sdk/server/auth/provider.js';
-import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
+import {
+  OAuthError,
+  OAuthErrorCode,
+  type AuthInfo,
+  type OAuthTokenVerifier,
+} from '@modelcontextprotocol/server';
+import { Hono } from 'hono';
 
 import { createHttpRouteErrorHandler } from './http-route-errors.js';
 import {
@@ -14,16 +16,10 @@ import {
   validateOAuthSessionAuth,
 } from './oauth-http.js';
 
-const servers: Server[] = [];
 const canonicalResource = new URL('https://mcp.presscart.com/mcp');
 const openaiResource = new URL('https://mcp.presscart.com/mcp/openai');
 const sessionMismatchMessage =
   'Authorization token does not match the OAuth grant bound to the active MCP session.';
-
-afterEach(async () => {
-  await Promise.all(servers.splice(0).map(server =>
-    new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))));
-});
 
 function authInfo(overrides: Partial<AuthInfo> = {}): AuthInfo {
   return {
@@ -31,6 +27,7 @@ function authInfo(overrides: Partial<AuthInfo> = {}): AuthInfo {
     clientId: 'client-1',
     scopes: ['profile'],
     expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+    resource: canonicalResource,
     extra: {
       sub: 'user-1',
       oauth_grant_id: 'grant-1',
@@ -44,22 +41,15 @@ function createLayer(verifier: OAuthTokenVerifier, directoryVerifier?: OAuthToke
     serverUrl: canonicalResource,
     protectedResources: [
       { resource: canonicalResource, verifier },
-      ...(directoryVerifier === undefined ? [] : [{ resource: openaiResource, verifier: directoryVerifier }]),
+      ...(directoryVerifier === undefined
+        ? []
+        : [{ resource: openaiResource, verifier: directoryVerifier }]),
     ],
     authorizationServer: new URL('https://mcp.presscart.com'),
     upstreamIssuer: new URL('https://project.supabase.co/auth/v1'),
     translatorEnabled: false,
     upstreamTimeoutMs: 1_000,
   });
-}
-
-async function listen(app: express.Express) {
-  const server = createServer(app);
-  servers.push(server);
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  assert(address && typeof address !== 'string');
-  return `http://127.0.0.1:${address.port}`;
 }
 
 function assertSessionMismatch(run: () => unknown) {
@@ -78,17 +68,20 @@ test('challenges unauthenticated MCP requests with canonical resource metadata',
     },
   };
   const layer = createLayer(verifier);
-  const app = express();
-  app.set('trust proxy', 1);
-  app.use(layer.router);
-  app.get('/mcp', layer.guards[0].bearerAuth, (_req, res) => res.json({ ok: true }));
+  const app = new Hono();
+  app.all('*', async (c, next) => (await layer.router.handle(c.req.raw)) ?? next());
+  app.get('/mcp', async c => {
+    const auth = await layer.guards[0].authenticate(c.req.raw);
+    if (auth instanceof Response) return auth;
+    return c.json({ ok: true });
+  });
 
-  const response = await fetch(`${await listen(app)}/mcp`);
+  const response = await app.fetch(new Request('https://mcp.presscart.com/mcp'));
 
   assert.equal(response.status, 401);
   assert.match(
     response.headers.get('www-authenticate') ?? '',
-    /resource_metadata="https:\/\/mcp\.presscart\.com\/\.well-known\/oauth-protected-resource\/mcp"/
+    /resource_metadata="https:\/\/mcp\.presscart\.com\/\.well-known\/oauth-protected-resource\/mcp"/,
   );
 });
 
@@ -100,44 +93,51 @@ test('accepts a rotated access token for the same OAuth session identity', () =>
 });
 
 test('rejects a rotated access token from a different OAuth client', () => {
-  assertSessionMismatch(() => validateOAuthSessionAuth(
-    authInfo(),
-    authInfo({ token: 'access-rotated', clientId: 'client-2' })
-  ));
+  assertSessionMismatch(() =>
+    validateOAuthSessionAuth(
+      authInfo(),
+      authInfo({ token: 'access-rotated', clientId: 'client-2' }),
+    ),
+  );
 });
 
 test('rejects a rotated access token for a different subject', () => {
-  assertSessionMismatch(() => validateOAuthSessionAuth(
-    authInfo(),
-    authInfo({
-      token: 'access-rotated',
-      extra: { sub: 'user-2', oauth_grant_id: 'grant-1' },
-    })
-  ));
+  assertSessionMismatch(() =>
+    validateOAuthSessionAuth(
+      authInfo(),
+      authInfo({
+        token: 'access-rotated',
+        extra: { sub: 'user-2', oauth_grant_id: 'grant-1' },
+      }),
+    ),
+  );
 });
 
 test('rejects a rotated access token from a different OAuth grant', () => {
-  assertSessionMismatch(() => validateOAuthSessionAuth(
-    authInfo(),
-    authInfo({
-      token: 'access-rotated',
-      extra: { sub: 'user-1', oauth_grant_id: 'grant-2' },
-    })
-  ));
+  assertSessionMismatch(() =>
+    validateOAuthSessionAuth(
+      authInfo(),
+      authInfo({
+        token: 'access-rotated',
+        extra: { sub: 'user-1', oauth_grant_id: 'grant-2' },
+      }),
+    ),
+  );
 });
 
 test('rejects rotated access tokens when required session identity claims are equally absent', () => {
-  assertSessionMismatch(() => validateOAuthSessionAuth(
-    authInfo({ extra: {} }),
-    authInfo({ token: 'access-rotated', extra: {} })
-  ));
+  assertSessionMismatch(() =>
+    validateOAuthSessionAuth(
+      authInfo({ extra: {} }),
+      authInfo({ token: 'access-rotated', extra: {} }),
+    ),
+  );
 });
 
 test('rejects initial access tokens without a complete OAuth session identity', () => {
-  assertSessionMismatch(() => validateOAuthSessionAuth(
-    undefined,
-    authInfo({ extra: { sub: 'user-1' } })
-  ));
+  assertSessionMismatch(() =>
+    validateOAuthSessionAuth(undefined, authInfo({ extra: { sub: 'user-1' } })),
+  );
 });
 
 test('rejects missing request authentication', () => {
@@ -148,7 +148,7 @@ test('rejects missing request authentication', () => {
       assert.equal(error.statusCode, 401);
       assert.equal(error.message, 'Missing Authorization header');
       return true;
-    }
+    },
   );
 });
 
@@ -163,27 +163,25 @@ test('exposes a bearer-authenticated rotated-session mismatch through the produc
     },
   };
   const layer = createLayer(verifier);
-  const app = express();
-  app.set('trust proxy', 1);
-  app.use(layer.router);
-  app.get('/mcp', layer.guards[0].bearerAuth, (req, res, next) => {
-    try {
-      validateOAuthSessionAuth(previous, req.auth);
-      res.json({ ok: true });
-    } catch (error) {
-      next(error);
-    }
-  });
-  app.use(createHttpRouteErrorHandler({
+  const handleError = createHttpRouteErrorHandler({
     resourceMetadataUrl: layer.guards[0].resourceMetadataUrl,
     logRouteError() {
       // Logging behavior is asserted in http-route-errors.test.ts.
     },
-  }));
+  });
 
-  const response = await fetch(`${await listen(app)}/mcp`, {
+  const request = new Request('https://mcp.presscart.com/mcp', {
     headers: { authorization: 'Bearer access-rotated' },
   });
+  const auth = await layer.guards[0].authenticate(request);
+  assert.equal(auth instanceof Response, false);
+  let response: Response;
+  try {
+    validateOAuthSessionAuth(previous, auth as AuthInfo);
+    response = Response.json({ ok: true });
+  } catch (error) {
+    response = handleError(request, error);
+  }
 
   assert.equal(response.status, 401);
   assert.equal(
@@ -197,17 +195,22 @@ test('exposes a bearer-authenticated rotated-session mismatch through the produc
   });
 });
 
-function verifierAccepting(acceptedToken: string): OAuthTokenVerifier {
+function verifierAccepting(acceptedToken: string, resource: URL): OAuthTokenVerifier {
   return {
     async verifyAccessToken(token) {
-      if (token !== acceptedToken) throw new InvalidTokenError('Invalid or expired token');
-      return authInfo({ token });
+      if (token !== acceptedToken) {
+        throw new OAuthError(OAuthErrorCode.InvalidToken, 'Invalid or expired token');
+      }
+      return authInfo({ token, resource });
     },
   };
 }
 
 test('each protected resource challenges with its own metadata and uses its own verifier', async () => {
-  const layer = createLayer(verifierAccepting('canonical-token'), verifierAccepting('openai-token'));
+  const layer = createLayer(
+    verifierAccepting('canonical-token', canonicalResource),
+    verifierAccepting('openai-token', openaiResource),
+  );
   assert.equal(layer.guards.length, 2);
   const [canonicalGuard, openaiGuard] = layer.guards;
   assert(openaiGuard);
@@ -218,27 +221,76 @@ test('each protected resource challenges with its own metadata and uses its own 
     'https://mcp.presscart.com/.well-known/oauth-protected-resource/mcp/openai',
   );
 
-  const app = express();
-  app.set('trust proxy', 1);
-  app.use(layer.router);
-  app.get('/mcp', canonicalGuard.bearerAuth, (_req, res) => res.json({ route: 'mcp' }));
-  app.get('/mcp/openai', openaiGuard.bearerAuth, (_req, res) => res.json({ route: 'openai' }));
-  const base = await listen(app);
+  const app = new Hono();
+  app.all('*', async (c, next) => (await layer.router.handle(c.req.raw)) ?? next());
+  app.get('/mcp', async c => {
+    const auth = await canonicalGuard.authenticate(c.req.raw);
+    if (auth instanceof Response) return auth;
+    return c.json({ route: 'mcp' });
+  });
+  app.get('/mcp/openai', async c => {
+    const auth = await openaiGuard.authenticate(c.req.raw);
+    if (auth instanceof Response) return auth;
+    return c.json({ route: 'openai' });
+  });
 
-  const challenge = await fetch(`${base}/mcp/openai`);
+  const challenge = await app.fetch(new Request('https://mcp.presscart.com/mcp/openai'));
   assert.equal(challenge.status, 401);
   assert.match(
     challenge.headers.get('www-authenticate') ?? '',
     /resource_metadata="https:\/\/mcp\.presscart\.com\/\.well-known\/oauth-protected-resource\/mcp\/openai"/,
   );
 
-  const ok = await fetch(`${base}/mcp/openai`, { headers: { authorization: 'Bearer openai-token' } });
+  const ok = await app.fetch(
+    new Request('https://mcp.presscart.com/mcp/openai', {
+      headers: { authorization: 'Bearer openai-token' },
+    }),
+  );
+  assert.equal(ok.status, 200);
   assert.deepEqual(await ok.json(), { route: 'openai' });
-  const crossed = await fetch(`${base}/mcp`, { headers: { authorization: 'Bearer openai-token' } });
+
+  const crossed = await app.fetch(
+    new Request('https://mcp.presscart.com/mcp', {
+      headers: { authorization: 'Bearer openai-token' },
+    }),
+  );
   assert.equal(crossed.status, 401);
-  const crossedBack = await fetch(`${base}/mcp/openai`, { headers: { authorization: 'Bearer canonical-token' } });
+
+  const crossedBack = await app.fetch(
+    new Request('https://mcp.presscart.com/mcp/openai', {
+      headers: { authorization: 'Bearer canonical-token' },
+    }),
+  );
   assert.equal(crossedBack.status, 401);
 
-  const metadata = await fetch(`${base}/.well-known/oauth-protected-resource/mcp/openai`);
+  const metadata = await app.fetch(
+    new Request('https://mcp.presscart.com/.well-known/oauth-protected-resource/mcp/openai'),
+  );
   assert.equal(((await metadata.json()) as { resource: string }).resource, openaiResource.href);
+});
+
+test('verifyBearerToken enforces expectedResource even if verifier returns a mismatched resource', async () => {
+  const misconfiguredVerifier: OAuthTokenVerifier = {
+    async verifyAccessToken(token) {
+      return authInfo({ token, resource: canonicalResource });
+    },
+  };
+  const layer = createLayer(
+    verifierAccepting('canonical-token', canonicalResource),
+    misconfiguredVerifier,
+  );
+  const openaiGuard = layer.guards[1];
+  assert(openaiGuard);
+
+  const result = await openaiGuard.authenticate(
+    new Request('https://mcp.presscart.com/mcp/openai', {
+      headers: { authorization: 'Bearer any-token' },
+    }),
+  );
+  assert(result instanceof Response);
+  assert.equal(result.status, 401);
+  assert.match(
+    result.headers.get('www-authenticate') ?? '',
+    /resource_metadata="https:\/\/mcp\.presscart\.com\/\.well-known\/oauth-protected-resource\/mcp\/openai"/,
+  );
 });

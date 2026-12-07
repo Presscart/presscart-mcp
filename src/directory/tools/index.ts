@@ -1,7 +1,10 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import type { CallToolResult, McpServer } from '@modelcontextprotocol/server';
 
-import { PresscartApiError } from '../../api.js';
+import {
+  getSafeErrorCode,
+  IDEMPOTENCY_KEY_IN_FLIGHT_CODE,
+  PresscartApiError,
+} from '../../api.js';
 import { formatServerError } from '../../utils/errors.js';
 import type { ServerOptions } from '../../utils/tool-context.js';
 import { DIRECTORY_PROFILES, type DirectoryProfile, type DirectoryToolName } from '../policy.js';
@@ -107,7 +110,7 @@ export function registerDirectoryToolDefinition(
         }
 
         return {
-          content: [{ type: 'text', text: JSON.stringify(parsed.data, null, 2) }],
+          content: [{ type: 'text', text: JSON.stringify(parsed.data) }],
           structuredContent: parsed.data,
         };
       } catch (error) {
@@ -120,7 +123,7 @@ export function registerDirectoryToolDefinition(
   );
 }
 
-const MISSING_CREDENTIAL_MESSAGE_PREFIX = 'No Presscart API credential is bound to the MCP session';
+const MISSING_CREDENTIAL_MESSAGE_PREFIX = 'No Presscart API credential is bound to ';
 
 export function formatDirectoryToolError(error: unknown) {
   if (error instanceof PresscartApiError) {
@@ -128,6 +131,13 @@ export function formatDirectoryToolError(error: unknown) {
     if (error.status === 404) return 'Presscart API resource not found';
     if (error.status === 504) return 'Presscart API request timed out';
     if (error.status >= 500) return 'Presscart API is unavailable';
+    if (error.status === 400) return error.message;
+    if (error.status === 409) {
+      if (isWriteOnlyIdempotencyConflict(error)) {
+        return 'Presscart API rejected the request (409)';
+      }
+      return error.message;
+    }
     if (error.status >= 400 && error.status < 500) {
       return `Presscart API rejected the request (${error.status})`;
     }
@@ -141,6 +151,13 @@ export function formatDirectoryToolError(error: unknown) {
   }
 
   return formatServerError(error);
+}
+
+function isWriteOnlyIdempotencyConflict(error: PresscartApiError): boolean {
+  return (
+    getSafeErrorCode(error.body) === IDEMPOTENCY_KEY_IN_FLIGHT_CODE ||
+    error.message.includes(`code ${IDEMPOTENCY_KEY_IN_FLIGHT_CODE}`)
+  );
 }
 
 function directoryToolError(error: unknown): CallToolResult {

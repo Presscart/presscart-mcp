@@ -1,32 +1,70 @@
 import { PresscartApiClient } from '../api.js';
-import { env } from '../env.js';
+import { getProcessEnv } from '../env.js';
+
+export type RuntimeApiConfig = {
+  presscartApiUrl: string;
+  presscartAppUrl?: string;
+  presscartApiTimeoutMs: number;
+  mcpInternalAuthToken?: string;
+  presscartApiFetch?: typeof fetch;
+};
 
 export type AuthInfoLike = {
   token: string;
+  clientId?: string;
   scopes?: string[];
   extra?: Record<string, unknown>;
 };
 
 export type ToolExtraLike = {
   authInfo?: AuthInfoLike;
+  http?: { authInfo?: AuthInfoLike; req?: Request };
   sessionId?: string;
 };
 
 export type ServerOptions = {
   getSessionAuthInfo?: (sessionId?: string) => AuthInfoLike | undefined;
+  runtimeEnv?: RuntimeApiConfig;
+  hasPublisherTeam?: boolean;
 };
+
+export function resolveRuntimeApiConfig(options: ServerOptions = {}): RuntimeApiConfig {
+  if (options.runtimeEnv) {
+    return options.runtimeEnv;
+  }
+
+  const processEnv = getProcessEnv();
+  return {
+    presscartApiUrl: processEnv.PRESSCART_API_URL,
+    presscartAppUrl: processEnv.PRESSCART_APP_URL,
+    presscartApiTimeoutMs: processEnv.PRESSCART_API_TIMEOUT_MS,
+    mcpInternalAuthToken: processEnv.MCP_INTERNAL_AUTH_TOKEN,
+  };
+}
 
 export function createPresscartApiClient(extra: ToolExtraLike | undefined, options: ServerOptions) {
   const authInfo = getSessionAuthInfo(extra, options);
-  const credential = resolvePresscartApiCredential(authInfo);
-
-  if (!credential) {
+  if (!authInfo) {
     throw new Error(
-      'No Presscart API credential is bound to the MCP session. Authenticate with MCP OAuth or provide X-Presscart-API-Token when OAuth is disabled.'
+      'No Presscart API credential is bound to the request. Authenticate with MCP OAuth or send X-Presscart-API-Token on every request when OAuth is disabled.',
     );
   }
 
-  return new PresscartApiClient(env.PRESSCART_API_URL, credential, env.PRESSCART_API_TIMEOUT_MS);
+  const runtimeConfig = resolveRuntimeApiConfig(options);
+  const credential = resolvePresscartApiCredential(authInfo, runtimeConfig);
+
+  if (!credential) {
+    throw new Error(
+      'No Presscart API credential is bound to the request. Authenticate with MCP OAuth or send X-Presscart-API-Token on every request when OAuth is disabled.',
+    );
+  }
+
+  return new PresscartApiClient(
+    runtimeConfig.presscartApiUrl,
+    credential,
+    runtimeConfig.presscartApiTimeoutMs,
+    runtimeConfig.presscartApiFetch,
+  );
 }
 
 export function requireTeamId(extra: ToolExtraLike | undefined, options: ServerOptions) {
@@ -35,14 +73,14 @@ export function requireTeamId(extra: ToolExtraLike | undefined, options: ServerO
   if (typeof teamId === 'string' && teamId.length > 0) return teamId;
 
   throw new Error(
-    'team_id is required. Pass team_id explicitly or bind the Presscart credential to the MCP session.'
+    'team_id is required. Pass team_id explicitly or bind the Presscart credential to the MCP session.',
   );
 }
 
 export function requirePermission(
   extra: ToolExtraLike | undefined,
   options: ServerOptions,
-  permission: string
+  permission: string,
 ) {
   void extra;
   void options;
@@ -53,12 +91,12 @@ export function resolveProfileId(profileId: string | undefined) {
   if (profileId) return profileId;
 
   throw new Error(
-    'profile_id is required. Call list_teams, then list_profiles, and pass the selected profile_id.'
+    'profile_id is required. Call list_teams, then list_profiles, and pass the selected profile_id.',
   );
 }
 
 export function getSessionAuthInfo(extra: ToolExtraLike | undefined, options: ServerOptions) {
-  return extra?.authInfo ?? options.getSessionAuthInfo?.(extra?.sessionId);
+  return extra?.http?.authInfo ?? extra?.authInfo ?? options.getSessionAuthInfo?.(extra?.sessionId);
 }
 
 export function isOAuthSession(authInfo: AuthInfoLike | undefined) {
@@ -68,10 +106,11 @@ export function isOAuthSession(authInfo: AuthInfoLike | undefined) {
   );
 }
 
-function resolvePresscartApiCredential(authInfo: AuthInfoLike | undefined) {
-  if (!authInfo) return undefined;
-
-  if (typeof authInfo?.extra?.presscart_api_token === 'string') {
+function resolvePresscartApiCredential(
+  authInfo: AuthInfoLike,
+  runtimeConfig: RuntimeApiConfig,
+) {
+  if (typeof authInfo.extra?.presscart_api_token === 'string') {
     return authInfo.extra.presscart_api_token;
   }
 
@@ -79,16 +118,16 @@ function resolvePresscartApiCredential(authInfo: AuthInfoLike | undefined) {
     const grantId = authInfo.extra?.oauth_grant_id;
     if (typeof grantId !== 'string' || grantId.length === 0) return undefined;
 
-    if (!env.MCP_INTERNAL_AUTH_TOKEN) {
+    if (!runtimeConfig.mcpInternalAuthToken) {
       console.error('Missing MCP_INTERNAL_AUTH_TOKEN while MCP OAuth is enabled.');
       throw new Error('Unable to complete this request right now. Please try again later.');
     }
 
     return {
-      bearerToken: env.MCP_INTERNAL_AUTH_TOKEN,
+      bearerToken: runtimeConfig.mcpInternalAuthToken,
       oauthGrantId: grantId,
     };
   }
 
-  return authInfo?.token;
+  return authInfo.token;
 }

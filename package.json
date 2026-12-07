@@ -11,8 +11,9 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/http.js",
     "start:http": "node dist/http.js",
-    "check": "tsc --noEmit -p tsconfig.json",
-    "test": "node --import tsx --test \"src/**/*.test.ts\"",
+    "check": "tsc --noEmit -p tsconfig.json && tsc -p cloudflare/tsconfig.json && tsc -p cloudflare/tsconfig.test.json",
+    "test": "node --import tsx --test \"src/**/*.test.ts\" \"cloudflare/forwarding.test.ts\" \"cloudflare/readiness.test.ts\" \"cloudflare/worker.test.ts\"",
+    "test:worker": "node --import tsx --test cloudflare/worker.workerd.test.ts",
     "prepare": "husky",
     "sync:version": "node scripts/sync-version.mjs",
     "release": "semantic-release",
@@ -24,14 +25,20 @@
     "node": ">=22.23.4"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.17.4",
-    "express": "^5.2.1",
+    "@hono/node-server": "^2.1.11",
+    "@modelcontextprotocol/core": "^2.4.0",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "@posthog/mcp": "^1.13.0",
+    "hono": "^4.13.23",
     "jose": "^6.2.1",
-    "zod": "^3.25.76"
+    "posthog-node": "^6.6.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261117.1",
     "@commitlint/cli": "^21.1.0",
     "@commitlint/config-conventional": "^21.1.0",
+    "@modelcontextprotocol/client": "^2.4.0",
     "@semantic-release/changelog": "^6.0.3",
     "@semantic-release/commit-analyzer": "^13.0.1",
     "@semantic-release/exec": "^7.1.0",
@@ -39,11 +46,14 @@
     "@semantic-release/github": "^12.0.8",
     "@semantic-release/npm": "^13.1.5",
     "@semantic-release/release-notes-generator": "^14.1.1",
-    "@types/express": "^5.0.6",
     "@types/node": "^24.3.0",
+    "esbuild": "^0.27.3",
+    "fast-check": "^4.11.0",
     "husky": "^9.1.7",
+    "miniflare": "^5.20261201.0-beta",
     "semantic-release": "^25.0.5",
     "tsx": "^4.20.5",
-    "typescript": "^5.9.2"
+    "typescript": "^5.9.2",
+    "wrangler": "^4.171.0"
   }
 }

@@ -1,10 +1,8 @@
 import { z } from 'zod';
 
-export const teamSlugSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .describe('Team slug from list_teams, used to scope app workflow routes.');
+export { teamSlugSchema } from '../utils/team-slug-schema.js';
+
+export const uuidSchema = z.guid();
 
 export const paginationSchema = {
   limit: z.number().int().positive().max(100).optional(),
@@ -15,3 +13,23 @@ export const sortSchema = {
   sort_by: z.string().trim().min(1).optional(),
   order_by: z.enum(['asc', 'desc']).optional(),
 };
+
+export const channelTypeSchema = z.enum([
+  'WEBSITE',
+  'NEWSLETTER',
+  'INSTAGRAM',
+  'LINKEDIN',
+  'YOUTUBE',
+  'TIKTOK',
+  'TWITTER_X',
+  'PODCAST',
+  'OTHER',
+]);
+
+export const placementTypeSchema = z.enum([
+  'FULL_FEATURE',
+  'PRESS_RELEASE',
+  'MENTION',
+  'QUOTE',
+  'LISTICLE',
+]);
