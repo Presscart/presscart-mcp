@@ -8,9 +8,9 @@ import {
   type ServerOptions,
 } from '../utils/tool-context.js';
 import {
-  buildCampaignArticlePageUrl,
   getArticleLiveUrl,
   omitInternalArticleUrls,
+  safeBuildCampaignArticlePageUrl,
 } from '../utils/article-urls.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
@@ -513,9 +513,9 @@ function buildCampaignArticlePageUrlIfPossible(
   article: CampaignArticleRecord,
   urlContext?: CampaignArticleUrlContext
 ) {
-  if (!article.id || !urlContext?.profileId) return null;
+  if (!urlContext) return null;
 
-  return buildCampaignArticlePageUrl({
+  return safeBuildCampaignArticlePageUrl({
     teamSlug: urlContext.teamSlug,
     profileId: urlContext.profileId,
     campaignId: urlContext.campaignId,

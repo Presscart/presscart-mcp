@@ -1,10 +1,10 @@
 import { z } from 'zod';
 
-export const teamSlugSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .describe('Team slug from list_teams, used to scope app workflow routes.');
+import { safePathSegmentSchema } from '../utils/path-segments.js';
+
+export const teamSlugSchema = safePathSegmentSchema('team_slug').describe(
+  'Team slug from list_teams, used to scope app workflow routes.'
+);
 
 export const paginationSchema = {
   limit: z.number().int().positive().max(100).optional(),

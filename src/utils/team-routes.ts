@@ -1,7 +1,9 @@
+import { encodePathSegment } from './path-segments.js';
+
 export function teamRoute(teamSlug: string, path = '') {
-  return `/teams/${encodeURIComponent(teamSlug)}${path}`;
+  return `/teams/${encodePathSegment(teamSlug, 'team_slug')}${path}`;
 }
 
 export function teamBySlugRoute(teamSlug: string) {
-  return `/teams/slug/${encodeURIComponent(teamSlug)}`;
+  return `/teams/slug/${encodePathSegment(teamSlug, 'team_slug')}`;
 }
