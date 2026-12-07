@@ -502,13 +502,18 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
     token: string,
     requestRuntimeEnv: RuntimeApiConfig,
   ): Promise<AuthInfo> {
-    const cacheKey = await sha256Base64Url(token);
-    const cached = tokenCache.get(cacheKey);
-    if (cached !== undefined) {
-      if (!isTokenCacheEntryExpired(cached, now())) {
-        return cached.authInfo;
+    // Bypass shared tokenCache when a dynamic per-request fetcher (e.g. Workers Service Binding)
+    // is active so a cached authorization from one upstream binding cannot satisfy another.
+    const cacheKey =
+      requestRuntimeEnv.presscartApiFetch === undefined ? await sha256Base64Url(token) : undefined;
+    if (cacheKey !== undefined) {
+      const cached = tokenCache.get(cacheKey);
+      if (cached !== undefined) {
+        if (!isTokenCacheEntryExpired(cached, now())) {
+          return cached.authInfo;
+        }
+        tokenCache.delete(cacheKey);
       }
-      tokenCache.delete(cacheKey);
     }
 
     const api = new PresscartApiClient(
@@ -535,13 +540,15 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
       },
     };
 
-    setBoundedTtlEntry(
-      tokenCache,
-      cacheKey,
-      { authInfo, verifiedAtMs: nowMs },
-      maxTokenCacheEntries,
-      entry => isTokenCacheEntryExpired(entry, nowMs),
-    );
+    if (cacheKey !== undefined) {
+      setBoundedTtlEntry(
+        tokenCache,
+        cacheKey,
+        { authInfo, verifiedAtMs: nowMs },
+        maxTokenCacheEntries,
+        entry => isTokenCacheEntryExpired(entry, nowMs),
+      );
+    }
     return authInfo;
   }
 

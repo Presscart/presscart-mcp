@@ -1303,3 +1303,89 @@ test('resolvePresscartApiFetch routes direct-token verification and MCP tools/ca
     },
   ]);
 });
+
+test('direct-token verification bypasses tokenCache when resolvePresscartApiFetch provides a dynamic fetcher, while keeping standard global fetch caching intact', async () => {
+  const globalCalls: string[] = [];
+  const fetcherACalls: string[] = [];
+  const fetcherBCalls: string[] = [];
+  const sharedToken = 'pc_same_token_different_fetchers';
+
+  const api = stubPresscartApi(call => {
+    globalCalls.push(call.url.pathname);
+    if (call.url.pathname === '/auth/token') {
+      return apiJson({
+        source: 'api_token',
+        team_id: TEAM_ID,
+        token_type: 'api_token',
+        scopes: ['teams.lists'],
+        pro_pricing_enabled: false,
+      });
+    }
+    return apiJson({ error: 'unexpected' }, 404);
+  });
+  cleanups.push(api.restore);
+
+  const fetcherA: typeof fetch = async input => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    fetcherACalls.push(url.pathname);
+    if (url.pathname === '/auth/token') {
+      return apiJson({
+        source: 'api_token',
+        team_id: TEAM_ID,
+        token_type: 'api_token',
+        scopes: ['teams.lists'],
+        pro_pricing_enabled: false,
+      });
+    }
+    return apiJson({ error: 'unexpected' }, 404);
+  };
+
+  const fetcherB: typeof fetch = async input => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    fetcherBCalls.push(url.pathname);
+    return apiJson({ error: 'invalid token' }, 401);
+  };
+
+  let activeFetcher: typeof fetch | undefined;
+  const httpApp = createHttpApp(
+    baseConfig({
+      resolvePresscartApiFetch: () => activeFetcher,
+    }),
+  );
+  cleanups.push(() => httpApp.close());
+
+  const makeDirectGet = () =>
+    new Request('https://mcp.presscart.test/mcp', {
+      method: 'GET',
+      headers: {
+        host: '127.0.0.1',
+        'x-presscart-api-token': sharedToken,
+      },
+    });
+
+  // 1. Fetcher A succeeds (GET /mcp -> 405).
+  activeFetcher = fetcherA;
+  const resA = await httpApp.fetch(makeDirectGet());
+  assert.equal(resA.status, 405);
+  assert.deepEqual(fetcherACalls, ['/auth/token']);
+
+  // 2. Switching to fetcher B with the same token MUST NOT reuse fetcher A's auth result.
+  activeFetcher = fetcherB;
+  const resB = await httpApp.fetch(makeDirectGet());
+  assert.equal(resB.status, 401);
+  assert.deepEqual(fetcherBCalls, ['/auth/token']);
+
+  // 3. Standard fixed-URL mode (resolvePresscartApiFetch returns undefined) still populates and hits tokenCache.
+  activeFetcher = undefined;
+  const resGlobal1 = await httpApp.fetch(makeDirectGet());
+  assert.equal(resGlobal1.status, 405);
+  const resGlobal2 = await httpApp.fetch(makeDirectGet());
+  assert.equal(resGlobal2.status, 405);
+  assert.deepEqual(globalCalls, ['/auth/token']);
+
+  // 4. Even after standard mode cached the token, a dynamic per-request fetcher STILL verifies against itself.
+  activeFetcher = fetcherB;
+  const resBAfterGlobalCache = await httpApp.fetch(makeDirectGet());
+  assert.equal(resBAfterGlobalCache.status, 401);
+  assert.deepEqual(fetcherBCalls, ['/auth/token', '/auth/token']);
+});
