@@ -83,6 +83,7 @@ export type HttpAppConfig = {
   analytics?: PostHogMcpAnalyticsClient;
   rateLimiter?: OAuthRateLimiter;
   resolveClientIp?: (request: Request) => string | undefined;
+  resolvePresscartApiFetch?: (request: Request) => typeof fetch | undefined;
   isSecureRequest?: (request: Request) => boolean;
   onBackgroundWork?: (promise: Promise<void>) => void;
   now?: () => number;
@@ -132,6 +133,7 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
   const tokenCache = new Map<string, { authInfo: AuthInfo; verifiedAtMs: number }>();
   const rawTargetOverrides = new WeakMap<Request, string>();
   const exchangeTrackers = new WeakMap<Request, McpExchangeTracker>();
+  const requestRuntimeEnvs = new WeakMap<Request, RuntimeApiConfig>();
 
   const allowedOrigins = config.allowedOrigins.map(origin => origin.trim()).filter(Boolean);
   const allowedOriginSet = new Set(allowedOrigins);
@@ -217,7 +219,9 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
       handler: createMcpHandler(
         ctx => {
           const tracker = ctx.requestInfo ? exchangeTrackers.get(ctx.requestInfo) : undefined;
-          const serverOptions = buildServerOptions(ctx.authInfo, runtimeEnv, tracker);
+          const effectiveRuntimeEnv =
+            (ctx.requestInfo ? requestRuntimeEnvs.get(ctx.requestInfo) : undefined) ?? runtimeEnv;
+          const serverOptions = buildServerOptions(ctx.authInfo, effectiveRuntimeEnv, tracker);
           return args.createServer(serverOptions);
         },
         {
@@ -377,6 +381,10 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
         );
       }
 
+      const presscartApiFetch = config.resolvePresscartApiFetch?.(request);
+      const requestRuntimeEnv =
+        presscartApiFetch !== undefined ? { ...runtimeEnv, presscartApiFetch } : runtimeEnv;
+
       let authInfo: AuthInfo | undefined;
       if (oauthEnabled) {
         rejectLegacyPresscartHeader(request, endpoint.path);
@@ -390,7 +398,7 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
         }
         authInfo = authResult;
       } else {
-        authInfo = await resolveDirectApiTokenAuthInfo(request);
+        authInfo = await resolveDirectApiTokenAuthInfo(request, requestRuntimeEnv);
       }
 
       if (method === 'GET' || method === 'DELETE') {
@@ -431,6 +439,9 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
       if (flushBarrier !== undefined) {
         exchangeTrackers.set(forwardRequest, flushBarrier.tracker);
       }
+      if (presscartApiFetch !== undefined) {
+        requestRuntimeEnvs.set(forwardRequest, requestRuntimeEnv);
+      }
 
       let response: Response;
       try {
@@ -438,6 +449,10 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
       } catch (error) {
         flushBarrier?.scheduleFlush(Promise.resolve());
         throw error;
+      } finally {
+        if (presscartApiFetch !== undefined) {
+          requestRuntimeEnvs.delete(forwardRequest);
+        }
       }
 
       if (flushBarrier !== undefined) {
@@ -464,7 +479,10 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
     }
   }
 
-  async function resolveDirectApiTokenAuthInfo(request: Request): Promise<AuthInfo | undefined> {
+  async function resolveDirectApiTokenAuthInfo(
+    request: Request,
+    requestRuntimeEnv: RuntimeApiConfig,
+  ): Promise<AuthInfo | undefined> {
     if (request.headers.get('authorization')) {
       throw new HttpError(
         400,
@@ -477,23 +495,32 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
       return undefined;
     }
 
-    return verifyPresscartToken(providedToken);
+    return verifyPresscartToken(providedToken, requestRuntimeEnv);
   }
 
-  async function verifyPresscartToken(token: string): Promise<AuthInfo> {
-    const cacheKey = await sha256Base64Url(token);
-    const cached = tokenCache.get(cacheKey);
-    if (cached !== undefined) {
-      if (!isTokenCacheEntryExpired(cached, now())) {
-        return cached.authInfo;
+  async function verifyPresscartToken(
+    token: string,
+    requestRuntimeEnv: RuntimeApiConfig,
+  ): Promise<AuthInfo> {
+    // Bypass shared tokenCache when a dynamic per-request fetcher (e.g. Workers Service Binding)
+    // is active so a cached authorization from one upstream binding cannot satisfy another.
+    const cacheKey =
+      requestRuntimeEnv.presscartApiFetch === undefined ? await sha256Base64Url(token) : undefined;
+    if (cacheKey !== undefined) {
+      const cached = tokenCache.get(cacheKey);
+      if (cached !== undefined) {
+        if (!isTokenCacheEntryExpired(cached, now())) {
+          return cached.authInfo;
+        }
+        tokenCache.delete(cacheKey);
       }
-      tokenCache.delete(cacheKey);
     }
 
     const api = new PresscartApiClient(
-      runtimeEnv.presscartApiUrl,
+      requestRuntimeEnv.presscartApiUrl,
       token,
-      runtimeEnv.presscartApiTimeoutMs,
+      requestRuntimeEnv.presscartApiTimeoutMs,
+      requestRuntimeEnv.presscartApiFetch,
     );
     const session = await api.get<TokenSessionResponse>('/auth/token');
 
@@ -513,13 +540,15 @@ export function createHttpApp(config: HttpAppConfig): HttpApp {
       },
     };
 
-    setBoundedTtlEntry(
-      tokenCache,
-      cacheKey,
-      { authInfo, verifiedAtMs: nowMs },
-      maxTokenCacheEntries,
-      entry => isTokenCacheEntryExpired(entry, nowMs),
-    );
+    if (cacheKey !== undefined) {
+      setBoundedTtlEntry(
+        tokenCache,
+        cacheKey,
+        { authInfo, verifiedAtMs: nowMs },
+        maxTokenCacheEntries,
+        entry => isTokenCacheEntryExpired(entry, nowMs),
+      );
+    }
     return authInfo;
   }
 

@@ -6,6 +6,7 @@ export type RuntimeApiConfig = {
   presscartAppUrl?: string;
   presscartApiTimeoutMs: number;
   mcpInternalAuthToken?: string;
+  presscartApiFetch?: typeof fetch;
 };
 
 export type AuthInfoLike = {
@@ -62,6 +63,7 @@ export function createPresscartApiClient(extra: ToolExtraLike | undefined, optio
     runtimeConfig.presscartApiUrl,
     credential,
     runtimeConfig.presscartApiTimeoutMs,
+    runtimeConfig.presscartApiFetch,
   );
 }
 

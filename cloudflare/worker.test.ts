@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+
 import { createHttpApp } from '../src/http-app.js';
 import {
   computeEnvFingerprint,
@@ -1035,3 +1037,497 @@ for (const mode of ['body.cancel', 'reader.read-then-cancel'] as const) {
     }
   });
 }
+
+test('routes MCP tools/call through env.PRESSCART_API Service Binding in both OAuth and direct-token modes', async () => {
+  const { publicKey, privateKey } = await generateKeyPair('ES256');
+  const publicJwk = {
+    ...(await exportJWK(publicKey)),
+    kid: 'worker-binding-key-1',
+    alg: 'ES256',
+    use: 'sig',
+  };
+  const jwt = await new SignJWT({
+    sub: '11111111-1111-4111-8111-111111111111',
+    client_id: 'worker-test-client',
+    grant_id: 'grant-worker-binding',
+    scope: 'profile',
+    has_publisher_team: false,
+  })
+    .setProtectedHeader({ alg: 'ES256', kid: 'worker-binding-key-1' })
+    .setIssuer('https://issuer.presscart.test/auth/v1')
+    .setAudience('https://mcp.presscart.com/mcp')
+    .setIssuedAt()
+    .setExpirationTime('5m')
+    .sign(privateKey);
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.href === 'https://issuer.presscart.test/auth/v1/.well-known/jwks.json') {
+      return new Response(JSON.stringify({ keys: [publicJwk] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url.origin === 'https://api.presscart.test') {
+      throw new Error(`globalThis.fetch must not be called for Presscart API when PRESSCART_API binding is present (${url.href})`);
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    // 1. OAuth mode: modern 2026-07-28 + legacy 2025-11-25 SSE both route /teams via env.PRESSCART_API
+    const oauthBindingCalls: Array<{ url: string; auth: string | null; grantId: string | null }> = [];
+    const oauthRuntime = createWorkerRuntime();
+    const oauthEnv = createBaseOAuthEnv({
+      PRESSCART_API: {
+        async fetch(input: Request | string | URL, init?: RequestInit) {
+          const url = input instanceof Request ? input.url : String(input);
+          const headers = new Headers(init?.headers);
+          oauthBindingCalls.push({
+            url,
+            auth: headers.get('authorization'),
+            grantId: headers.get('x-presscart-oauth-grant-id'),
+          });
+          return new Response(
+            JSON.stringify({
+              records: [{ id: '11111111-1111-4111-8111-111111111111', slug: 'oauth-svc', name: 'OAuth Svc' }],
+              total_records: 1,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      },
+    });
+
+    const modernRes = await oauthRuntime.fetch(
+      new Request('https://mcp.presscart.com/mcp', {
+        method: 'POST',
+        headers: {
+          host: 'mcp.presscart.com',
+          authorization: `Bearer ${jwt}`,
+          accept: 'application/json, text/event-stream',
+          'content-type': 'application/json',
+          'mcp-protocol-version': '2026-07-28',
+          'mcp-method': 'tools/call',
+          'mcp-name': 'list_teams',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'list_teams',
+            arguments: {},
+            _meta: {
+              'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+              'io.modelcontextprotocol/clientCapabilities': {},
+              'io.modelcontextprotocol/clientInfo': { name: 'worker-test', version: '1.0.0' },
+            },
+          },
+        }),
+      }),
+      oauthEnv,
+      createExecutionContext().context,
+    );
+    assert.equal(modernRes.status, 200);
+    const modernBody = (await modernRes.json()) as {
+      result?: { isError?: boolean; structuredContent?: { records?: Array<{ slug: string }> } };
+    };
+    assert.equal(modernBody.result?.isError, undefined);
+    assert.equal(modernBody.result?.structuredContent?.records?.[0]?.slug, 'oauth-svc');
+
+    const legacySseRes = await oauthRuntime.fetch(
+      new Request('https://mcp.presscart.com/mcp', {
+        method: 'POST',
+        headers: {
+          host: 'mcp.presscart.com',
+          authorization: `Bearer ${jwt}`,
+          accept: 'application/json, text/event-stream',
+          'content-type': 'application/json',
+          'mcp-protocol-version': '2025-11-25',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'list_teams', arguments: {} },
+        }),
+      }),
+      oauthEnv,
+      createExecutionContext().context,
+    );
+    assert.equal(legacySseRes.status, 200);
+    const legacyBody = parseFirstSseJsonMessage(await legacySseRes.text()) as {
+      result?: { isError?: boolean; structuredContent?: { records?: Array<{ slug: string }> } };
+    };
+    assert.equal(legacyBody.result?.isError, undefined);
+    assert.equal(legacyBody.result?.structuredContent?.records?.[0]?.slug, 'oauth-svc');
+
+    assert.deepEqual(oauthBindingCalls, [
+      {
+        url: 'https://api.presscart.test/teams',
+        auth: 'Bearer internal-token-placeholder',
+        grantId: 'grant-worker-binding',
+      },
+      {
+        url: 'https://api.presscart.test/teams',
+        auth: 'Bearer internal-token-placeholder',
+        grantId: 'grant-worker-binding',
+      },
+    ]);
+
+    // 2. Direct API-token mode: both /auth/token verification and /teams route via env.PRESSCART_API
+    const directBindingCalls: Array<{ url: string; auth: string | null }> = [];
+    const directRuntime = createWorkerRuntime();
+    const directEnv = createBaseOAuthEnv({
+      MCP_OAUTH_ENABLED: 'false',
+      MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+      PRESSCART_API: {
+        async fetch(input: Request | string | URL, init?: RequestInit) {
+          const url = new URL(input instanceof Request ? input.url : String(input));
+          const headers = new Headers(init?.headers);
+          directBindingCalls.push({ url: url.href, auth: headers.get('authorization') });
+          if (url.pathname === '/auth/token') {
+            return new Response(
+              JSON.stringify({
+                source: 'api_token',
+                team_id: '11111111-1111-4111-8111-111111111111',
+                token_type: 'api_token',
+                scopes: ['teams.lists'],
+                pro_pricing_enabled: false,
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              records: [{ id: '11111111-1111-4111-8111-111111111111', slug: 'direct-svc', name: 'Direct Svc' }],
+              total_records: 1,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      },
+    });
+
+    const directRes = await directRuntime.fetch(
+      new Request('https://mcp.presscart.com/mcp', {
+        method: 'POST',
+        headers: {
+          host: 'mcp.presscart.com',
+          accept: 'application/json, text/event-stream',
+          'content-type': 'application/json',
+          'x-presscart-api-token': 'pc_direct_svc_token',
+          'mcp-protocol-version': '2025-11-25',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'list_teams', arguments: {} },
+        }),
+      }),
+      directEnv,
+      createExecutionContext().context,
+    );
+    assert.equal(directRes.status, 200);
+    const directBody = parseFirstSseJsonMessage(await directRes.text()) as {
+      result?: { isError?: boolean; structuredContent?: { records?: Array<{ slug: string }> } };
+    };
+    assert.equal(directBody.result?.isError, undefined);
+    assert.equal(directBody.result?.structuredContent?.records?.[0]?.slug, 'direct-svc');
+    assert.deepEqual(directBindingCalls, [
+      { url: 'https://api.presscart.test/auth/token', auth: 'Bearer pc_direct_svc_token' },
+      { url: 'https://api.presscart.test/teams', auth: 'Bearer pc_direct_svc_token' },
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('isolates env.PRESSCART_API Service Binding per concurrent request and falls back to globalThis.fetch when omitted', async () => {
+  let resolveReq1Entered!: () => void;
+  const req1Entered = new Promise<void>(resolve => {
+    resolveReq1Entered = resolve;
+  });
+  let releaseReq1!: () => void;
+  const req1Gate = new Promise<void>(resolve => {
+    releaseReq1 = resolve;
+  });
+
+  const binding1Paths: string[] = [];
+  const binding2Paths: string[] = [];
+  const fallbackPaths: string[] = [];
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin === 'https://api.presscart.test') {
+      fallbackPaths.push(url.pathname);
+      if (url.pathname === '/auth/token') {
+        return new Response(
+          JSON.stringify({
+            source: 'api_token',
+            team_id: '11111111-1111-4111-8111-111111111111',
+            token_type: 'api_token',
+            scopes: ['teams.lists'],
+            pro_pricing_enabled: false,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          records: [{ id: '11111111-1111-4111-8111-111111111111', slug: 'fallback-global', name: 'Fallback Global' }],
+          total_records: 1,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    const runtime = createWorkerRuntime();
+
+    const makeAuthAndTeamsBinding = (
+      slug: string,
+      recordPaths: string[],
+      gateTeams = false,
+    ) => ({
+      async fetch(input: Request | string | URL) {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        recordPaths.push(url.pathname);
+        if (url.pathname === '/auth/token') {
+          return new Response(
+            JSON.stringify({
+              source: 'api_token',
+              team_id: '11111111-1111-4111-8111-111111111111',
+              token_type: 'api_token',
+              scopes: ['teams.lists'],
+              pro_pricing_enabled: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (gateTeams) {
+          resolveReq1Entered();
+          await req1Gate;
+        }
+        return new Response(
+          JSON.stringify({
+            records: [{ id: '11111111-1111-4111-8111-111111111111', slug, name: slug }],
+            total_records: 1,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+
+    const env1 = createBaseOAuthEnv({
+      MCP_OAUTH_ENABLED: 'false',
+      MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+      PRESSCART_API: makeAuthAndTeamsBinding('binding-one', binding1Paths, true),
+    });
+    const env2 = createBaseOAuthEnv({
+      MCP_OAUTH_ENABLED: 'false',
+      MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+      PRESSCART_API: makeAuthAndTeamsBinding('binding-two', binding2Paths, false),
+    });
+    const envFallback = createBaseOAuthEnv({
+      MCP_OAUTH_ENABLED: 'false',
+      MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+      PRESSCART_API: undefined,
+    });
+
+    const makeModernListTeamsReq = (token: string, id: number) =>
+      new Request('https://mcp.presscart.com/mcp', {
+        method: 'POST',
+        headers: {
+          host: 'mcp.presscart.com',
+          accept: 'application/json, text/event-stream',
+          'content-type': 'application/json',
+          'x-presscart-api-token': token,
+          'mcp-protocol-version': '2026-07-28',
+          'mcp-method': 'tools/call',
+          'mcp-name': 'list_teams',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: {
+            name: 'list_teams',
+            arguments: {},
+            _meta: {
+              'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+              'io.modelcontextprotocol/clientCapabilities': {},
+              'io.modelcontextprotocol/clientInfo': { name: 'worker-test', version: '1.0.0' },
+            },
+          },
+        }),
+      });
+
+    // Launch req1 (gated mid-flight inside binding1), then run req2 with binding2 concurrently.
+    const req1Promise = runtime.fetch(
+      makeModernListTeamsReq('pc_concurrent_1', 1),
+      env1,
+      createExecutionContext().context,
+    );
+    await Promise.race([
+      req1Entered,
+      req1Promise.then(
+        res => {
+          throw new Error(`req1 completed (HTTP ${res.status}) before reaching PRESSCART_API binding1`);
+        },
+        error => {
+          throw error;
+        },
+      ),
+    ]);
+
+    const res2 = await runtime.fetch(
+      makeModernListTeamsReq('pc_concurrent_2', 2),
+      env2,
+      createExecutionContext().context,
+    );
+    assert.equal(res2.status, 200);
+    const body2 = (await res2.json()) as {
+      result?: { structuredContent?: { records?: Array<{ slug: string }> } };
+    };
+    assert.equal(body2.result?.structuredContent?.records?.[0]?.slug, 'binding-two');
+
+    releaseReq1();
+    const res1 = await req1Promise;
+    assert.equal(res1.status, 200);
+    const body1 = (await res1.json()) as {
+      result?: { structuredContent?: { records?: Array<{ slug: string }> } };
+    };
+    assert.equal(body1.result?.structuredContent?.records?.[0]?.slug, 'binding-one');
+
+    assert.deepEqual(binding1Paths, ['/auth/token', '/teams']);
+    assert.deepEqual(binding2Paths, ['/auth/token', '/teams']);
+    assert.deepEqual(fallbackPaths, []);
+
+    // Omitting env.PRESSCART_API on the same cached isolate runtime falls back cleanly to globalThis.fetch.
+    const resFallback = await runtime.fetch(
+      makeModernListTeamsReq('pc_fallback_3', 3),
+      envFallback,
+      createExecutionContext().context,
+    );
+    assert.equal(resFallback.status, 200);
+    const bodyFallback = (await resFallback.json()) as {
+      result?: { structuredContent?: { records?: Array<{ slug: string }> } };
+    };
+    assert.equal(bodyFallback.result?.structuredContent?.records?.[0]?.slug, 'fallback-global');
+    assert.deepEqual(fallbackPaths, ['/auth/token', '/teams']);
+  } finally {
+    releaseReq1();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('does not reuse cached direct-token authorization across dynamic env.PRESSCART_API Service Bindings', async () => {
+  const bindingACalls: string[] = [];
+  const bindingBCalls: string[] = [];
+  const globalCalls: string[] = [];
+  const sharedToken = 'pc_shared_binding_token';
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin === 'https://api.presscart.test') {
+      globalCalls.push(url.pathname);
+      return new Response(JSON.stringify({ error: 'invalid token on global' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    const runtime = createWorkerRuntime();
+    const envWithBindingA = createBaseOAuthEnv({
+      MCP_OAUTH_ENABLED: 'false',
+      MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+      PRESSCART_API: {
+        async fetch(input: Request | string | URL) {
+          const url = new URL(input instanceof Request ? input.url : String(input));
+          bindingACalls.push(url.pathname);
+          if (url.pathname === '/auth/token') {
+            return new Response(
+              JSON.stringify({
+                source: 'api_token',
+                team_id: '11111111-1111-4111-8111-111111111111',
+                token_type: 'api_token',
+                scopes: ['teams.lists'],
+                pro_pricing_enabled: false,
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 });
+        },
+      },
+    });
+    const envWithBindingB = createBaseOAuthEnv({
+      MCP_OAUTH_ENABLED: 'false',
+      MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+      PRESSCART_API: {
+        async fetch(input: Request | string | URL) {
+          const url = new URL(input instanceof Request ? input.url : String(input));
+          bindingBCalls.push(url.pathname);
+          return new Response(JSON.stringify({ error: 'invalid token on binding B' }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      },
+    });
+    const envWithoutBinding = createBaseOAuthEnv({
+      MCP_OAUTH_ENABLED: 'false',
+      MCP_OAUTH_TRANSLATOR_ENABLED: 'false',
+      PRESSCART_API: undefined,
+    });
+
+    const makeDirectGetReq = () =>
+      new Request('https://mcp.presscart.com/mcp', {
+        method: 'GET',
+        headers: {
+          host: 'mcp.presscart.com',
+          'x-presscart-api-token': sharedToken,
+        },
+      });
+
+    // 1. Binding A accepts token -> authenticated GET /mcp returns 405 Method Not Allowed.
+    const resA = await runtime.fetch(
+      makeDirectGetReq(),
+      envWithBindingA,
+      createExecutionContext().context,
+    );
+    assert.equal(resA.status, 405);
+    assert.deepEqual(bindingACalls, ['/auth/token']);
+
+    // 2. Same token + same runtime + unchanged PRESSCART_API_URL + binding B rejecting token MUST NOT reuse binding A's cache.
+    const resB = await runtime.fetch(
+      makeDirectGetReq(),
+      envWithBindingB,
+      createExecutionContext().context,
+    );
+    assert.equal(resB.status, 401);
+    assert.deepEqual(bindingBCalls, ['/auth/token']);
+
+    // 3. Same token without binding also verifies against globalThis.fetch rather than reusing binding A's entry.
+    const resGlobal = await runtime.fetch(
+      makeDirectGetReq(),
+      envWithoutBinding,
+      createExecutionContext().context,
+    );
+    assert.equal(resGlobal.status, 401);
+    assert.deepEqual(globalCalls, ['/auth/token']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

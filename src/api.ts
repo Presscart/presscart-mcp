@@ -55,7 +55,8 @@ export class PresscartApiClient {
   constructor(
     baseUrl: string,
     credential: PresscartApiCredential,
-    private readonly requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
+    private readonly requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    private readonly fetchImpl?: typeof fetch
   ) {
     this.normalizedBaseUrl = ensureTrailingSlash(baseUrl);
     this.baseOrigin = new URL(this.normalizedBaseUrl).origin;
@@ -172,7 +173,9 @@ export class PresscartApiClient {
     let response: Response;
     let text: string;
     try {
-      response = await fetch(url, {
+      const fetchFn: typeof fetch =
+        this.fetchImpl ?? ((input, requestInit) => globalThis.fetch(input, requestInit));
+      response = await fetchFn(url, {
         ...init,
         redirect: 'manual',
         signal: init.signal ?? AbortSignal.timeout(this.requestTimeoutMs),

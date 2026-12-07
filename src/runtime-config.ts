@@ -46,6 +46,7 @@ export type HttpAppRuntimeHooks = Pick<
   HttpAppConfig,
   | 'rateLimiter'
   | 'resolveClientIp'
+  | 'resolvePresscartApiFetch'
   | 'isSecureRequest'
   | 'onBackgroundWork'
   | 'now'

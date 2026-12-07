@@ -5,6 +5,7 @@ interface Env {
   OAUTH_AUTHORIZE_LIMITER?: RateLimit;
   OAUTH_REGISTER_LIMITER?: RateLimit;
   OAUTH_TOKEN_LIMITER?: RateLimit;
+  PRESSCART_API?: Fetcher;
   MCP_ALLOWED_HOSTS: string;
   MCP_ALLOWED_ORIGINS?: string;
   MCP_DIRECTORY_PROFILES: string;

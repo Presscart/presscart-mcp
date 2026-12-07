@@ -795,3 +795,66 @@ test('ignores hostile upstream statusText and emits static RFC reason phrases', 
     assert.doesNotMatch(error.message, /sk_live_abc|secret=/);
   }
 });
+
+test('uses injected fetchImpl when provided and falls back to current globalThis.fetch when omitted', async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const globalCalls: string[] = [];
+  const injectedCalls: Array<{ url: string; authorization: string | null }> = [];
+
+  globalThis.fetch = (async input => {
+    globalCalls.push(input instanceof Request ? input.url : String(input));
+    return new Response(JSON.stringify({ source: 'global' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const customFetch: typeof fetch = async (input, init) => {
+    const headers = new Headers(init?.headers);
+    injectedCalls.push({
+      url: input instanceof Request ? input.url : String(input),
+      authorization: headers.get('authorization'),
+    });
+    return new Response(JSON.stringify({ source: 'injected' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  const injectedClient = new PresscartApiClient(
+    'https://api.presscart.test',
+    'injected-token',
+    1_000,
+    customFetch,
+  );
+  const injectedResult = await injectedClient.get<{ source: string }>('/teams');
+  assert.deepEqual(injectedResult, { source: 'injected' });
+  assert.deepEqual(injectedCalls, [
+    { url: 'https://api.presscart.test/teams', authorization: 'Bearer injected-token' },
+  ]);
+  assert.deepEqual(globalCalls, []);
+
+  const fallbackClient = new PresscartApiClient('https://api.presscart.test', 'fallback-token', 1_000);
+  const fallbackResult = await fallbackClient.get<{ source: string }>('/teams');
+  assert.deepEqual(fallbackResult, { source: 'global' });
+  assert.deepEqual(globalCalls, ['https://api.presscart.test/teams']);
+  assert.equal(injectedCalls.length, 1);
+
+  // Verify fallback reads current globalThis.fetch dynamically rather than caching a detached reference.
+  const replacedCalls: string[] = [];
+  globalThis.fetch = (async input => {
+    replacedCalls.push(input instanceof Request ? input.url : String(input));
+    return new Response(JSON.stringify({ source: 'replaced-global' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const replacedResult = await fallbackClient.get<{ source: string }>('/profiles');
+  assert.deepEqual(replacedResult, { source: 'replaced-global' });
+  assert.deepEqual(replacedCalls, ['https://api.presscart.test/profiles']);
+});
