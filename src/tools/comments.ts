@@ -7,9 +7,12 @@ import {
   type ServerOptions,
 } from '../utils/tool-context.js';
 import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
+import { encodePathSegment, safePathSegmentSchema } from '../utils/path-segments.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { additiveWriteTool, readOnlyTool, replaceTool, updateTool } from './metadata.js';
 import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
+
+const commentIdSchema = safePathSegmentSchema('comment_id');
 
 const commentEntityTypeSchema = z
   .string()
@@ -107,7 +110,7 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
         'Update one of the current user comments on one specific article. Requires article_id; if the user has not identified an article, first call an article listing tool or ask which article they mean. Only the original comment author can update it. Pass comment_text when changing the body, and pass is_internal when changing visibility.',
       inputSchema: {
         article_id: z.string().uuid(),
-        comment_id: z.string().trim().min(1),
+        comment_id: commentIdSchema,
         comment_text: z.string().trim().min(1).optional(),
         is_internal: z.boolean().optional(),
         mention_user_ids: mentionUsersSchema,
@@ -122,7 +125,7 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
 
       const api = createPresscartApiClient(extra, options);
       const response = await api.put(
-        articleCommentRoute(input.article_id, `/${input.comment_id}`),
+        articleCommentRoute(input.article_id, `/${encodePathSegment(input.comment_id, 'comment_id')}`),
         {
           ...(input.comment_text ? buildCommentContent(input.comment_text) : {}),
           ...(input.is_internal === undefined ? {} : { is_internal: input.is_internal }),
@@ -141,7 +144,7 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
         'Archive one of the current user comments on one specific article. Requires article_id; if the user has not identified an article, first call an article listing tool or ask which article they mean. This soft-deletes the comment in the application and should only be used after the user confirms.',
       inputSchema: {
         article_id: z.string().uuid(),
-        comment_id: z.string().trim().min(1),
+        comment_id: commentIdSchema,
       },
       annotations: replaceTool,
     },
@@ -149,7 +152,10 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
       requirePermission(extra, options, 'comments.delete');
       const api = createPresscartApiClient(extra, options);
       const response = await api.delete(
-        articleCommentRoute(input.article_id, `/${input.comment_id}/archive`)
+        articleCommentRoute(
+          input.article_id,
+          `/${encodePathSegment(input.comment_id, 'comment_id')}/archive`
+        )
       );
       return jsonResult(response);
     }
@@ -254,7 +260,7 @@ function commentRoute(path = '') {
 }
 
 function articleCommentRoute(articleId: string, path = '') {
-  return `/articles/${encodeURIComponent(articleId)}/comments${path}`;
+  return `/articles/${encodePathSegment(articleId, 'article_id')}/comments${path}`;
 }
 
 function buildCommentContent(commentText: string) {

@@ -1,6 +1,7 @@
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 
+import { teamSlugSchema } from '../../tools/schemas.js';
 import type { ServerOptions, ToolExtraLike } from '../../utils/tool-context.js';
 import type { DirectoryResultSchema } from '../output-schemas.js';
 import type { DirectoryToolName } from '../policy.js';
@@ -75,17 +76,4 @@ export function defineDirectoryTool<
   });
 }
 
-// Real team slugs are a 10-char nanoid or a slugify() of the team name, so punctuation such as
-// `.`, `'` or `~` is legitimate. Reject only whitespace, control characters and URL-structural ones.
-const DIRECTORY_TEAM_SLUG_PATTERN = /^[^\s/\\?#%&=\u0000-\u001f\u007f]+$/;
-
-export const directoryTeamSlugSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(128)
-  .regex(DIRECTORY_TEAM_SLUG_PATTERN, 'team_slug must not contain whitespace, control characters, or / \\ ? # % & =')
-  .refine(slug => !/^\.+$/.test(slug), {
-    message: 'team_slug must not consist only of dots (path traversal)',
-  })
-  .describe('Team slug from list_teams, used to scope app workflow routes.');
+export const directoryTeamSlugSchema = teamSlugSchema;

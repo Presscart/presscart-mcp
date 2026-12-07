@@ -1,4 +1,5 @@
 import { env } from '../env.js';
+import { encodePathSegment } from './path-segments.js';
 
 const OMITTED_ARTICLE_URL_FIELDS = new Set([
   'brief_google_doc_url',
@@ -7,7 +8,17 @@ const OMITTED_ARTICLE_URL_FIELDS = new Set([
 ]);
 
 export function buildPublisherArticlePageUrl(articleId: string) {
-  return new URL(`/publisher/articles/${articleId}`, getPresscartAppUrl()).toString();
+  const encodedArticleId = encodePathSegment(articleId, 'article_id');
+  return new URL(`/publisher/articles/${encodedArticleId}`, getPresscartAppUrl()).toString();
+}
+
+export function safeBuildPublisherArticlePageUrl(articleId: string | null | undefined): string | null {
+  if (!articleId) return null;
+  try {
+    return buildPublisherArticlePageUrl(articleId);
+  } catch {
+    return null;
+  }
 }
 
 export function buildCampaignArticlePageUrl(params: {
@@ -16,10 +27,36 @@ export function buildCampaignArticlePageUrl(params: {
   campaignId: string;
   articleId: string;
 }) {
+  const teamSlug = encodePathSegment(params.teamSlug, 'team_slug');
+  const profileId = encodePathSegment(params.profileId, 'profile_id');
+  const campaignId = encodePathSegment(params.campaignId, 'campaign_id');
+  const articleId = encodePathSegment(params.articleId, 'article_id');
+
   return new URL(
-    `/${params.teamSlug}/profiles/${params.profileId}/campaigns/${params.campaignId}/articles/${params.articleId}`,
+    `/${teamSlug}/profiles/${profileId}/campaigns/${campaignId}/articles/${articleId}`,
     getPresscartAppUrl()
   ).toString();
+}
+
+export function safeBuildCampaignArticlePageUrl(params: {
+  teamSlug: string | null | undefined;
+  profileId?: string | null;
+  campaignId: string | null | undefined;
+  articleId?: string | null;
+}): string | null {
+  if (!params.teamSlug || !params.profileId || !params.campaignId || !params.articleId) {
+    return null;
+  }
+  try {
+    return buildCampaignArticlePageUrl({
+      teamSlug: params.teamSlug,
+      profileId: params.profileId,
+      campaignId: params.campaignId,
+      articleId: params.articleId,
+    });
+  } catch {
+    return null;
+  }
 }
 
 export function getArticleLiveUrl(article: Record<string, unknown>) {

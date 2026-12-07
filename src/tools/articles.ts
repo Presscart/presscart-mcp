@@ -7,9 +7,9 @@ import {
   type ServerOptions,
 } from '../utils/tool-context.js';
 import {
-  buildPublisherArticlePageUrl,
   getArticleLiveUrl,
   omitInternalArticleUrls,
+  safeBuildPublisherArticlePageUrl,
 } from '../utils/article-urls.js';
 import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
 import { assertGoogleDocUrl } from '../utils/file-upload.js';
@@ -221,7 +221,7 @@ function withPublisherArticleUrls(data: unknown) {
 
       return {
         ...omitInternalArticleUrls(article),
-        article_page_url: buildPublisherArticlePageUrl(article.id),
+        article_page_url: safeBuildPublisherArticlePageUrl(article.id),
         live_url: getArticleLiveUrl(article),
       };
     }),
