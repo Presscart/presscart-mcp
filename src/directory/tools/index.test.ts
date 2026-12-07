@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 process.env.PRESSCART_API_URL = 'https://api.presscart.test';
@@ -625,21 +625,21 @@ test('coverage check rejects duplicate definition names even when no profile lis
   );
 });
 
-function assertStrictDeep(schema: z.ZodTypeAny, path: string): void {
+function assertStrictDeep(schema: z.ZodType, path: string): void {
   if (schema instanceof z.ZodObject) {
-    assert.equal(schema._def.unknownKeys, 'strict', `${path} must be strict`);
-    const shape: Record<string, z.ZodTypeAny> = schema.shape;
+    assert.ok(schema.def.catchall instanceof z.ZodNever, `${path} must be strict`);
+    const shape = schema.shape as Record<string, z.ZodType>;
     for (const [key, child] of Object.entries(shape)) {
       assertStrictDeep(child, `${path}.${key}`);
     }
     return;
   }
   if (schema instanceof z.ZodArray) {
-    assertStrictDeep(schema.element, `${path}[]`);
+    assertStrictDeep(schema.element as z.ZodType, `${path}[]`);
     return;
   }
   if (schema instanceof z.ZodNullable || schema instanceof z.ZodOptional) {
-    assertStrictDeep(schema.unwrap(), path);
+    assertStrictDeep(schema.unwrap() as z.ZodType, path);
     return;
   }
   assert.ok(
@@ -745,6 +745,65 @@ for (const [tool, extra] of [
     );
   });
 }
+
+test('list_campaign_articles threads ServerOptions.runtimeEnv into article_page_url and API client', async () => {
+  const server = new McpServer({ name: 'presscart-directory-test', version: '1.0.0' });
+  registerDirectoryTools(server, DIRECTORY_PROFILES.openai, {
+    getSessionAuthInfo: () => oauthAuthInfo,
+    runtimeEnv: {
+      presscartApiUrl: 'https://worker-api.presscart.test',
+      presscartAppUrl: 'https://worker-app.presscart.test',
+      presscartApiTimeoutMs: 5000,
+      mcpInternalAuthToken: 'worker-internal-token',
+    },
+  });
+
+  await withStubbedFetch(
+    () => jsonResponse(fixtures.campaignArticlesResponse()),
+    async requests => {
+      const { client, close } = await connectInMemoryClient(server);
+      try {
+        const result = await client.callTool({
+          name: 'list_campaign_articles',
+          arguments: {
+            team_slug: ids.teamSlug,
+            campaign_id: ids.campaignId,
+            profile_id: ids.profileId,
+          },
+        });
+        assert.equal(result.isError, undefined, readTextContent(result));
+        assert.equal(requests[0]?.url.origin, 'https://worker-api.presscart.test');
+        assert.equal(requests[0]?.headers.get('authorization'), 'Bearer worker-internal-token');
+        const records = (result.structuredContent as { records?: Array<{ article_page_url?: string | null }> })?.records;
+        assert.equal(
+          records?.[0]?.article_page_url,
+          `https://worker-app.presscart.test/${ids.teamSlug}/profiles/${ids.profileId}/campaigns/${ids.campaignId}/articles/${ids.articleId}`
+        );
+      } finally {
+        await close();
+      }
+    }
+  );
+});
+
+test('every directory tool advertises a closed additionalProperties=false JSON outputSchema', async () => {
+  const { client, close } = await connectInMemoryClient(directoryServer());
+  try {
+    const listed = await client.listTools();
+    assert.equal(listed.tools.length, 10);
+    for (const tool of listed.tools) {
+      assert.ok(tool.outputSchema, `${tool.name} missing outputSchema`);
+      assert.equal(tool.outputSchema.type, 'object', `${tool.name} outputSchema must be object`);
+      assert.equal(
+        tool.outputSchema.additionalProperties,
+        false,
+        `${tool.name} outputSchema must set additionalProperties: false`
+      );
+    }
+  } finally {
+    await close();
+  }
+});
 
 test('team slugs with internal dots still pass validation', async () => {
   await withStubbedFetch(

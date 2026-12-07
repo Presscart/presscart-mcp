@@ -33,7 +33,7 @@ test('list_teams calls GET /teams with pagination, sort, and include_archived pa
       const tool = getTool('list_teams');
       assert.equal(tool.config.annotations.readOnlyHint, true);
 
-      const parsed = z.object(tool.config.inputSchema).parse({
+      const parsed = tool.config.inputSchema.parse({
         limit: 10,
         page: 1,
         sort_by: 'name',
@@ -75,7 +75,7 @@ test('get_team calls GET /teams/slug/{team_slug} and returns curated team detail
       const tool = getTool('get_team');
       assert.equal(tool.config.annotations.readOnlyHint, true);
 
-      const parsed = z.object(tool.config.inputSchema).parse({ team_slug: 'raintech' });
+      const parsed = tool.config.inputSchema.parse({ team_slug: 'raintech' });
       const result = await tool.handler(parsed, apiTokenExtra());
 
       assert.equal(calls.length, 1);
@@ -101,14 +101,14 @@ test('list_profiles uses explicit team_id or falls back to bound session team_id
       const tool = getTool('list_profiles');
       assert.equal(tool.config.annotations.readOnlyHint, true);
 
-      const explicitParsed = z.object(tool.config.inputSchema).parse({
+      const explicitParsed = tool.config.inputSchema.parse({
         team_id: ids.teamId,
         limit: 25,
         include_archived: true,
       });
       await tool.handler(explicitParsed, apiTokenExtra());
 
-      const fallbackParsed = z.object(tool.config.inputSchema).parse({});
+      const fallbackParsed = tool.config.inputSchema.parse({});
       await tool.handler(fallbackParsed, apiTokenExtra(ids.teamId));
 
       assert.equal(calls.length, 2);
@@ -149,13 +149,12 @@ test('get_profile fetches full profile details, preserves customer_retention_str
       assert.equal(tool.config.annotations.readOnlyHint, true);
 
       assert.equal(
-        z
-          .object(tool.config.inputSchema)
-          .safeParse({ team_slug: 'raintech', profile_id: 'invalid-uuid' }).success,
+        tool.config.inputSchema.safeParse({ team_slug: 'raintech', profile_id: 'invalid-uuid' })
+          .success,
         false
       );
 
-      const parsed = z.object(tool.config.inputSchema).parse({
+      const parsed = tool.config.inputSchema.parse({
         team_slug: 'raintech',
         profile_id: ids.profileId,
       });
@@ -196,7 +195,7 @@ test('update_profile sends founded_year integer, clears with null, omits when un
       const tool = getTool('update_profile');
       assert.equal(tool.config.annotations.readOnlyHint, false);
       assert.equal(tool.config.annotations.destructiveHint, false);
-      const schema = z.object(tool.config.inputSchema);
+      const schema = tool.config.inputSchema;
       const currentYear = new Date().getFullYear();
 
       // Rejects invalid founded_year values
@@ -292,7 +291,7 @@ test('update_profile evaluates founded_year upper bound at runtime across Dec 31
   t.mock.timers.enable({ apis: ['Date'], now: dec31 });
 
   const tool = getTool('update_profile');
-  const schema = z.object(tool.config.inputSchema);
+  const schema = tool.config.inputSchema;
 
   const rejectedBeforeRollover = schema.safeParse({
     team_slug: 'raintech',

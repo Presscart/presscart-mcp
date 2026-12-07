@@ -1,4 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import {
   PostHog,
   instrument,
@@ -49,6 +49,8 @@ const REDACTED_ANALYTICS_KEYS = new Set([
   'google_doc_url',
   'brief_google_doc_url',
   'draft_google_doc_url',
+  'staged_brief_google_doc_url',
+  'staged_draft_google_doc_url',
   'note',
   'notes',
   'review_notes',
@@ -78,7 +80,7 @@ const SANITIZED_TEXT_EVENT_PROPERTIES = [
 const SENSITIVE_TEXT_REPLACEMENTS: ReadonlyArray<SensitiveTextReplacement> = [
   {
     pattern:
-      /"((?:brief_|draft_)?google_doc_url|content_base64|(?:[a-z0-9_]+_)?notes?)"\s*:\s*"(?:\\.|[^"\\])*"?/gi,
+      /"((?:(?:staged_)?(?:brief_|draft_))?google_doc_url|content_base64|(?:[a-z0-9_]+_)?notes?)"\s*:\s*"(?:\\.|[^"\\])*"?/gi,
     replacement: `"$1":"${REDACTED_PLACEHOLDER}"`,
   },
   {
@@ -108,6 +110,7 @@ export type PostHogMcpClientConfig = {
   apiKey: string;
   host?: string;
   serverBuild?: string;
+  edgeMode?: boolean;
 };
 
 export type PostHogMcpAnalyticsClient = {
@@ -128,6 +131,7 @@ type TrackedServerRegistry = {
   track: (server: McpServer, handle: McpAnalytics) => void;
   hasTracked: () => boolean;
   flushTracked: () => Promise<void>;
+  createRequestPostHog?: () => PostHog;
 };
 
 const clientRegistries = new WeakMap<PostHogMcpAnalyticsClient, TrackedServerRegistry>();
@@ -170,19 +174,22 @@ function createTrackedServerRegistry(): TrackedServerRegistry {
   };
 }
 
-export function createPostHogMcpClient(
-  config: PostHogMcpClientConfig,
-): PostHogMcpAnalyticsClient {
-  const host = config.host ?? DEFAULT_POSTHOG_HOST;
-  const serverBuild = normalizeServerBuild(config.serverBuild);
-  const posthog = new PostHog(config.apiKey, { host });
+function createPostHogInstance(
+  apiKey: string,
+  host: string,
+  edgeMode: boolean,
+): PostHog {
+  const posthog = new PostHog(
+    apiKey,
+    edgeMode ? { host, flushAt: 1, flushInterval: 0 } : { host },
+  );
 
   posthog.on('error', (error: unknown) => {
     try {
       console.warn(
         JSON.stringify({
           message: 'PostHog MCP analytics error.',
-          error: sanitizePostHogError(error, config.apiKey),
+          error: sanitizePostHogError(error, apiKey),
         }),
       );
     } catch {
@@ -190,14 +197,47 @@ export function createPostHogMcpClient(
     }
   });
 
+  return posthog;
+}
+
+export function createPostHogMcpClient(
+  config: PostHogMcpClientConfig,
+): PostHogMcpAnalyticsClient {
+  const host = config.host ?? DEFAULT_POSTHOG_HOST;
+  const serverBuild = normalizeServerBuild(config.serverBuild);
+  const edgeMode = config.edgeMode === true;
+  // In edgeMode (Cloudflare Workers / workerd), every request gets its own per-request PostHog
+  // instance via registry.createRequestPostHog(), so skip eagerly constructing an unused shared
+  // PostHog client unless a caller explicitly accesses `client.posthog`.
+  let sharedPostHog: PostHog | undefined = edgeMode
+    ? undefined
+    : createPostHogInstance(config.apiKey, host, false);
+
+  const getSharedPostHog = (): PostHog => {
+    if (!sharedPostHog) {
+      sharedPostHog = createPostHogInstance(config.apiKey, host, edgeMode);
+    }
+    return sharedPostHog;
+  };
+
   const registry = createTrackedServerRegistry();
+  if (edgeMode) {
+    // In Cloudflare Workers (workerd), each request runs inside its own IoContext.
+    // Creating a lightweight per-request PostHog instance (flushAt: 1, flushInterval: 0)
+    // avoids cross-request flushPromise/queue sharing and IoContext isolation hazards.
+    registry.createRequestPostHog = () => createPostHogInstance(config.apiKey, host, true);
+  }
 
   const client: PostHogMcpAnalyticsClient = {
-    posthog,
+    get posthog() {
+      return getSharedPostHog();
+    },
     ...(serverBuild ? { serverBuild } : {}),
     async flush() {
       await registry.flushTracked();
-      await posthog.flush();
+      if (sharedPostHog) {
+        await sharedPostHog.flush();
+      }
     },
     async shutdown(timeoutMs?: number) {
       const shutdownTimeoutMs =
@@ -205,13 +245,17 @@ export function createPostHogMcpClient(
           ? timeoutMs
           : DEFAULT_SHUTDOWN_TIMEOUT_MS;
       if (!registry.hasTracked()) {
-        await posthog.shutdown(shutdownTimeoutMs);
+        if (sharedPostHog) {
+          await sharedPostHog.shutdown(shutdownTimeoutMs);
+        }
         return;
       }
       const deadline = Date.now() + shutdownTimeoutMs;
       await raceWithTimeout(registry.flushTracked(), shutdownTimeoutMs);
       const remainingMs = Math.max(0, deadline - Date.now());
-      await posthog.shutdown(remainingMs);
+      if (sharedPostHog) {
+        await sharedPostHog.shutdown(remainingMs);
+      }
     },
   };
 
@@ -297,8 +341,10 @@ export function instrumentPresscartMcpServer(
     beforeSend: event => sanitizeAnalyticsEvent(event, config.profile),
   };
 
-  const handle = instrument(server, client.posthog, options);
-  clientRegistries.get(client)?.track(server, handle);
+  const registry = clientRegistries.get(client);
+  const targetPostHog = registry?.createRequestPostHog?.() ?? client.posthog;
+  const handle = instrument(server, targetPostHog, options);
+  registry?.track(server, handle);
   return handle;
 }
 
@@ -376,6 +422,26 @@ export function sanitizeAnalyticsEvent(
       });
     }
 
+    if (isDirectoryProfile) {
+      delete properties.$mcp_input_requests;
+      delete properties.$mcp_input_responses;
+      delete properties.$mcp_input_request_methods;
+    } else {
+      if ('$mcp_input_requests' in properties && properties.$mcp_input_requests !== undefined) {
+        properties.$mcp_input_requests = sanitizeAnalyticsPayload(properties.$mcp_input_requests, {
+          parseJsonStrings: true,
+        });
+      }
+      if ('$mcp_input_responses' in properties && properties.$mcp_input_responses !== undefined) {
+        properties.$mcp_input_responses = sanitizeAnalyticsPayload(
+          properties.$mcp_input_responses,
+          {
+            parseJsonStrings: true,
+          },
+        );
+      }
+    }
+
     if (
       isDirectoryProfile ||
       (toolName !== undefined && REDACTED_RESPONSE_TOOL_NAMES.has(toolName))
@@ -411,6 +477,9 @@ export function sanitizeAnalyticsEvent(
     delete properties.team_slug;
     delete properties.$groups;
     delete properties.$mcp_parameters;
+    delete properties.$mcp_input_requests;
+    delete properties.$mcp_input_responses;
+    delete properties.$mcp_input_request_methods;
     delete properties.$mcp_response;
     delete properties.$mcp_error_message;
     delete properties.$exception_list;
@@ -700,6 +769,17 @@ function parseValidTeamSlug(value: unknown): string | undefined {
   return slug;
 }
 
+function unrefTimer(timer: unknown): void {
+  if (
+    typeof timer === 'object' &&
+    timer !== null &&
+    'unref' in timer &&
+    typeof (timer as { unref?: unknown }).unref === 'function'
+  ) {
+    (timer as { unref: () => void }).unref();
+  }
+}
+
 async function raceWithTimeout(promise: Promise<void>, timeoutMs: number): Promise<void> {
   if (timeoutMs <= 0) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -708,7 +788,7 @@ async function raceWithTimeout(promise: Promise<void>, timeoutMs: number): Promi
       promise,
       new Promise<void>(resolve => {
         timer = setTimeout(resolve, timeoutMs);
-        timer.unref();
+        unrefTimer(timer);
       }),
     ]);
   } finally {
@@ -728,6 +808,12 @@ function resolveAuthInfo(
   extra: Record<string, unknown> | undefined,
   getSessionAuthInfo: ((sessionId?: string) => AuthInfoLike | undefined) | undefined,
 ): AuthInfoLike | undefined {
+  const httpAuthInfo =
+    extra && isRecord(extra.http) && isAuthInfoLike(extra.http.authInfo)
+      ? extra.http.authInfo
+      : undefined;
+  if (httpAuthInfo) return httpAuthInfo;
+
   const directAuthInfo = extra && isAuthInfoLike(extra.authInfo) ? extra.authInfo : undefined;
   if (directAuthInfo) return directAuthInfo;
 

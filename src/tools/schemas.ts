@@ -2,6 +2,8 @@ import { z } from 'zod';
 
 export { teamSlugSchema } from '../utils/team-slug-schema.js';
 
+export const uuidSchema = z.guid();
+
 export const paginationSchema = {
   limit: z.number().int().positive().max(100).optional(),
   page: z.number().int().positive().optional(),

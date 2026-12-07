@@ -1,8 +1,8 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { PresscartApiError } from '../api.js';
-import { getPresscartAppUrl } from '../utils/article-urls.js';
+import { getPresscartAppUrl, type AppUrlConfig } from '../utils/article-urls.js';
 import { isRecord } from '../utils/is-record.js';
 import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import { teamBySlugRoute, teamRoute } from '../utils/team-routes.js';
@@ -14,7 +14,8 @@ import {
 } from '../utils/tool-context.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { readOnlyTool } from './metadata.js';
-import { teamSlugSchema } from './schemas.js';
+import { CANONICAL_TOOL_OUTPUT_SCHEMAS } from './output-schemas.js';
+import { teamSlugSchema, uuidSchema } from './schemas.js';
 
 const PUBLISHER_AGREEMENT_KEY = 'publisher_agreement';
 const ISO_8601_TIMESTAMP_PATTERN =
@@ -60,9 +61,10 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
       title: 'Get Publisher Agreement Status',
       description:
         'Check whether a publisher team has signed the Presscart publisher agreement. status is "accepted", "unsigned", or "unknown". is_accepted is true both when the publisher accepted it in the dashboard and when Presscart staff recorded it as signed (signed_via says which); signature_check is incomplete when the agreement response is invalid or the team record could not be read, in which case status is "unknown" and the agreement must not be treated as unsigned (is_accepted is null when the agreement payload itself could not be verified, or unconfirmed false when only the team record could not be read). Agents cannot sign it for the publisher: when it is unsigned, give them agreement_page_url so they can read and sign it in the Presscart dashboard. Check this before setting an outlet to ACTIVE. Use list_teams first if team_id is unknown.',
-      inputSchema: {
-        team_id: z.string().uuid().optional(),
-      },
+      inputSchema: z.object({
+        team_id: uuidSchema.optional(),
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_publisher_agreement_status,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -81,7 +83,9 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
         : await readTeamAgreementSignedAt(api, teamId);
 
       // Only status fields are returned; the acceptance record also holds the signer's IP and user agent.
-      return jsonResult(buildAgreementStatus(response, team));
+      return jsonResult(
+        buildAgreementStatus(response, team, { runtimeEnv: options.runtimeEnv })
+      );
     }
   );
 
@@ -91,9 +95,10 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
       title: 'Get Publisher Onboarding Status',
       description:
         "Inspect a publisher team's complete onboarding status in one call: publisher flag, application status, publisher agreement acceptance (status: accepted/unsigned/unknown, with is_accepted=null when unchecked and agreement_page_url if unsigned), outlet counts by status, pending outlet cap, any incomplete_checks, and the concrete next_step. Use this before guiding a publisher through onboarding or checking why outlets are not live yet. Use list_teams first if team_slug is unknown.",
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_publisher_onboarding_status,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -175,7 +180,7 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
       const agreement = buildAgreementStatus(
         agreementResponse,
         teamSignature,
-        { nullWhenIncomplete: true }
+        { nullWhenIncomplete: true, runtimeEnv: options.runtimeEnv }
       );
 
       const nextStep = resolveOnboardingNextStep({
@@ -183,6 +188,7 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
         applicationStatus,
         agreement,
         outletStats,
+        runtimeEnv: options.runtimeEnv,
       });
 
       return jsonResult(
@@ -206,8 +212,8 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
   );
 }
 
-function getPublisherAgreementPageUrl(): string {
-  return new URL('/publisher/settings', getPresscartAppUrl()).toString();
+function getPublisherAgreementPageUrl(runtimeEnv?: AppUrlConfig): string {
+  return new URL('/publisher/settings', getPresscartAppUrl(runtimeEnv)).toString();
 }
 
 function parseAgreementStatusResponse(value: unknown): AgreementStatusResponse | null {
@@ -234,7 +240,7 @@ function parseAgreementStatusResponse(value: unknown): AgreementStatusResponse |
 function buildAgreementStatus(
   response: AgreementStatusResponse | null,
   team: TeamSignatureRead,
-  options?: { nullWhenIncomplete?: boolean }
+  options?: { nullWhenIncomplete?: boolean; runtimeEnv?: AppUrlConfig }
 ): AgreementStatusSummary {
   const clickThroughAccepted = response?.is_accepted === true;
   const recordedAt = team.signedAt;
@@ -263,7 +269,7 @@ function buildAgreementStatus(
       : recordedAt !== null
         ? 'recorded_by_presscart'
         : null,
-    agreement_page_url: getPublisherAgreementPageUrl(),
+    agreement_page_url: getPublisherAgreementPageUrl(options?.runtimeEnv),
     signature_check: checkComplete ? 'complete' : 'incomplete',
     next_step: isAccepted
       ? null
@@ -300,14 +306,15 @@ function resolveOnboardingNextStep(params: {
   applicationStatus: 'approved' | 'pending' | 'not_applied';
   agreement: AgreementStatusSummary;
   outletStats: OutletStatsSummary | null;
+  runtimeEnv?: AppUrlConfig;
 }): string {
-  const { isPublisher, applicationStatus, agreement, outletStats } = params;
+  const { isPublisher, applicationStatus, agreement, outletStats, runtimeEnv } = params;
 
   if (!isPublisher) {
     if (applicationStatus === 'pending') {
       return 'This team has applied to become a publisher and is awaiting Presscart review. Check back once the publisher application is approved.';
     }
-    return `This team is not a publisher yet. Ask the user to apply to become a publisher in the Presscart dashboard (${getPresscartAppUrl()}) before setting up outlets.`;
+    return `This team is not a publisher yet. Ask the user to apply to become a publisher in the Presscart dashboard (${getPresscartAppUrl(runtimeEnv)}) before setting up outlets.`;
   }
 
   if (agreement.is_accepted !== true) {

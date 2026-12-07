@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import { test } from 'node:test';
 
-import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
-import express from 'express';
+import type { AuthInfo } from '@modelcontextprotocol/server';
 import fc from 'fast-check';
+import { Hono } from 'hono';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 
 // Configure required env vars before dynamically importing app modules that parse src/env.ts.
@@ -950,18 +950,17 @@ test('PBT [0d68758, 4e6c2aa] oauth-router.ts: prompt validation rejects duplicat
       headers: { 'content-type': 'application/json' },
     });
 
-  const app = express();
-  app.use(
-    createOAuthRouter({
-      resources: [new URL('https://mcp.presscart.test/mcp')],
-      authorizationServer: new URL('https://mcp.presscart.test'),
-      upstreamIssuer: new URL('https://auth.presscart.test/auth/v1'),
-      translatorEnabled: true,
-      upstreamTimeoutMs: 2_000,
-      now: () => fakeNow,
-      fetchImpl: (async () => upstreamTokenResponder()) as typeof fetch,
-    }),
-  );
+  const oauthRouter = createOAuthRouter({
+    resources: [new URL('https://mcp.presscart.test/mcp')],
+    authorizationServer: new URL('https://mcp.presscart.test'),
+    upstreamIssuer: new URL('https://auth.presscart.test/auth/v1'),
+    translatorEnabled: true,
+    upstreamTimeoutMs: 2_000,
+    now: () => fakeNow,
+    fetchImpl: (async () => upstreamTokenResponder()) as typeof fetch,
+  });
+  const app = new Hono();
+  app.all('*', async (c, next) => (await oauthRouter.handle(c.req.raw)) ?? next());
   const server = await listenOnLoopback(app);
 
   try {
@@ -1204,18 +1203,14 @@ test('PBT [d2d70e7, cd185c6] supabase-oauth.ts: verifier reports configured reso
 
 test('PBT [441264c, 699f1a0, 70704f1] http-route-errors.ts: total JSON-RPC 2.0 mapping across all error classes with escaped WWW-Authenticate and zero secret leak', async () => {
   let currentError: unknown = new Error('init');
-  const app = express();
-  app.get('/err', (_req, _res, next) => {
-    next(currentError);
+  const handleError = createHttpRouteErrorHandler({
+    resourceMetadataUrl: 'https://mcp.presscart.test/.well-known/oauth-protected-resource/mcp',
+    logRouteError() {
+      // Silent in PBT
+    },
   });
-  app.use(
-    createHttpRouteErrorHandler({
-      resourceMetadataUrl: 'https://mcp.presscart.test/.well-known/oauth-protected-resource/mcp',
-      logRouteError() {
-        // Silent in PBT
-      },
-    }),
-  );
+  const app = new Hono();
+  app.get('/err', c => handleError(c.req.raw, currentError));
   const server = await listenOnLoopback(app);
 
   try {
@@ -1307,9 +1302,9 @@ test('PBT [441264c, 699f1a0, 70704f1] http-route-errors.ts: total JSON-RPC 2.0 m
 });
 
 test('PBT [server-card] server-card.ts: weak and strong ETag If-None-Match return 304 while mismatched or lowercase w/ return 200', async () => {
-  const app = express();
+  const app = new Hono();
   const handler = createServerCardHandler(new URL('https://mcp.presscart.test/mcp'));
-  app.get(`/mcp${SERVER_CARD_PATH_SUFFIX}`, handler);
+  app.get(`/mcp${SERVER_CARD_PATH_SUFFIX}`, c => handler(c.req.raw));
   const server = await listenOnLoopback(app);
 
   try {
@@ -1500,7 +1495,6 @@ test('PBT [a45a132, 1b4ba23, e874374, 534eb92, de3a385, 06aa189] http-app.ts: or
           host: '127.0.0.1',
           mcpServerUrl: new URL(`https://${hostA}.presscart.example/mcp`),
           allowedOrigins: [],
-          sessionIdleTtlMs: 60_000,
           presscartApiUrl: 'https://api.presscart.test',
           presscartApiTimeoutMs: 2_000,
           directoryProfiles: [DIRECTORY_PROFILES.openai],
@@ -1529,7 +1523,6 @@ test('PBT [a45a132, 1b4ba23, e874374, 534eb92, de3a385, 06aa189] http-app.ts: or
     host: '127.0.0.1',
     mcpServerUrl: new URL('https://mcp.presscart.example/mcp'),
     allowedOrigins: [allowedOrigin],
-    sessionIdleTtlMs: 60_000,
     presscartApiUrl: 'https://api.presscart.test',
     presscartApiTimeoutMs: 2_000,
     directoryProfiles: [DIRECTORY_PROFILES.openai, DIRECTORY_PROFILES['claude-directory']],
@@ -1563,7 +1556,7 @@ test('PBT [a45a132, 1b4ba23, e874374, 534eb92, de3a385, 06aa189] http-app.ts: or
     assert.deepEqual(entry.audiences, [expectedResource]);
   }
 
-  const server = await listenOnLoopback(httpApp.app);
+  const server = await listenOnLoopback(httpApp);
   try {
     // 06aa189: all AS & OIDC discovery aliases return byte-identical canonical metadata
     const aliasPaths = [
@@ -1583,7 +1576,7 @@ test('PBT [a45a132, 1b4ba23, e874374, 534eb92, de3a385, 06aa189] http-app.ts: or
       assert.equal(await res.text(), baseline, `alias differed: ${aliasPath}`);
     }
 
-    // e874374: case-mutated or trailing-slash directory routes & metadata paths return 404
+    // e874374: case-mutated, trailing-slash, percent-encoded, and double-slash directory routes & metadata paths return 404
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom(
@@ -1591,10 +1584,15 @@ test('PBT [a45a132, 1b4ba23, e874374, 534eb92, de3a385, 06aa189] http-app.ts: or
           '/MCP/openai',
           '/mcp/openai/',
           '/mcp/openai//',
+          '/mcp/open%61i',
+          '/mcp%2fopenai',
+          '//mcp/openai',
+          '/mcp//openai',
           '/mcp/Claude-Directory',
           '/mcp/claude-directory/',
           '/.well-known/oauth-protected-resource/mcp/OpenAI',
           '/.well-known/oauth-protected-resource/mcp/openai/',
+          '/.well-known/oauth-protected-resource/mcp/open%61i',
           '/.well-known/oauth-authorization-server/mcp/OpenAI',
           '/.well-known/openid-configuration/mcp/openai/',
         ),
@@ -1633,7 +1631,7 @@ test('PBT [a45a132, 1b4ba23, e874374, 534eb92, de3a385, 06aa189] http-app.ts: or
       { numRuns: 25 },
     );
   } finally {
-    await httpApp.closeAllSessions();
+    await httpApp.close();
     await server.close();
   }
 });

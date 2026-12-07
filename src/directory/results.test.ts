@@ -451,21 +451,21 @@ test('result schemas reject an extra top-level or nested key', () => {
   );
 });
 
-function assertStrictDeep(schema: z.ZodTypeAny, path: string): void {
+function assertStrictDeep(schema: z.ZodType, path: string): void {
   if (schema instanceof z.ZodObject) {
-    assert.equal(schema._def.unknownKeys, 'strict', `${path} must be strict`);
-    const shape: Record<string, z.ZodTypeAny> = schema.shape;
+    assert.ok(schema.def.catchall instanceof z.ZodNever, `${path} must be strict`);
+    const shape = schema.shape as Record<string, z.ZodType>;
     for (const [key, child] of Object.entries(shape)) {
       assertStrictDeep(child, `${path}.${key}`);
     }
     return;
   }
   if (schema instanceof z.ZodArray) {
-    assertStrictDeep(schema.element, `${path}[]`);
+    assertStrictDeep(schema.element as z.ZodType, `${path}[]`);
     return;
   }
   if (schema instanceof z.ZodNullable || schema instanceof z.ZodOptional) {
-    assertStrictDeep(schema.unwrap(), path);
+    assertStrictDeep(schema.unwrap() as z.ZodType, path);
     return;
   }
   assert.ok(
@@ -598,6 +598,51 @@ test('list_campaigns published_count only counts articles with an http(s) live_u
   assert.equal(result.records[0]?.published_count, 1);
 });
 
+test('directory list_campaign_articles and list_campaigns scrub misplaced Google Docs URLs in live_url', () => {
+  const googleDocUrls = [
+    'https://docs.google.com/document/d/private-draft-1/edit',
+    'https://sub.docs.google.com/document/d/private-draft-2/view',
+    'https://example.com/redirect?url=https%3A%2F%2Fdocs.google.com%2Fdocument%2Fd%2Fprivate-3%2Fedit',
+  ];
+
+  const articlesResult = results.buildListCampaignArticlesResult(
+    {
+      records: [
+        { id: ids.articleId, name: 'Published', live_url: 'https://news.example.com/story' },
+        ...googleDocUrls.map((live_url, index) => ({
+          id: `article-gdoc-${index}`,
+          name: `Draft ${index}`,
+          live_url,
+        })),
+      ],
+      total_records: 1 + googleDocUrls.length,
+    },
+    { teamSlug: ids.teamSlug, campaignId: ids.campaignId, profileId: ids.profileId },
+  );
+
+  assert.equal(articlesResult.records[0]?.live_url, 'https://news.example.com/story');
+  for (let i = 0; i < googleDocUrls.length; i += 1) {
+    assert.equal(articlesResult.records[i + 1]?.live_url, null, googleDocUrls[i]);
+  }
+  assertNoLeaks(articlesResult);
+
+  const campaignsResult = results.buildListCampaignsResult({
+    records: [
+      {
+        id: ids.campaignId,
+        name: 'Campaign With Misplaced GDoc',
+        articles: [
+          { id: ids.articleId, live_url: 'https://news.example.com/story' },
+          ...googleDocUrls.map((live_url, index) => ({ id: `a-${index}`, live_url })),
+        ],
+      },
+    ],
+  });
+  assert.equal(campaignsResult.records[0]?.article_count, 1 + googleDocUrls.length);
+  assert.equal(campaignsResult.records[0]?.published_count, 1);
+  assertNoLeaks(campaignsResult);
+});
+
 test('buildOAuthUserResult trims accountName and token claim names so whitespace-only strings are ignored', () => {
   assert.deepEqual(
     results.buildOAuthUserResult(
@@ -630,6 +675,25 @@ test('buildListCampaignArticlesResult returns null article_page_url on lone UTF-
     profileId: ids.profileId,
   });
   assert.deepEqual(result.records.map(record => record.article_page_url), [null, null]);
+});
+
+test('buildListCampaignArticlesResult threads explicit appUrlConfig without reading process.env', () => {
+  const result = results.buildListCampaignArticlesResult(
+    fixtures.campaignArticlesResponse(),
+    {
+      teamSlug: ids.teamSlug,
+      campaignId: ids.campaignId,
+      profileId: ids.profileId,
+    },
+    {
+      presscartApiUrl: 'https://staging-api.presscart.example',
+      presscartAppUrl: 'https://worker-app.presscart.example',
+    }
+  );
+  assert.equal(
+    result.records[0]?.article_page_url,
+    `https://worker-app.presscart.example/${ids.teamSlug}/profiles/${ids.profileId}/campaigns/${ids.campaignId}/articles/${ids.articleId}`
+  );
 });
 
 test('paginated directory list builders cap returned records at 25', () => {

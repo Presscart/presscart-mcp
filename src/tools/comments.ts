@@ -1,4 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import {
@@ -10,7 +10,8 @@ import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js'
 import { jsonResult } from '../utils/tool-result.js';
 import { encodePathSegment } from '../utils/url-segments.js';
 import { additiveWriteTool, readOnlyTool, replaceTool, updateTool } from './metadata.js';
-import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
+import { CANONICAL_TOOL_OUTPUT_SCHEMAS } from './output-schemas.js';
+import { paginationSchema, sortSchema, teamSlugSchema, uuidSchema } from './schemas.js';
 
 const COMMENT_ID_PATTERN = /^[^\s/\\?#%\u0000-\u001f\u007f]+$/;
 
@@ -33,7 +34,7 @@ const commentEntityTypeSchema = z
   .describe('Entity type being commented on. For article comments, use article.');
 
 const mentionUsersSchema = z
-  .array(z.string().uuid())
+  .array(uuidSchema)
   .optional()
   .describe('User IDs to mention in the comment.');
 
@@ -44,8 +45,8 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
       title: 'List Article Comments',
       description:
         'List comments for one specific article. Requires article_id; if the user has not identified an article, first call an article listing tool such as list_campaign_articles or list_publisher_articles, or ask which article they mean. Returns total_records, root comments, and replies by default, so do not call a separate count tool or repeatedly call this unless the user asks to refresh or after a comment mutation.',
-      inputSchema: {
-        article_id: z.string().uuid(),
+      inputSchema: z.object({
+        article_id: uuidSchema,
         is_internal: z.boolean().optional(),
         parent_comment_id: z.string().trim().min(1).optional(),
         search: z.string().trim().min(1).optional(),
@@ -53,7 +54,8 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
         ...paginationSchema,
         ...sortSchema,
         include_archived: z.boolean().optional(),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_comments,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -89,13 +91,14 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
       title: 'Create Article Comment',
       description:
         'Create a comment or reply on one specific article. Requires article_id; if the user has not identified an article, first call an article listing tool such as list_campaign_articles or list_publisher_articles, or ask which article they want to comment on. Pass parent_comment_id to reply to an existing comment. The tool accepts plain comment_text and formats it for the application.',
-      inputSchema: {
-        article_id: z.string().uuid(),
+      inputSchema: z.object({
+        article_id: uuidSchema,
         comment_text: z.string().trim().min(1),
         is_internal: z.boolean().optional(),
         parent_comment_id: z.string().trim().min(1).nullable().optional(),
         mention_user_ids: mentionUsersSchema,
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.create_comment,
       annotations: additiveWriteTool,
     },
     async (input, extra) => {
@@ -120,13 +123,14 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
       title: 'Update Comment',
       description:
         'Update one of the current user comments on one specific article. Requires article_id; if the user has not identified an article, first call an article listing tool or ask which article they mean. Only the original comment author can update it. Pass comment_text when changing the body, and pass is_internal when changing visibility.',
-      inputSchema: {
-        article_id: z.string().uuid(),
+      inputSchema: z.object({
+        article_id: uuidSchema,
         comment_id: commentIdSchema,
         comment_text: z.string().trim().min(1).optional(),
         is_internal: z.boolean().optional(),
         mention_user_ids: mentionUsersSchema,
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.update_comment,
       annotations: updateTool,
     },
     async (input, extra) => {
@@ -155,10 +159,11 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
       title: 'Archive Comment',
       description:
         'Archive one of the current user comments on one specific article. Requires article_id; if the user has not identified an article, first call an article listing tool or ask which article they mean. This soft-deletes the comment in the application and should only be used after the user confirms.',
-      inputSchema: {
-        article_id: z.string().uuid(),
+      inputSchema: z.object({
+        article_id: uuidSchema,
         comment_id: commentIdSchema,
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.archive_comment,
       annotations: replaceTool,
     },
     async (input, extra) => {
@@ -178,11 +183,12 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
       title: 'Get Comment Mention Suggestions',
       description:
         'Find users that can be mentioned on an article comment. Use this before create_comment or update_comment when the user wants to mention someone by name.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        article_id: z.string().uuid(),
+        article_id: uuidSchema,
         search: z.string().trim().min(1).optional(),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_comment_mention_suggestions,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -203,14 +209,15 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
       title: 'List Comment Mentions',
       description:
         'List comment mentions for the current user. Use this only for unread or recent mention notifications, not for reading article comments. To read article comments, use list_comments.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
         is_read: z.boolean().optional(),
         entity_type: commentEntityTypeSchema.optional(),
-        entity_id: z.string().uuid().optional(),
+        entity_id: uuidSchema.optional(),
         limit: z.number().int().positive().max(100).optional(),
         page: z.number().int().positive().optional(),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_comment_mentions,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -234,12 +241,13 @@ export function registerCommentTools(server: McpServer, options: ServerOptions) 
       title: 'Mark Comment Mentions Read',
       description:
         'Mark current-user comment mentions as read. Provide either comment_ids, or both entity_type and entity_id.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        comment_ids: z.array(z.string().uuid()).min(1).optional(),
+        comment_ids: z.array(uuidSchema).min(1).optional(),
         entity_type: commentEntityTypeSchema.optional(),
-        entity_id: z.string().uuid().optional(),
-      },
+        entity_id: uuidSchema.optional(),
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.mark_comment_mentions_read,
       annotations: updateTool,
     },
     async (input, extra) => {

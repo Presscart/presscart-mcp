@@ -1,4 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { normalizePriceFields } from '../utils/price-fields.js';
@@ -12,12 +12,14 @@ import {
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
 import { additiveWriteTool, readOnlyTool, updateTool } from './metadata.js';
+import { CANONICAL_TOOL_OUTPUT_SCHEMAS } from './output-schemas.js';
 import {
   channelTypeSchema,
   paginationSchema,
   placementTypeSchema,
   sortSchema,
   teamSlugSchema,
+  uuidSchema,
 } from './schemas.js';
 
 const exampleLinkSchema = z.object({
@@ -36,51 +38,46 @@ function isOrderedRange(minimum: number | null, maximum: number | null) {
 }
 
 const submissionLifespanSchema = z
-  .object({
+  .strictObject({
     months: nullablePositiveIntegerSchema,
     permanent: nullableBooleanSchema,
     guaranteed: nullableBooleanSchema,
   })
-  .strict()
   .refine(value => !(value.permanent === true && value.months !== null), {
     message: 'Permanent lifespan cannot have a finite month count',
     path: ['months'],
   });
 
-const submissionAvailabilitySchema = z
-  .object({
-    on_hold: nullableBooleanSchema,
-    slight_delay: nullableBooleanSchema,
-  })
-  .strict();
+const submissionAvailabilitySchema = z.strictObject({
+  on_hold: nullableBooleanSchema,
+  slight_delay: nullableBooleanSchema,
+});
 
 const submissionTitleSchema = z
-  .object({
+  .strictObject({
     min_characters: nullableCountSchema,
     max_characters: nullableCountSchema,
     no_special_symbols: nullableBooleanSchema,
     case: z.enum(['sentence', 'title', 'upper', 'lower']).nullable(),
   })
-  .strict()
   .refine(value => isOrderedRange(value.min_characters, value.max_characters), {
     message: 'Minimum title characters cannot exceed maximum',
     path: ['max_characters'],
   });
 
 const submissionSubtitleSchema = z
-  .object({
+  .strictObject({
     required: nullableBooleanSchema,
     min_characters: nullableCountSchema,
     max_characters: nullableCountSchema,
   })
-  .strict()
   .refine(value => isOrderedRange(value.min_characters, value.max_characters), {
     message: 'Minimum subtitle characters cannot exceed maximum',
     path: ['max_characters'],
   });
 
 const submissionImagesSchema = z
-  .object({
+  .strictObject({
     min: nullableCountSchema,
     max: nullableCountSchema,
     width: nullablePositiveIntegerSchema,
@@ -90,14 +87,13 @@ const submissionImagesSchema = z
     allowed_sources: plainTextListSchema,
     stock_link_required: nullableBooleanSchema,
   })
-  .strict()
   .refine(value => isOrderedRange(value.min, value.max), {
     message: 'Minimum image count cannot exceed maximum',
     path: ['max'],
   });
 
 const submissionContentSchema = z
-  .object({
+  .strictObject({
     min_words: nullableCountSchema,
     max_words: nullableCountSchema,
     max_links: nullableCountSchema,
@@ -109,21 +105,18 @@ const submissionContentSchema = z
     subtitle: submissionSubtitleSchema,
     images: submissionImagesSchema,
   })
-  .strict()
   .refine(value => isOrderedRange(value.min_words, value.max_words), {
     message: 'Minimum word count cannot exceed maximum',
     path: ['max_words'],
   });
 
-const submissionRequirementsSchema = z
-  .object({
-    version: z.literal(1),
-    lifespan: submissionLifespanSchema,
-    availability: submissionAvailabilitySchema,
-    content: submissionContentSchema,
-    other_requirements: plainTextListSchema,
-  })
-  .strict();
+const submissionRequirementsSchema = z.strictObject({
+  version: z.literal(1),
+  lifespan: submissionLifespanSchema,
+  availability: submissionAvailabilitySchema,
+  content: submissionContentSchema,
+  other_requirements: plainTextListSchema,
+});
 
 const marketplaceDiscoveryLimitSchema = z
   .number()
@@ -142,10 +135,7 @@ const productPayloadSchema = {
   image: z.string().nullable().optional().default(''),
   logo: z.string().nullable().optional().default(''),
   example_screenshot: z.string().nullable().optional().default(''),
-  type_id: z
-    .string()
-    .uuid()
-    .describe('Product type ID. Use list_product_types before creating a product.'),
+  type_id: uuidSchema.describe('Product type ID. Use list_product_types before creating a product.'),
   active: z
     .boolean()
     .describe('Set false for a draft/inactive product. Set true only when the user wants it active.'),
@@ -173,19 +163,19 @@ const productPayloadSchema = {
       'Your Cost in USD dollars. The marketplace Price is calculated automatically from this amount by the API; do not provide basic/pro prices, prices[], or Stripe unit_amount values.'
     ),
   outlet_channel_ids: z
-    .array(z.string().uuid())
+    .array(uuidSchema)
     .min(1)
     .describe('Outlet channel IDs. Use list_outlet_channels before creating or updating a product.'),
   example_links: z.array(exampleLinkSchema).default([]),
 };
 
-const listProductTypesInputSchema = {
+const listProductTypesInputSchema = z.object({
   ...paginationSchema,
   ...sortSchema,
   search: z.string().trim().optional(),
   include_archived: z.boolean().optional(),
   fetch_all: z.boolean().optional(),
-};
+});
 
 const productListingsFiltersSchema = z
   .object({
@@ -243,7 +233,7 @@ const productListingsFiltersSchema = z
   })
   .optional();
 
-const listProductListingsInputSchema = {
+const listProductListingsInputSchema = z.object({
   team_slug: teamSlugSchema,
   ...paginationSchema,
   limit: marketplaceDiscoveryLimitSchema,
@@ -253,68 +243,66 @@ const listProductListingsInputSchema = {
     .describe('Field to sort results by'),
   order_by: z.enum(['asc', 'desc']).optional(),
   filters: productListingsFiltersSchema,
-};
+});
 
-const listAddOnsInputSchema = {
+const listAddOnsInputSchema = z.object({
   team_slug: teamSlugSchema,
   ...paginationSchema,
   ...sortSchema,
   search: z.string().trim().optional(),
   include_archived: z.boolean().optional(),
-};
+});
 
-const listCountriesInputSchema = {
+const listCountriesInputSchema = z.object({
   team_slug: teamSlugSchema,
-};
+});
 
-const listStatesInputSchema = {
+const listStatesInputSchema = z.object({
   team_slug: teamSlugSchema,
   country: z.string().trim().optional(),
-};
+});
 
-const listCitiesInputSchema = {
+const listCitiesInputSchema = z.object({
   team_slug: teamSlugSchema,
   country: z.string().trim().optional(),
   state: z.string().trim().optional(),
-};
+});
 
-const getProductListingInputSchema = {
+const getProductListingInputSchema = z.object({
   team_slug: teamSlugSchema,
-  product_id: z.string().uuid(),
-};
+  product_id: uuidSchema,
+});
 
-const listProductsInputSchema = {
+const listProductsInputSchema = z.object({
   team_slug: teamSlugSchema,
-  outlet_id: z.string().uuid(),
+  outlet_id: uuidSchema,
   ...paginationSchema,
   ...sortSchema,
   include_archived: z.boolean().optional(),
   fetch_all: z.boolean().optional(),
-};
+});
 
-const getProductInputSchema = {
+const getProductInputSchema = z.object({
   team_slug: teamSlugSchema,
-  product_id: z.string().uuid(),
+  product_id: uuidSchema,
   include_outlets: z.boolean().optional(),
   include_prices: z.boolean().optional(),
-};
+});
 
-const createProductInputSchema = {
+const createProductInputSchema = z.object({
   team_slug: teamSlugSchema,
   ...productPayloadSchema,
-};
+});
 
-const updateProductInputSchema = {
+const updateProductInputSchema = z.object({
   team_slug: teamSlugSchema,
-  product_id: z.string().uuid(),
+  product_id: uuidSchema,
   name: z.string().trim().min(1).optional(),
   description: z.string().nullable().optional(),
   image: z.string().nullable().optional(),
   logo: z.string().nullable().optional(),
   example_screenshot: z.string().nullable().optional(),
-  type_id: z
-    .string()
-    .uuid()
+  type_id: uuidSchema
     .optional()
     .describe('Product type ID. Use list_product_types to look up valid IDs.'),
   active: z
@@ -357,20 +345,20 @@ const updateProductInputSchema = {
       'Your Cost in USD dollars (non-negative number; cannot be null). The marketplace Price is calculated automatically from this amount by the API; do not provide basic/pro prices, prices[], or Stripe unit_amount values. Omit to keep existing pricing unchanged.'
     ),
   outlet_channel_ids: z
-    .array(z.string().uuid())
+    .array(uuidSchema)
     .optional()
     .describe('Outlet channel IDs. Use list_outlet_channels before updating linked channels.'),
   example_links: z
     .array(exampleLinkSchema)
     .optional()
     .describe('Replacement list of example links ({ id?, url }). Omit to keep existing links unchanged.'),
-};
+});
 
-const setProductActiveInputSchema = {
+const setProductActiveInputSchema = z.object({
   team_slug: teamSlugSchema,
-  product_id: z.string().uuid(),
+  product_id: uuidSchema,
   active: z.boolean(),
-};
+});
 
 export function registerProductTools(server: McpServer, options: ServerOptions) {
   server.registerTool(
@@ -380,6 +368,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       description:
         'List product types that can be used when creating publisher-owned products. Call this before create_product when the user does not know the product type ID.',
       inputSchema: listProductTypesInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_product_types,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -397,6 +386,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       description:
         'List buyer marketplace product listings available for purchase, including outlet details. Use this for marketplace discovery and purchase planning, not for managing publisher-owned products. For recommendation tasks, make one broad call with limit=100 and relevant filters, tags, or search terms, then call get_product_listing only for shortlisted candidates. Do not make many narrow list calls unless refining after the broad result set. If the user is planning to buy and wants Presscart internal writers to write the article, call list_add_ons before create_order so you can recommend a writing add-on. Price fields are returned as prices[].price in the listed currency, with prices[].display_price formatted for display. These are Presscart currency amounts, not Stripe unit_amount cent values; do not divide by 100 or round as cents. Use default_price, or the prices[] item with is_default_price=true, unless the user explicitly asks for a specific tier such as basic.',
       inputSchema: listProductListingsInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_product_listings,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -419,6 +409,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       description:
         'List purchasable Presscart add-ons for a team using the same add-on catalog shown in the publication details modal. Use before create_order when the user wants Presscart internal writers to write the article, asks for writing support, or asks what add-ons are available. Also explain the no-writer option: the user can self-submit their own story for $0 add-on cost, but they must write it themselves according to Presscart editorial guidelines and the selected publisher/publication requirements. Prices are returned as prices[].price in the listed currency, with prices[].display_price formatted for display. These are Presscart currency amounts, not Stripe unit_amount cent values; do not divide by 100 or round as cents.',
       inputSchema: listAddOnsInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_add_ons,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -440,6 +431,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       description:
         'List country values that currently have visible buyer marketplace product listings. Use this before list_product_listings when the user wants to filter product listings by location or asks what countries are available.',
       inputSchema: listCountriesInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_countries,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -456,6 +448,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       description:
         'List state or region values that currently have visible buyer marketplace product listings. Pass country when the user has selected one, then use the returned state values as filters for list_product_listings.',
       inputSchema: listStatesInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_states,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -473,6 +466,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       description:
         'List city values that currently have visible buyer marketplace product listings. Pass country and state when known, then use the returned city values as filters for list_product_listings.',
       inputSchema: listCitiesInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_cities,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -490,6 +484,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       description:
         'Fetch one buyer marketplace product listing by UUID. Use this for shortlisted listings from list_product_listings, especially before final recommendations or purchase/order actions. Do not call this for every search result. Price fields are returned as prices[].price in the listed currency, with prices[].display_price formatted for display. These are Presscart currency amounts, not Stripe unit_amount cent values; do not divide by 100 or round as cents. Use default_price, or the prices[] item with is_default_price=true, unless the user explicitly asks for a specific tier such as basic.',
       inputSchema: getProductListingInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_product_listing,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -509,6 +504,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       description:
         'List publisher-owned products under one outlet. Use list_outlets or get_outlet first to choose the outlet_id. This is for managing products owned by the selected publisher team, not buyer marketplace discovery.',
       inputSchema: listProductsInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_products,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -530,6 +526,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       description:
         'Fetch one publisher-owned product by UUID. Use this before update_product when you need to inspect existing fields, example_links, or submission_requirements before making targeted partial updates. Price fields are returned as prices[].price in the listed currency, with prices[].display_price formatted for display. These are Presscart currency amounts, not Stripe unit_amount cent values; do not divide by 100 or round as cents.',
       inputSchema: getProductInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_product,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -548,6 +545,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       description:
         'Create a publisher-owned product under the selected team. Use list_product_types for type_id and list_outlet_channels for outlet_channel_ids before calling this tool. Provide internal_cost as the publisher Your Cost in USD dollars only; the API automatically calculates marketplace Price and Pro Price. Do not send prices[], unit_amount, or Stripe-style cent amounts. Set active=false unless the user explicitly wants the product active. Ask the publisher for the turnaround and send both min_delivery_days and max_delivery_days; without them the listing shows no delivery time.',
       inputSchema: createProductInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.create_product,
       annotations: additiveWriteTool,
     },
     async (input, extra) => {
@@ -571,6 +569,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       description:
         'Partially update a publisher-owned product (PATCH). Send only the fields you want to change; omitted fields remain unchanged. Pass null to clear nullable fields such as description, requirements, submission_requirements, or delivery days. When setting a numeric turnaround bound, provide both min_delivery_days and max_delivery_days together (or pass null for an open bound) so the saved delivery range cannot become inverted. Provide internal_cost as the publisher Your Cost in USD dollars only (non-negative number; cannot be null); the API automatically calculates marketplace Price and Pro Price. Do not send prices[], unit_amount, or Stripe-style cent amounts. Call get_product first when replacing example_links or submission_requirements so existing items you want to keep are preserved.',
       inputSchema: updateProductInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.update_product,
       annotations: updateTool,
     },
     async (input, extra) => {
@@ -619,6 +618,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       description:
         'Switch a publisher-owned product on (active=true) or off (active=false) without sending the full product payload. A product only goes active when it is linked to at least one outlet and every linked outlet is ACTIVE; otherwise the API keeps it inactive. Report the returned active value. If it is false after asking for true, check the product: with no linked outlet, the publisher needs to link one; otherwise a linked outlet still needs approval.',
       inputSchema: setProductActiveInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.set_product_active,
       annotations: updateTool,
     },
     async (input, extra) => {

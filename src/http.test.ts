@@ -163,6 +163,60 @@ test('the entrypoint rejects whitespace/comma-only MCP_ALLOWED_ORIGINS instead o
   }
 });
 
+test('the entrypoint rejects invalid MCP_TRUST_PROXY values at startup', { timeout: STARTUP_TIMEOUT_MS + STOP_TIMEOUT_MS }, async () => {
+  const port = await findFreePort();
+  const entrypoint = spawnEntrypoint(port, {
+    MCP_TRUST_PROXY: 'true',
+  });
+  try {
+    const { code, output } = await waitForExit(entrypoint);
+    assert.notEqual(code, 0, output);
+    assert.doesNotMatch(output, /listening on/);
+    assert.match(output, /MCP_TRUST_PROXY/);
+  } finally {
+    await stopChild(entrypoint);
+  }
+});
+
+test('the entrypoint serves both server-card paths and rejects encoded, double-slash, and dot-segment directory aliases', REQUEST_TEST, async () => {
+  const mcpCard = await fetch(`${base}/mcp/server-card`);
+  assert.equal(mcpCard.status, 200);
+  const wellKnownCard = await fetch(`${base}/.well-known/mcp/server-card.json`);
+  assert.equal(wellKnownCard.status, 200);
+  assert.equal(await mcpCard.text(), await wellKnownCard.text());
+
+  for (const rawPath of [
+    '/mcp/open%61i',
+    '//mcp/openai',
+    '/mcp//openai',
+    '/mcp/./openai',
+    '/mcp/x/../openai',
+  ]) {
+    const status = await requestRawPath(base, rawPath);
+    assert.equal(status, 404, rawPath);
+  }
+});
+
+function requestRawPath(targetBase: string, rawPath: string) {
+  const parsed = new URL(targetBase);
+  return new Promise<number>((resolve, reject) => {
+    const req = request(
+      {
+        hostname: parsed.hostname,
+        port: Number(parsed.port),
+        path: rawPath,
+        method: 'GET',
+      },
+      res => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode ?? 0));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 function requestHealthWithHost(host: string, targetBase = base) {
   return new Promise<number>((resolve, reject) => {
     const req = request(`${targetBase}/health`, { headers: { host } }, res => {

@@ -148,7 +148,7 @@ test('submit_outlet_authorization only accepts PDF, DOC, or DOCX documents', asy
   });
 
   assert.equal(result.isError, true);
-  assert.match(readTextContent(result), /Input validation error[\s\S]*image\/png/);
+  assert.match(readTextContent(result), /Input validation error[\s\S]*document\.mime_type[\s\S]*application\/pdf/);
   assert.equal(calls.length, 0);
 });
 
@@ -708,10 +708,14 @@ test('create_outlet_channel and update_outlet_channel accept OTHER channel_type 
 });
 
 test('list_outlet_channels reads outlet channels from the publisher route', async () => {
-  const { result, calls } = await callTool('list_outlet_channels', {
-    team_slug: TEAM_SLUG,
-    outlet_id: OUTLET_ID,
-  });
+  const { result, calls } = await callTool(
+    'list_outlet_channels',
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+    },
+    () => jsonResponse([])
+  );
 
   assert.notEqual(result.isError, true);
   assert.equal(calls.length, 1);

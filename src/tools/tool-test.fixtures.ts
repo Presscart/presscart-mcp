@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import {
@@ -18,9 +18,10 @@ export type ToolResult = {
   structuredContent?: Record<string, unknown>;
 };
 
-export type ToolInputSchema = z.ZodRawShape | z.ZodTypeAny;
+export type ToolInputSchema = z.ZodRawShape | z.ZodType;
+export type ToolObjectInputSchema = z.ZodObject<Record<string, z.ZodType>>;
 
-export type ToolConfig<TSchema extends ToolInputSchema = ToolInputSchema> = {
+export type ToolConfig<TSchema extends ToolInputSchema = ToolObjectInputSchema> = {
   title?: string;
   description: string;
   annotations: {
@@ -29,24 +30,25 @@ export type ToolConfig<TSchema extends ToolInputSchema = ToolInputSchema> = {
     idempotentHint?: boolean;
   };
   inputSchema: TSchema;
+  outputSchema?: z.ZodType;
 };
 
-export type RegisteredTool<TSchema extends ToolInputSchema = ToolInputSchema> = {
+export type RegisteredTool<TSchema extends ToolInputSchema = ToolObjectInputSchema> = {
   config: ToolConfig<TSchema>;
   handler: (input: Record<string, unknown>, extra: unknown) => Promise<ToolResult>;
 };
 
 export type ToolRegistrar = (server: McpServer, options: ServerOptions) => void;
 
-function isZodSchema(schema: ToolInputSchema): schema is z.ZodTypeAny {
+function isZodSchema(schema: ToolInputSchema): schema is z.ZodType {
   return 'safeParse' in schema && typeof schema.safeParse === 'function';
 }
 
-export function toInputSchema(schema: ToolInputSchema): z.ZodTypeAny {
+export function toInputSchema(schema: ToolInputSchema): z.ZodType {
   return isZodSchema(schema) ? schema : z.object(schema);
 }
 
-export function createToolHarness<TSchema extends ToolInputSchema = z.ZodRawShape>(
+export function createToolHarness<TSchema extends ToolInputSchema = ToolObjectInputSchema>(
   register: ToolRegistrar,
   options: ServerOptions = {}
 ): Map<string, RegisteredTool<TSchema>> {
@@ -68,7 +70,7 @@ export function createToolHarness<TSchema extends ToolInputSchema = z.ZodRawShap
   return tools;
 }
 
-export function getRegisteredTool<TSchema extends ToolInputSchema = z.ZodRawShape>(
+export function getRegisteredTool<TSchema extends ToolInputSchema = ToolObjectInputSchema>(
   register: ToolRegistrar,
   name: string,
   options: ServerOptions = {}

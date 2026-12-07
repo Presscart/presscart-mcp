@@ -1,4 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import {
@@ -12,7 +12,8 @@ import { jsonResult } from '../utils/tool-result.js';
 import { toTeamDetailsResponse } from '../utils/team-details.js';
 import { teamBySlugRoute, teamRoute } from '../utils/team-routes.js';
 import { readOnlyTool, updateTool } from './metadata.js';
-import { paginationSchema, sortSchema, teamSlugSchema } from './schemas.js';
+import { CANONICAL_TOOL_OUTPUT_SCHEMAS } from './output-schemas.js';
+import { paginationSchema, sortSchema, teamSlugSchema, uuidSchema } from './schemas.js';
 
 const profileListFieldSchema = z.array(z.string().trim().min(1));
 
@@ -23,11 +24,12 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
       title: 'List Teams',
       description:
         'List Presscart teams available to the authenticated account. Use this first when a team_id or team_slug is needed and the user has not provided one; call list_profiles with the selected team_id when a profile_id is needed. For marketplace recommendation tasks, this is usually enough to choose the workspace/profile context; do not call order tools unless the user asks about existing orders, purchases, or checkout state.',
-      inputSchema: {
+      inputSchema: z.object({
         ...paginationSchema,
         ...sortSchema,
         include_archived: z.boolean().optional(),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_teams,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -49,9 +51,10 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Get Team',
       description: 'Fetch a team workspace by slug. Use list_teams first if the team slug is unknown.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_team,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -68,12 +71,13 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
       title: 'List Profiles',
       description:
         'List profiles for a Presscart team. If team_id is unknown, call list_teams first and use one of the returned team IDs. Use this to choose a real profile when list_teams is ambiguous; do not call campaigns or orders solely to recommend marketplace publications.',
-      inputSchema: {
-        team_id: z.string().uuid().optional(),
+      inputSchema: z.object({
+        team_id: uuidSchema.optional(),
         ...paginationSchema,
         ...sortSchema,
         include_archived: z.boolean().optional(),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_profiles,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -97,10 +101,11 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
       title: 'Get Profile',
       description:
         'Fetch full details for one profile in a team workspace, including overview, products and services, social links, differentiators, industries, audience tags, previous press links, and founded year. Call list_teams and list_profiles first if team_slug or profile_id is unknown.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        profile_id: z.string().uuid(),
-      },
+        profile_id: uuidSchema,
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_profile,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
@@ -117,9 +122,9 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
       title: 'Update Profile',
       description:
         'Update editable profile details in a Presscart team workspace. Use only when the user explicitly asks to change profile information; send only the fields the user asked to update. Use list_teams and list_profiles first if team_slug or profile_id is unknown.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        profile_id: z.string().uuid(),
+        profile_id: uuidSchema,
         name: z.string().trim().min(1).optional(),
         website_url: z.string().trim().min(1).optional(),
         overview: z.string().trim().min(1).optional(),
@@ -140,7 +145,8 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
           .describe(
             'Four-digit founding year between 1800 and the current year, or null to clear it.'
           ),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.update_profile,
       annotations: updateTool,
     },
     async (input, extra) => {

@@ -1,8 +1,14 @@
-import { isIP } from 'node:net';
-
-import express, { type NextFunction, type Request, type Response, type Router } from 'express';
 import { z } from 'zod';
 
+import {
+  OAUTH_AUTHORIZE_PATH,
+  OAUTH_REGISTER_PATH,
+  OAUTH_TOKEN_PATH,
+  extractRawPathname,
+  extractRawRequestTarget,
+  matchOAuthDiscoveryRoute,
+} from './http-path.js';
+import { isLoopbackIpAddress } from './node-proxy.js';
 import {
   OAuthProtocolError,
   createAuthorizationServerMetadata,
@@ -15,7 +21,27 @@ import {
   translateTokenResponse,
   validateUpstreamIssuer,
 } from './oauth-protocol.js';
+import { decodeStrictBase64, encodeBase64, utf8ByteLength } from './utils/base64.js';
 import { pruneExpiredEntries, setBoundedTtlEntry } from './utils/bounded-cache.js';
+import { HttpBodyError, decodeStrictUtf8, readBoundedBytes } from './utils/http-body.js';
+import { isLoopbackHostname } from './utils/network.js';
+
+export { isLoopbackIpAddress };
+
+export type OAuthRateLimiterEndpoint = 'authorize' | 'register' | 'token';
+
+export type OAuthRateLimitResult = {
+  success: boolean;
+  retryAfterSeconds: number;
+};
+
+export type OAuthRateLimiter = {
+  limit(
+    endpoint: OAuthRateLimiterEndpoint,
+    key: string,
+    request?: Request,
+  ): Promise<OAuthRateLimitResult>;
+};
 
 export type OAuthRouterOptions = {
   // Ordered list: the canonical /mcp resource first, then each enabled directory resource.
@@ -26,22 +52,48 @@ export type OAuthRouterOptions = {
   upstreamTimeoutMs: number;
   fetchImpl?: typeof globalThis.fetch;
   now?: () => number;
+  rateLimiter?: OAuthRateLimiter;
+  resolveClientIp?: (request: Request) => string | undefined;
+  isSecureRequest?: (request: Request) => boolean;
+};
+
+export type OAuthRouter = {
+  handle: (request: Request, rawIncomingTarget?: string) => Promise<Response | undefined>;
 };
 
 const REQUEST_URL_LIMIT = 8 * 1024;
-const FORM_BODY_LIMIT = '16kb';
-const JSON_BODY_LIMIT = '32kb';
+const FORM_BODY_LIMIT_BYTES = 16 * 1024;
+const JSON_BODY_LIMIT_BYTES = 32 * 1024;
 const UPSTREAM_RESPONSE_LIMIT = 64 * 1024;
 const MAX_RATE_LIMIT_ENTRIES = 10_000;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const METADATA_CACHE_CONTROL = 'public, max-age=300';
-const PROTECTED_RESOURCE_METADATA_PATH = '/.well-known/oauth-protected-resource';
 const CANONICAL_METADATA_SUFFIXES = new Set(['', '/mcp']);
 const RATE_LIMITS = {
   authorize: { max: 60, windowMs: 60_000 },
   register: { max: 20, windowMs: 60_000 },
   token: { max: 120, windowMs: 60_000 },
 } as const;
+
+const DISCOVERY_CORS_HEADERS: ReadonlyArray<readonly [string, string]> = [
+  ['Access-Control-Allow-Origin', '*'],
+  ['Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS'],
+  ['Access-Control-Allow-Headers', 'content-type, accept'],
+  ['Cache-Control', METADATA_CACHE_CONTROL],
+];
+
+const TRANSLATOR_CORS_RESPONSE_HEADERS: ReadonlyArray<readonly [string, string]> = [
+  ['Access-Control-Allow-Origin', '*'],
+  ['Access-Control-Expose-Headers', 'WWW-Authenticate, Retry-After'],
+];
+
+const TRANSLATOR_CORS_PREFLIGHT_HEADERS: ReadonlyArray<readonly [string, string]> = [
+  ['Access-Control-Allow-Origin', '*'],
+  ['Access-Control-Allow-Methods', 'POST, OPTIONS'],
+  ['Access-Control-Allow-Headers', 'authorization, content-type'],
+  ['Access-Control-Expose-Headers', 'WWW-Authenticate, Retry-After'],
+  ['Access-Control-Max-Age', '86400'],
+];
 
 const authorizationParameters = new Set([
   'response_type',
@@ -65,18 +117,18 @@ const optionalClientFields = {
   resource: textField.optional(),
   scope: z.string().optional(),
 } as const;
-const authorizationCodeTokenRequestSchema = z.object({
+const authorizationCodeTokenRequestSchema = z.strictObject({
   grant_type: z.literal('authorization_code'),
   code: textField,
   code_verifier: z.string().regex(/^[A-Za-z0-9._~-]{43,128}$/),
   redirect_uri: textField,
   ...optionalClientFields,
-}).strict();
-const refreshTokenRequestSchema = z.object({
+});
+const refreshTokenRequestSchema = z.strictObject({
   grant_type: z.literal('refresh_token'),
   refresh_token: textField,
   ...optionalClientFields,
-}).strict();
+});
 const tokenRequestSchema = z.discriminatedUnion('grant_type', [
   authorizationCodeTokenRequestSchema,
   refreshTokenRequestSchema,
@@ -86,18 +138,18 @@ const upstreamOAuthErrorSchema = z.object({
   error: z.string().min(1).max(128).regex(/^[A-Za-z0-9._~-]+$/),
   error_description: z.string().max(2_048).optional(),
   error_uri: upstreamErrorUriSchema.optional(),
-}).passthrough();
+}).loose();
 const supabaseDcrValidationErrorSchema = z.object({
   code: z.literal(400),
   error_code: z.literal('validation_failed'),
   msg: z.string().min(1).max(2_048),
-}).passthrough();
+}).loose();
 // Supabase Auth's native error body; the refresh path returns it instead of an OAuth error.
 const supabaseAuthErrorSchema = z.object({
   code: z.number().int(),
   error_code: z.string().min(1),
   msg: z.string(),
-}).passthrough();
+}).loose();
 // Supabase runs the access-token hook inside the refresh transaction, so a hook
 // timeout or a concurrent-refresh conflict leaves the refresh token unconsumed:
 // these are retryable, not a dead grant.
@@ -138,14 +190,81 @@ class UpstreamOAuthError extends Error {
   }
 }
 
-export function createOAuthRouter(options: OAuthRouterOptions): Router {
-  const router = express.Router();
-  // Directory documents are exact-path: Express's default case-insensitive,
-  // non-strict matching would serve undeclared variants. Canonical routes keep it.
-  const directoryRouter = express.Router({ caseSensitive: true, strict: true });
-  router.use(directoryRouter);
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+class RequestBodyError extends Error {
+  constructor(readonly status: 400 | 413) {
+    super('request body is invalid');
+    this.name = 'RequestBodyError';
+  }
+}
+
+export function createInMemoryOAuthRateLimiter(
+  now: () => number = Date.now,
+): OAuthRateLimiter {
+  const buckets: Record<
+    OAuthRateLimiterEndpoint,
+    { entries: Map<string, { count: number; resetAt: number }>; checks: number }
+  > = {
+    authorize: { entries: new Map(), checks: 0 },
+    register: { entries: new Map(), checks: 0 },
+    token: { entries: new Map(), checks: 0 },
+  };
+
+  return {
+    async limit(endpoint: OAuthRateLimiterEndpoint, key: string): Promise<OAuthRateLimitResult> {
+      const bucket = buckets[endpoint];
+      const config = RATE_LIMITS[endpoint];
+      const currentTime = now();
+      const isExpired = (candidate: { resetAt: number }) => candidate.resetAt <= currentTime;
+
+      bucket.checks += 1;
+      if (bucket.checks % 100 === 0) {
+        pruneExpiredEntries(bucket.entries, isExpired);
+      }
+
+      const entry = bucket.entries.get(key);
+      if (entry === undefined || isExpired(entry)) {
+        setBoundedTtlEntry(
+          bucket.entries,
+          key,
+          { count: 1, resetAt: currentTime + config.windowMs },
+          MAX_RATE_LIMIT_ENTRIES,
+          isExpired,
+        );
+        return { success: true, retryAfterSeconds: 0 };
+      }
+
+      if (entry.count >= config.max) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((entry.resetAt - currentTime) / 1_000));
+        return { success: false, retryAfterSeconds };
+      }
+
+      entry.count += 1;
+      return { success: true, retryAfterSeconds: 0 };
+    },
+  };
+}
+
+export function isHttpsOrLoopbackUrl(requestUrl: string): boolean {
+  try {
+    const parsed = new URL(requestUrl);
+    if (parsed.protocol === 'https:') return true;
+    return parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
+  const customFetch = options.fetchImpl;
+  const fetchImpl: typeof globalThis.fetch =
+    customFetch === undefined
+      ? (input, init) => globalThis.fetch(input, init)
+      : (input, init) => customFetch(input, init);
   const now = options.now ?? Date.now;
+  const rateLimiter = options.rateLimiter ?? createInMemoryOAuthRateLimiter(now);
+  const resolveClientIp = options.resolveClientIp ?? defaultResolveClientIp;
+  const isSecureRequest = options.isSecureRequest ?? defaultIsSecureRequest;
+
   const canonicalResource = new URL(options.resources[0].href);
   const directoryResources = options.resources.slice(1).map(resource => new URL(resource.href));
   const acceptedResources = [canonicalResource, ...directoryResources];
@@ -161,113 +280,255 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
   const metadataAuthorizationServer = options.translatorEnabled
     ? authorizationServer
     : upstreamIssuer;
-  const sendProtectedResourceMetadataFor = (resource: URL) => {
-    const metadata = createProtectedResourceMetadata({
-      resource,
+
+  const canonicalProtectedResourceBody = JSON.stringify(
+    createProtectedResourceMetadata({
+      resource: canonicalResource,
       authorizationServer: metadataAuthorizationServer,
       translatorEnabled: options.translatorEnabled,
-    });
-    return (_req: Request, res: Response) => {
-      res.setHeader('Cache-Control', METADATA_CACHE_CONTROL);
-      res.json(metadata);
-    };
-  };
+    }),
+  );
 
-  const sendCanonicalMetadata = sendProtectedResourceMetadataFor(canonicalResource);
-  for (const suffix of CANONICAL_METADATA_SUFFIXES) {
-    router.get(
-      `${PROTECTED_RESOURCE_METADATA_PATH}${suffix}`,
-      enforceSecureTransport,
-      enforceRequestUrlLimit,
-      sendCanonicalMetadata,
-    );
-  }
-  // RFC 9728 §3.3: each directory resource has its own path-inserted metadata
-  // document whose `resource` exactly matches the URL the client connected to.
+  // RFC 9728 §3.3: each directory resource has its own exact-path metadata document
+  // whose `resource` exactly matches the URL the client connected to.
+  const directoryProtectedResourceBodies = new Map<string, string>();
   directoryResources.forEach((resource, index) => {
-    directoryRouter.get(
-      `${PROTECTED_RESOURCE_METADATA_PATH}${directoryMetadataSuffixes[index]}`,
-      enforceSecureTransport,
-      enforceRequestUrlLimit,
-      sendProtectedResourceMetadataFor(resource),
-    );
-  });
-
-  if (!options.translatorEnabled) return router;
-
-  const authorizationServerMetadata = createAuthorizationServerMetadata(authorizationServer);
-  const sendAuthorizationServerMetadata = (_req: Request, res: Response) => {
-    res.setHeader('Cache-Control', METADATA_CACHE_CONTROL);
-    res.json(authorizationServerMetadata);
-  };
-  // RFC 8414 path-inserted and OIDC discovery aliases: strict clients (ChatGPT)
-  // resolve metadata from the resource path and do not fall back to the root.
-  // All aliases deliberately serve the one canonical document: the issuer stays
-  // the AS origin (a per-path issuer would fork the AS identity), and the OIDC
-  // paths carry OAuth-only metadata — this facade issues no ID tokens.
-  for (const metadataPath of [
-    '/.well-known/oauth-authorization-server',
-    '/.well-known/oauth-authorization-server/mcp',
-    '/.well-known/openid-configuration',
-    '/.well-known/openid-configuration/mcp',
-  ]) {
-    router.get(metadataPath, enforceSecureTransport, enforceRequestUrlLimit, sendAuthorizationServerMetadata);
-  }
-  for (const suffix of directoryMetadataSuffixes) {
-    for (const prefix of ['/.well-known/oauth-authorization-server', '/.well-known/openid-configuration']) {
-      directoryRouter.get(
-        `${prefix}${suffix}`,
-        enforceSecureTransport,
-        enforceRequestUrlLimit,
-        sendAuthorizationServerMetadata,
+    const suffix = directoryMetadataSuffixes[index];
+    if (suffix !== undefined) {
+      directoryProtectedResourceBodies.set(
+        suffix,
+        JSON.stringify(
+          createProtectedResourceMetadata({
+            resource,
+            authorizationServer: metadataAuthorizationServer,
+            translatorEnabled: options.translatorEnabled,
+          }),
+        ),
       );
     }
+  });
+
+  const authorizationServerMetadataBody = options.translatorEnabled
+    ? JSON.stringify(createAuthorizationServerMetadata(authorizationServer))
+    : undefined;
+
+  function matchDiscoveryDocument(rawPathname: string): string | undefined {
+    const match = matchOAuthDiscoveryRoute(rawPathname, {
+      directorySuffixes: directoryMetadataSuffixes,
+      translatorEnabled: options.translatorEnabled,
+    });
+    if (match === undefined) {
+      return undefined;
+    }
+
+    if (match.kind === 'oauth-protected-resource') {
+      return match.suffix === undefined
+        ? canonicalProtectedResourceBody
+        : directoryProtectedResourceBodies.get(match.suffix);
+    }
+
+    return authorizationServerMetadataBody;
   }
 
-  const authorizeRateLimit = createRateLimiter('authorize', RATE_LIMITS.authorize, now);
-  const registerRateLimit = createRateLimiter('register', RATE_LIMITS.register, now);
-  const tokenRateLimit = createRateLimiter('token', RATE_LIMITS.token, now);
-  const jsonParser = express.json({
-    limit: JSON_BODY_LIMIT,
-    strict: true,
-    type: 'application/json',
-  });
-  const formParser = express.urlencoded({
-    extended: false,
-    limit: FORM_BODY_LIMIT,
-    type: 'application/x-www-form-urlencoded',
-  });
+  async function enforceRateLimit(
+    endpoint: OAuthRateLimiterEndpoint,
+    request: Request,
+    extraHeaders?: ReadonlyArray<readonly [string, string]>,
+  ): Promise<Response | undefined> {
+    const resolvedIp = resolveClientIp(request)?.trim();
+    const key = resolvedIp && resolvedIp.length > 0 ? resolvedIp : 'unknown';
 
-  router.get('/oauth/authorize', enforceSecureTransport, enforceRequestUrlLimit, authorizeRateLimit, (req, res) => {
+    let result: OAuthRateLimitResult;
     try {
-      const request = parseAuthorizationRequest(req, acceptedResources);
-      const location = new URL(upstreamAuthorize.href);
-      location.searchParams.set('response_type', request.responseType);
-      location.searchParams.set('client_id', request.clientId);
-      location.searchParams.set('redirect_uri', request.redirectUri);
-      location.searchParams.set('code_challenge', request.codeChallenge);
-      location.searchParams.set('code_challenge_method', request.codeChallengeMethod);
-      location.searchParams.set('scope', request.scope);
-      if (request.state !== undefined) location.searchParams.set('state', request.state);
-      if (request.resource !== undefined) location.searchParams.set('resource', request.resource);
-      if (request.prompt !== undefined) location.searchParams.set('prompt', request.prompt);
-
-      res.setHeader('Cache-Control', 'no-store');
-      res.redirect(302, location.href);
+      result = await rateLimiter.limit(endpoint, key, request);
     } catch (error) {
-      handleRouteError(res, error);
+      logOAuthEvent('error', 'OAuth rate limiter failed.', {
+        endpoint,
+        statusCode: 503,
+        reason: readSafeErrorName(error),
+      });
+      return createOAuthErrorResponse(
+        'temporarily_unavailable',
+        'rate limiter unavailable',
+        503,
+        { extraHeaders },
+      );
     }
-  });
 
-  router.post(
-    '/oauth/register',
-    enforceSecureTransport,
-    enforceRequestUrlLimit,
-    registerRateLimit,
-    jsonParser,
-    async (req, res) => {
+    if (!result.success) {
+      const retryAfterSeconds = Math.max(1, Math.ceil(result.retryAfterSeconds));
+      logOAuthEvent('warn', 'OAuth rate limit exceeded.', {
+        endpoint,
+        statusCode: 429,
+        retryAfterSeconds,
+      });
+      return createOAuthErrorResponse(
+        'temporarily_unavailable',
+        'request rate limit exceeded',
+        429,
+        {
+          retryAfterSeconds,
+          extraHeaders,
+        },
+      );
+    }
+
+    return undefined;
+  }
+
+  type TranslatorPostGuardResult =
+    | { kind: 'proceed' }
+    | { kind: 'response'; response: Response }
+    | { kind: 'unmatched' };
+
+  async function guardTranslatorPostEndpoint(
+    endpoint: 'register' | 'token',
+    method: string,
+    request: Request,
+    rawTarget: string,
+  ): Promise<TranslatorPostGuardResult> {
+    if (method === 'OPTIONS') {
+      if (rawTarget.length > REQUEST_URL_LIMIT) {
+        return {
+          kind: 'response',
+          response: createOAuthErrorResponse('invalid_request', 'request URL is too long', 414, {
+            extraHeaders: TRANSLATOR_CORS_RESPONSE_HEADERS,
+          }),
+        };
+      }
+      return {
+        kind: 'response',
+        response: new Response(null, {
+          status: 204,
+          headers: buildHeaders(TRANSLATOR_CORS_PREFLIGHT_HEADERS),
+        }),
+      };
+    }
+
+    if (method !== 'POST') {
+      return { kind: 'unmatched' };
+    }
+
+    if (!isSecureRequest(request)) {
+      return {
+        kind: 'response',
+        response: createOAuthErrorResponse('invalid_request', 'HTTPS is required', 400, {
+          extraHeaders: TRANSLATOR_CORS_RESPONSE_HEADERS,
+        }),
+      };
+    }
+
+    if (rawTarget.length > REQUEST_URL_LIMIT) {
+      return {
+        kind: 'response',
+        response: createOAuthErrorResponse('invalid_request', 'request URL is too long', 414, {
+          extraHeaders: TRANSLATOR_CORS_RESPONSE_HEADERS,
+        }),
+      };
+    }
+
+    const limited = await enforceRateLimit(endpoint, request, TRANSLATOR_CORS_RESPONSE_HEADERS);
+    if (limited !== undefined) {
+      return { kind: 'response', response: limited };
+    }
+
+    return { kind: 'proceed' };
+  }
+
+  async function handle(
+    request: Request,
+    rawIncomingTarget?: string,
+  ): Promise<Response | undefined> {
+    const rawPathname =
+      rawIncomingTarget !== undefined
+        ? extractRawPathname(rawIncomingTarget)
+        : extractRawPathname(request.url);
+    const rawTarget = extractRawRequestTarget(request.url, rawIncomingTarget);
+    const method = request.method.toUpperCase();
+
+    const discoveryBody = matchDiscoveryDocument(rawPathname);
+    if (discoveryBody !== undefined) {
+      if (method === 'OPTIONS') {
+        if (rawTarget.length > REQUEST_URL_LIMIT) {
+          return createOAuthErrorResponse('invalid_request', 'request URL is too long', 414);
+        }
+        return new Response(null, {
+          status: 204,
+          headers: buildHeaders(DISCOVERY_CORS_HEADERS),
+        });
+      }
+
+      if (method !== 'GET' && method !== 'HEAD') {
+        return undefined;
+      }
+
+      if (!isSecureRequest(request)) {
+        return createOAuthErrorResponse('invalid_request', 'HTTPS is required', 400);
+      }
+
+      if (rawTarget.length > REQUEST_URL_LIMIT) {
+        return createOAuthErrorResponse('invalid_request', 'request URL is too long', 414);
+      }
+
+      const headers = buildHeaders(DISCOVERY_CORS_HEADERS);
+      headers.set('Content-Type', 'application/json; charset=utf-8');
+      headers.set('Content-Length', String(utf8ByteLength(discoveryBody)));
+      return new Response(method === 'HEAD' ? null : discoveryBody, { status: 200, headers });
+    }
+
+    if (!options.translatorEnabled) {
+      return undefined;
+    }
+
+    if (rawPathname === OAUTH_AUTHORIZE_PATH) {
+      if (method !== 'GET') return undefined;
+
+      if (!isSecureRequest(request)) {
+        return createOAuthErrorResponse('invalid_request', 'HTTPS is required', 400);
+      }
+      if (rawTarget.length > REQUEST_URL_LIMIT) {
+        return createOAuthErrorResponse('invalid_request', 'request URL is too long', 414);
+      }
+      const limited = await enforceRateLimit('authorize', request);
+      if (limited !== undefined) return limited;
+
       try {
-        const registration = translateRegistrationRequest(req.body as unknown);
+        const authRequest = parseAuthorizationRequest(request, acceptedResources);
+        const location = new URL(upstreamAuthorize.href);
+        location.searchParams.set('response_type', authRequest.responseType);
+        location.searchParams.set('client_id', authRequest.clientId);
+        location.searchParams.set('redirect_uri', authRequest.redirectUri);
+        location.searchParams.set('code_challenge', authRequest.codeChallenge);
+        location.searchParams.set('code_challenge_method', authRequest.codeChallengeMethod);
+        location.searchParams.set('scope', authRequest.scope);
+        if (authRequest.state !== undefined) location.searchParams.set('state', authRequest.state);
+        if (authRequest.resource !== undefined) {
+          location.searchParams.set('resource', authRequest.resource);
+        }
+        if (authRequest.prompt !== undefined) {
+          location.searchParams.set('prompt', authRequest.prompt);
+        }
+
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: location.href,
+            'Cache-Control': 'no-store',
+          },
+        });
+      } catch (error) {
+        return handleRouteError(error);
+      }
+    }
+
+    if (rawPathname === OAUTH_REGISTER_PATH) {
+      const guard = await guardTranslatorPostEndpoint('register', method, request, rawTarget);
+      if (guard.kind === 'unmatched') return undefined;
+      if (guard.kind === 'response') return guard.response;
+
+      try {
+        const rawBody = await readRegisterJsonBody(request);
+        const registration = translateRegistrationRequest(rawBody);
         const upstream = await fetchUpstreamJson({
           fetchImpl,
           url: upstreamRegister,
@@ -279,33 +540,37 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
             body: JSON.stringify(registration.upstream),
           },
         });
-        const response = translateWithLog('/oauth/register', () => translateRegistrationResponse({
-          request: registration.facade,
-          upstream: upstream.body,
-        }));
-        sendOAuthSuccess(res, upstream.status, response);
+        const response = translateWithLog('/oauth/register', () =>
+          translateRegistrationResponse({
+            request: registration.facade,
+            upstream: upstream.body,
+          }),
+        );
+        return createOAuthSuccessResponse(
+          upstream.status,
+          response,
+          TRANSLATOR_CORS_RESPONSE_HEADERS,
+        );
       } catch (error) {
-        handleRouteError(res, error);
+        return handleRouteError(error, false, TRANSLATOR_CORS_RESPONSE_HEADERS);
       }
-    },
-  );
+    }
 
-  router.post(
-    '/oauth/token',
-    enforceSecureTransport,
-    enforceRequestUrlLimit,
-    tokenRateLimit,
-    formParser,
-    async (req, res) => {
-      const basicClientAuthAttempted = isBasicClientAuthAttempt(req);
+    if (rawPathname === OAUTH_TOKEN_PATH) {
+      const guard = await guardTranslatorPostEndpoint('token', method, request, rawTarget);
+      if (guard.kind === 'unmatched') return undefined;
+      if (guard.kind === 'response') return guard.response;
+
+      const basicClientAuthAttempted = isBasicClientAuthAttempt(request);
       try {
-        const authorization = parseBasicAuthorization(req);
-        const tokenRequest = parseTokenRequest(req.body as unknown, authorization, acceptedResources);
+        const rawBody = await readTokenFormBody(request);
+        const authorization = parseBasicAuthorization(request);
+        const tokenRequest = parseTokenRequest(rawBody, authorization, acceptedResources);
         const upstreamBody = buildUpstreamTokenBody(tokenRequest);
         const headers = new Headers({
           'content-type': 'application/x-www-form-urlencoded',
         });
-        if (authorization !== undefined) headers.set('authorization', authorization);
+        if (authorization !== undefined) headers.set('authorization', authorization.header);
 
         const upstream = await fetchUpstreamJson({
           fetchImpl,
@@ -318,27 +583,116 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
             body: upstreamBody,
           },
         });
-        const response = translateWithLog('/oauth/token', () => translateTokenResponse({
-          grantType: tokenRequest.grant_type,
-          upstream: upstream.body,
-        }));
-        sendOAuthSuccess(res, upstream.status, response);
+        const response = translateWithLog('/oauth/token', () =>
+          translateTokenResponse({
+            grantType: tokenRequest.grant_type,
+            upstream: upstream.body,
+          }),
+        );
+        return createOAuthSuccessResponse(
+          upstream.status,
+          response,
+          TRANSLATOR_CORS_RESPONSE_HEADERS,
+        );
       } catch (error) {
-        handleRouteError(res, error, basicClientAuthAttempted);
+        return handleRouteError(
+          error,
+          basicClientAuthAttempted,
+          TRANSLATOR_CORS_RESPONSE_HEADERS,
+        );
       }
-    },
-  );
-
-  router.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    if (isBodyParserError(error)) {
-      const status = error.status === 413 ? 413 : 400;
-      sendOAuthError(res, 'invalid_request', 'request body is invalid', status);
-      return;
     }
-    handleRouteError(res, error);
-  });
 
-  return router;
+    return undefined;
+  }
+
+  return { handle };
+}
+
+function defaultResolveClientIp(request: Request): string | undefined {
+  const cfIp = request.headers.get('cf-connecting-ip')?.trim();
+  return cfIp && cfIp.length > 0 ? cfIp : undefined;
+}
+
+function defaultIsSecureRequest(request: Request): boolean {
+  return isHttpsOrLoopbackUrl(request.url);
+}
+
+function getMediaTypeEssence(contentType: string | null): string | undefined {
+  if (contentType === null) return undefined;
+  const semicolonIndex = contentType.indexOf(';');
+  const essence = (semicolonIndex === -1 ? contentType : contentType.slice(0, semicolonIndex))
+    .trim()
+    .toLowerCase();
+  return essence.length > 0 ? essence : undefined;
+}
+
+async function readLimitedRequestBytes(request: Request, maxBytes: number): Promise<Uint8Array> {
+  try {
+    return await readBoundedBytes(request, { maxBytes });
+  } catch (error) {
+    if (error instanceof HttpBodyError && error.code === 'too_large') {
+      throw new RequestBodyError(413);
+    }
+    throw new RequestBodyError(400);
+  }
+}
+
+async function readRegisterJsonBody(request: Request): Promise<unknown> {
+  if (getMediaTypeEssence(request.headers.get('content-type')) !== 'application/json') {
+    return undefined;
+  }
+
+  const bytes = await readLimitedRequestBytes(request, JSON_BODY_LIMIT_BYTES);
+  if (bytes.byteLength === 0) {
+    return {};
+  }
+
+  let parsed: unknown;
+  try {
+    const text = decodeStrictUtf8(bytes);
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    throw new RequestBodyError(400);
+  }
+
+  // Matches express.json({ strict: true }): reject JSON primitives (strings, numbers, booleans, null).
+  if (typeof parsed !== 'object' || parsed === null) {
+    throw new RequestBodyError(400);
+  }
+
+  return parsed;
+}
+
+async function readTokenFormBody(request: Request): Promise<unknown> {
+  if (
+    getMediaTypeEssence(request.headers.get('content-type')) !==
+    'application/x-www-form-urlencoded'
+  ) {
+    return undefined;
+  }
+
+  const bytes = await readLimitedRequestBytes(request, FORM_BODY_LIMIT_BYTES);
+  let text: string;
+  try {
+    text = decodeStrictUtf8(bytes);
+  } catch {
+    throw new RequestBodyError(400);
+  }
+
+  const params = new URLSearchParams(text);
+  const record: Record<string, string> = Object.create(null) as Record<string, string>;
+  for (const key of new Set(params.keys())) {
+    if (params.getAll(key).length > 1) {
+      throw invalidRequest('token request is invalid');
+    }
+    const value = params.get(key);
+    if (value !== null) {
+      record[key] = value;
+    }
+  }
+
+  return record;
 }
 
 function resolveDirectoryMetadataSuffixes(resources: readonly URL[]) {
@@ -353,8 +707,8 @@ function resolveDirectoryMetadataSuffixes(resources: readonly URL[]) {
   return suffixes;
 }
 
-function parseAuthorizationRequest(req: Request, resources: readonly URL[]) {
-  const searchParams = new URL(req.originalUrl, 'http://oauth-router.invalid').searchParams;
+function parseAuthorizationRequest(request: Request, resources: readonly URL[]) {
+  const searchParams = new URL(request.url).searchParams;
   for (const name of new Set(searchParams.keys())) {
     if (!authorizationParameters.has(name) || searchParams.getAll(name).length !== 1) {
       throw invalidRequest('authorization request is invalid');
@@ -419,30 +773,70 @@ function optionalParameter(searchParams: URLSearchParams, name: string) {
   return values[0];
 }
 
-function parseBasicAuthorization(req: Request) {
-  const authorization = req.get('authorization');
-  if (authorization === undefined) return undefined;
+type ParsedBasicAuthorization = {
+  header: string;
+  rawClientId: string;
+  decodedClientId: string | undefined;
+};
+
+function decodeFormUrlComponent(value: string): string | undefined {
+  try {
+    return decodeURIComponent(value.replace(/\+/g, ' '));
+  } catch {
+    return undefined;
+  }
+}
+
+function parseBasicAuthorization(request: Request): ParsedBasicAuthorization | undefined {
+  const authorization = request.headers.get('authorization');
+  if (authorization === null) return undefined;
   const match = /^Basic ([A-Za-z0-9+/]+={0,2})$/i.exec(authorization);
   const encoded = match?.[1];
   if (encoded === undefined || encoded.length % 4 === 1) {
     throw new FacadeOAuthError('invalid_client', 'client authentication is invalid', 401);
   }
 
-  const decoded = Buffer.from(encoded, 'base64');
-  const canonical = decoded.toString('base64').replace(/=+$/, '');
-  if (canonical !== encoded.replace(/=+$/, '') || decoded.indexOf(0x3a) <= 0) {
+  if (encoded.includes('=') && encoded.length % 4 !== 0) {
     throw new FacadeOAuthError('invalid_client', 'client authentication is invalid', 401);
   }
-  return `Basic ${encoded}`;
+
+  const unpadded = encoded.replace(/=+$/, '');
+  const padded = unpadded + '='.repeat((4 - (unpadded.length % 4)) % 4);
+
+  let decoded: Uint8Array;
+  try {
+    decoded = decodeStrictBase64(padded);
+  } catch {
+    throw new FacadeOAuthError('invalid_client', 'client authentication is invalid', 401);
+  }
+
+  const canonical = encodeBase64(decoded).replace(/=+$/, '');
+  const colonIndex = decoded.indexOf(0x3a);
+  if (canonical !== unpadded || colonIndex <= 0) {
+    throw new FacadeOAuthError('invalid_client', 'client authentication is invalid', 401);
+  }
+
+  let rawClientId: string;
+  try {
+    rawClientId = decodeStrictUtf8(decoded.subarray(0, colonIndex));
+  } catch {
+    throw new FacadeOAuthError('invalid_client', 'client authentication is invalid', 401);
+  }
+
+  return {
+    header: `Basic ${encoded}`,
+    rawClientId,
+    decodedClientId: decodeFormUrlComponent(rawClientId),
+  };
 }
 
-function isBasicClientAuthAttempt(req: Request) {
-  return /^Basic(?:\s|$)/i.test(req.get('authorization') ?? '');
+function isBasicClientAuthAttempt(request: Request): boolean {
+  return /^Basic(?:\s|$)/i.test(request.headers.get('authorization') ?? '');
 }
 
 function parseTokenRequest(
   body: unknown,
-  authorization: string | undefined,
+  authorization: ParsedBasicAuthorization | undefined,
   resources: readonly URL[],
 ): TokenRequest {
   const parsed = tokenRequestSchema.safeParse(body);
@@ -450,6 +844,14 @@ function parseTokenRequest(
 
   if (authorization !== undefined && parsed.data.client_secret !== undefined) {
     throw invalidRequest('multiple client authentication methods are not allowed');
+  }
+  if (
+    authorization !== undefined &&
+    parsed.data.client_id !== undefined &&
+    parsed.data.client_id !== authorization.rawClientId &&
+    parsed.data.client_id !== authorization.decodedClientId
+  ) {
+    throw invalidRequest('client_id does not match Authorization header');
   }
   if (authorization === undefined && parsed.data.client_id === undefined) {
     throw new FacadeOAuthError('invalid_client', 'client authentication is required', 401);
@@ -489,9 +891,10 @@ async function fetchUpstreamJson(args: {
   supabaseTokenGrantType?: TokenRequest['grant_type'];
   init: RequestInit;
 }) {
+  const { fetchImpl } = args;
   let response: globalThis.Response;
   try {
-    response = await args.fetchImpl(args.url, {
+    response = await fetchImpl(args.url, {
       ...args.init,
       redirect: 'manual',
       signal: AbortSignal.timeout(args.timeoutMs),
@@ -595,175 +998,135 @@ async function readLimitedJson(response: globalThis.Response): Promise<unknown> 
   if (contentType === null || !/^application\/(?:[A-Za-z0-9.+-]+\+)?json(?:\s*;|\s*$)/i.test(contentType)) {
     throw upstreamServerError();
   }
-  const contentLength = response.headers.get('content-length');
-  if (contentLength !== null) {
-    const parsedLength = Number(contentLength);
-    if (!Number.isSafeInteger(parsedLength) || parsedLength < 0 || parsedLength > UPSTREAM_RESPONSE_LIMIT) {
-      throw upstreamServerError();
-    }
-  }
   if (response.body === null) throw upstreamServerError();
 
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let length = 0;
   try {
-    while (true) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      length += chunk.value.byteLength;
-      if (length > UPSTREAM_RESPONSE_LIMIT) {
-        await reader.cancel();
-        throw upstreamServerError();
-      }
-      chunks.push(chunk.value);
-    }
-    const decoder = new TextDecoder('utf-8', { fatal: true });
-    const text = decoder.decode(Buffer.concat(chunks, length));
+    const bytes = await readBoundedBytes(response, {
+      maxBytes: UPSTREAM_RESPONSE_LIMIT,
+      strictContentLength: true,
+    });
+    const text = decodeStrictUtf8(bytes);
     return JSON.parse(text) as unknown;
   } catch (error) {
     if (error instanceof OAuthProtocolError || error instanceof FacadeOAuthError) throw error;
-    if (isAbortOrTimeoutError(error)) throw upstreamUnavailableError();
+    if (
+      error instanceof HttpBodyError &&
+      error.code === 'stream_error' &&
+      isAbortOrTimeoutError(error.cause)
+    ) {
+      throw upstreamUnavailableError();
+    }
     throw upstreamServerError();
-  } finally {
-    reader.releaseLock();
   }
 }
 
-function createRateLimiter(
-  endpoint: keyof typeof RATE_LIMITS,
-  limit: { max: number; windowMs: number },
-  now: () => number,
-) {
-  const entries = new Map<string, { count: number; resetAt: number }>();
-  let checks = 0;
-  return (req: Request, res: Response, next: NextFunction) => {
-    const currentTime = now();
-    const isExpired = (candidate: { resetAt: number }) => candidate.resetAt <= currentTime;
-    checks += 1;
-    if (checks % 100 === 0) {
-      pruneExpiredEntries(entries, isExpired);
-    }
-
-    const key = req.ip ?? req.socket.remoteAddress ?? 'unknown';
-    const entry = entries.get(key);
-    if (entry === undefined || isExpired(entry)) {
-      setBoundedTtlEntry(
-        entries,
-        key,
-        { count: 1, resetAt: currentTime + limit.windowMs },
-        MAX_RATE_LIMIT_ENTRIES,
-        isExpired,
-      );
-      next();
-      return;
-    }
-    if (entry.count >= limit.max) {
-      const retryAfterSeconds = Math.max(1, Math.ceil((entry.resetAt - currentTime) / 1_000));
-      logOAuthEvent('warn', 'OAuth rate limit exceeded.', {
-        endpoint,
-        statusCode: 429,
-        retryAfterSeconds,
-      });
-      res.setHeader('Retry-After', String(retryAfterSeconds));
-      sendOAuthError(res, 'temporarily_unavailable', 'request rate limit exceeded', 429);
-      return;
-    }
-    entry.count += 1;
-    next();
-  };
-}
-
-function enforceRequestUrlLimit(req: Request, res: Response, next: NextFunction) {
-  if (req.originalUrl.length > REQUEST_URL_LIMIT) {
-    sendOAuthError(res, 'invalid_request', 'request URL is too long', 414);
-    return;
+function buildHeaders(entries: ReadonlyArray<readonly [string, string]>): Headers {
+  const headers = new Headers();
+  for (const [name, value] of entries) {
+    headers.set(name, value);
   }
-  next();
+  return headers;
 }
 
-function enforceSecureTransport(req: Request, res: Response, next: NextFunction) {
-  if (req.secure || isLoopbackAddress(req.socket.remoteAddress)) {
-    next();
-    return;
+function createOAuthSuccessResponse(
+  status: number,
+  body: unknown,
+  extraHeaders?: ReadonlyArray<readonly [string, string]>,
+): Response {
+  const headers = new Headers({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    Pragma: 'no-cache',
+  });
+  if (extraHeaders !== undefined) {
+    for (const [name, value] of extraHeaders) {
+      headers.set(name, value);
+    }
   }
-  sendOAuthError(res, 'invalid_request', 'HTTPS is required', 400);
+  return new Response(JSON.stringify(body), { status, headers });
 }
 
-function isLoopbackAddress(address: string | undefined) {
-  if (address === undefined) return false;
-  const normalized = address.toLowerCase();
-  if (normalized === '::1') return true;
-  const ipv4 = normalized.startsWith('::ffff:') ? normalized.slice('::ffff:'.length) : normalized;
-  return isIP(ipv4) === 4 && ipv4.startsWith('127.');
-}
-
-function sendOAuthSuccess(res: Response, status: number, body: unknown) {
-  res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Pragma', 'no-cache');
-  res.status(status).json(body);
-}
-
-function sendOAuthError(
-  res: Response,
+function createOAuthErrorResponse(
   error: string,
   description: string | undefined,
   status: number,
-  errorUri?: string,
-  basicClientAuthChallenge = false,
-) {
+  options: {
+    errorUri?: string;
+    basicClientAuthChallenge?: boolean;
+    retryAfterSeconds?: number;
+    extraHeaders?: ReadonlyArray<readonly [string, string]>;
+  } = {},
+): Response {
   const payload: OAuthErrorPayload = {
     error,
     ...(description === undefined ? {} : { error_description: description }),
-    ...(errorUri === undefined ? {} : { error_uri: errorUri }),
+    ...(options.errorUri === undefined ? {} : { error_uri: options.errorUri }),
   };
-  if (basicClientAuthChallenge) {
-    res.setHeader('WWW-Authenticate', 'Basic realm="oauth/token"');
+  const headers = new Headers({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    Pragma: 'no-cache',
+  });
+  if (options.basicClientAuthChallenge) {
+    headers.set('WWW-Authenticate', 'Basic realm="oauth/token"');
   }
-  res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Pragma', 'no-cache');
-  res.status(status).json(payload);
+  if (options.retryAfterSeconds !== undefined) {
+    headers.set('Retry-After', String(options.retryAfterSeconds));
+  }
+  if (options.extraHeaders !== undefined) {
+    for (const [name, value] of options.extraHeaders) {
+      headers.set(name, value);
+    }
+  }
+  return new Response(JSON.stringify(payload), { status, headers });
 }
 
 function handleRouteError(
-  res: Response,
   error: unknown,
   basicClientAuthAttempted = false,
-) {
-  if (res.headersSent) return;
+  extraHeaders?: ReadonlyArray<readonly [string, string]>,
+): Response {
+  if (error instanceof RequestBodyError) {
+    return createOAuthErrorResponse('invalid_request', 'request body is invalid', error.status, {
+      extraHeaders,
+    });
+  }
   if (error instanceof UpstreamOAuthError) {
-    sendOAuthError(
-      res,
+    return createOAuthErrorResponse(
       error.payload.error,
       error.payload.error_description,
       error.status,
-      error.payload.error_uri,
-      basicClientAuthAttempted
-        && error.status === 401
-        && error.payload.error === 'invalid_client',
+      {
+        errorUri: error.payload.error_uri,
+        basicClientAuthChallenge:
+          basicClientAuthAttempted
+          && error.status === 401
+          && error.payload.error === 'invalid_client',
+        extraHeaders,
+      },
     );
-    return;
   }
   if (error instanceof OAuthProtocolError) {
-    sendOAuthError(res, error.code, error.message, error.status);
-    return;
+    return createOAuthErrorResponse(error.code, error.message, error.status, { extraHeaders });
   }
   if (error instanceof FacadeOAuthError) {
-    sendOAuthError(
-      res,
-      error.code,
-      error.message,
-      error.status,
-      error.errorUri,
-      basicClientAuthAttempted && error.status === 401 && error.code === 'invalid_client',
-    );
-    return;
+    return createOAuthErrorResponse(error.code, error.message, error.status, {
+      errorUri: error.errorUri,
+      basicClientAuthChallenge:
+        basicClientAuthAttempted && error.status === 401 && error.code === 'invalid_client',
+      extraHeaders,
+    });
   }
   logOAuthEvent('error', 'OAuth route encountered an unexpected error.', {
     statusCode: 500,
     reason: readSafeErrorName(error),
   });
-  sendOAuthError(res, 'server_error', 'the authorization server could not process the request', 500);
+  return createOAuthErrorResponse(
+    'server_error',
+    'the authorization server could not process the request',
+    500,
+    { extraHeaders },
+  );
 }
 
 function isAllowedHttpUri(value: string) {
@@ -822,13 +1185,6 @@ function logOAuthEvent(
     return;
   }
   console.warn(payload);
-}
-
-function isBodyParserError(error: unknown): error is { status: number } {
-  if (typeof error !== 'object' || error === null) return false;
-  const candidate = error as { status?: unknown; type?: unknown };
-  return (candidate.status === 400 || candidate.status === 413)
-    && typeof candidate.type === 'string';
 }
 
 function invalidRequest(message: string) {

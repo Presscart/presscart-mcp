@@ -13,7 +13,7 @@ export const listProfileOrdersTool = defineDirectoryTool({
     "List a profile's existing orders: order id, reference number, status, created and paid dates, and line items with publication name, website, and placement details. Requires team_slug from list_teams and profile_id from list_profiles. Use get_order for one order, including the campaign each item belongs to.",
   inputSchema: {
     team_slug: directoryTeamSlugSchema,
-    profile_id: z.string().uuid().describe('Profile id from list_profiles or list_teams.'),
+    profile_id: z.guid().describe('Profile id from list_profiles or list_teams.'),
     ...directoryPaginationSchema,
     start_date: z
       .string()
@@ -51,7 +51,7 @@ export const getOrderTool = defineDirectoryTool({
     'Get one existing order by order_id: reference number, status, dates, and line items, including order_items[].campaign_id for the campaign each delivered item belongs to. Requires team_slug from list_teams; order ids come from list_profile_orders. Use get_campaign or list_campaign_articles with a returned campaign_id.',
   inputSchema: {
     team_slug: directoryTeamSlugSchema,
-    order_id: z.string().uuid().describe('Order id from list_profile_orders.'),
+    order_id: z.guid().describe('Order id from list_profile_orders.'),
   },
   outputSchema: getOrderResultSchema,
   handler: async (input, extra, options) => {

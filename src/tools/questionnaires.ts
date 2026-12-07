@@ -1,4 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import {
@@ -10,7 +10,8 @@ import { assertQuestionnaireFile } from '../utils/file-upload.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
 import { additiveWriteTool, readOnlyTool } from './metadata.js';
-import { teamSlugSchema } from './schemas.js';
+import { CANONICAL_TOOL_OUTPUT_SCHEMAS } from './output-schemas.js';
+import { teamSlugSchema, uuidSchema } from './schemas.js';
 
 type TeamFileResponse = {
   name?: string;
@@ -45,9 +46,10 @@ export function registerQuestionnaireTools(server: McpServer, options: ServerOpt
       title: 'List Questionnaire Templates',
       description:
         'List the blank campaign questionnaire templates users can download and complete before uploading. Use business for company, product, or service campaigns. Use individual for person-focused campaigns. After the user completes a template, call upload_files, then upload_campaign_questionnaire with the returned file_id.',
-      inputSchema: {
+      inputSchema: z.object({
         type: z.enum(['business', 'individual']).optional(),
-      },
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_questionnaire_templates,
       annotations: readOnlyTool,
     },
     async input => {
@@ -69,11 +71,12 @@ export function registerQuestionnaireTools(server: McpServer, options: ServerOpt
       title: 'Upload Campaign Questionnaire',
       description:
         'Attach a completed questionnaire file to a campaign. Use list_questionnaire_templates first if the user needs the blank business or individual questionnaire. If the completed PDF, DOC, or DOCX file is not in the media library yet, call upload_files first and pass the returned file_id.',
-      inputSchema: {
+      inputSchema: z.object({
         team_slug: teamSlugSchema,
-        campaign_id: z.string().uuid(),
-        file_id: z.string().uuid(),
-      },
+        campaign_id: uuidSchema,
+        file_id: uuidSchema,
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.upload_campaign_questionnaire,
       annotations: additiveWriteTool,
     },
     async (input, extra) => {

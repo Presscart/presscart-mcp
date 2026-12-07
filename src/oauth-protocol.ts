@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { utf8ByteLength } from './utils/base64.js';
 import { isLoopbackHostname } from './utils/network.js';
 
 export const FACADE_SCOPE = 'profile offline_access';
@@ -19,9 +20,9 @@ const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const uriSchema = z.string().min(1).refine(isAllowedMetadataUri);
 const redirectUriSchema = z.string().min(1).refine(isAllowedRedirectUri);
 const textSchema = z.string().min(1);
-const clientNameSchema = textSchema.refine(value => Buffer.byteLength(value, 'utf8') <= 1_024);
+const clientNameSchema = textSchema.refine(value => utf8ByteLength(value) <= 1_024);
 const clientMetadataUriSchema = uriSchema.refine(
-  value => Buffer.byteLength(value, 'utf8') <= 2_048,
+  value => utf8ByteLength(value) <= 2_048,
 );
 const redirectUrisSchema = z.array(redirectUriSchema)
   .min(1)
@@ -33,16 +34,16 @@ const supportedRegistrationMetadataFields = {
   logo_uri: clientMetadataUriSchema.optional(),
 } as const;
 const ignoredRegistrationRequestMetadataFields = {
-  contacts: uniqueStringArray(z.string().email()).optional(),
+  contacts: uniqueStringArray(z.email()).optional(),
   tos_uri: uriSchema.optional(),
   policy_uri: uriSchema.optional(),
   jwks_uri: uriSchema.optional(),
-  jwks: z.record(z.unknown()).optional(),
+  jwks: z.record(z.string(), z.unknown()).optional(),
   software_id: textSchema.optional(),
   software_version: textSchema.optional(),
 } as const;
 
-const registrationRequestSchema = z.object({
+const registrationRequestSchema = z.strictObject({
   redirect_uris: redirectUrisSchema,
   token_endpoint_auth_method: tokenEndpointAuthMethodSchema.default('client_secret_basic'),
   grant_types: grantTypesSchema.default(['authorization_code', 'refresh_token']),
@@ -53,22 +54,22 @@ const registrationRequestSchema = z.object({
   // Supabase DCR does not accept it, so it is stripped before forwarding upstream
   application_type: z.enum(['native', 'web']).optional(),
   scope: z.string().optional(),
-}).strict();
+});
 
-const registrationResponseSchema = z.object({
+const registrationResponseSchema = z.strictObject({
   redirect_uris: redirectUrisSchema,
   token_endpoint_auth_method: tokenEndpointAuthMethodSchema,
   grant_types: grantTypesSchema,
   response_types: responseTypesSchema,
   ...supportedRegistrationMetadataFields,
   scope: z.string().optional(),
-  client_id: z.string().uuid(),
+  client_id: z.guid(),
   client_secret: z.string().min(1).optional(),
   client_type: clientTypeSchema,
   registration_type: z.literal('dynamic'),
-  created_at: z.string().datetime({ offset: true }),
-  updated_at: z.string().datetime({ offset: true }),
-}).strict().superRefine((response, context) => {
+  created_at: z.iso.datetime({ offset: true }),
+  updated_at: z.iso.datetime({ offset: true }),
+}).superRefine((response, context) => {
   const hasClientSecret = response.client_secret !== undefined;
   const credentialsMatchAuthMethod = response.token_endpoint_auth_method === 'none'
     ? !hasClientSecret
@@ -76,7 +77,7 @@ const registrationResponseSchema = z.object({
 
   if (!credentialsMatchAuthMethod) {
     context.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       message: 'client credentials do not match token endpoint authentication method',
     });
   }
@@ -86,19 +87,19 @@ const registrationResponseSchema = z.object({
     : 'confidential';
   if (response.client_type !== expectedClientType) {
     context.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       message: 'client type does not match token endpoint authentication method',
     });
   }
 });
 
-const tokenResponseSchema = z.object({
+const tokenResponseSchema = z.strictObject({
   access_token: z.string().min(1),
   token_type: z.string().regex(/^bearer$/i),
   expires_in: z.number().int().nonnegative(),
   refresh_token: z.string().min(1).optional(),
   scope: z.string().optional(),
-}).strict();
+});
 
 export class OAuthProtocolError extends Error {
   constructor(
