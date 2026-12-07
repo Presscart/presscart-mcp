@@ -1,3 +1,106 @@
+# [1.4.0](https://github.com/Presscart/presscart-mcp/compare/v1.3.3...v1.4.0) (2026-11-17)
+
+
+### Features
+
+* **discovery:** serve the MCP Server Card at /mcp/server-card ([#23](https://github.com/Presscart/presscart-mcp/issues/23)) ([5f020bf](https://github.com/Presscart/presscart-mcp/commit/5f020bffa5d5b2ed0b55cd41724317f1e621a05a))
+
+## [1.3.3](https://github.com/Presscart/presscart-mcp/compare/v1.3.2...v1.3.3) (2026-11-17)
+
+
+### Bug Fixes
+
+* **oauth:** map Supabase token errors to invalid_grant (PRE-1669) ([#27](https://github.com/Presscart/presscart-mcp/issues/27)) ([4e6c2aa](https://github.com/Presscart/presscart-mcp/commit/4e6c2aa5f56f15a0d1b1192491298bb33f0b4722))
+
+## [1.3.2](https://github.com/Presscart/presscart-mcp/compare/v1.3.1...v1.3.2) (2026-10-30)
+
+
+### Bug Fixes
+
+* **tools:** clearer publisher tool errors found in staging QA (PRE-1414) ([#26](https://github.com/Presscart/presscart-mcp/issues/26)) ([70704f1](https://github.com/Presscart/presscart-mcp/commit/70704f151c061bbc59bf4924650da75de401ef51))
+
+## [1.3.1](https://github.com/Presscart/presscart-mcp/compare/v1.3.0...v1.3.1) (2026-10-24)
+
+
+### Bug Fixes
+
+* **security:** bump Node runtime for CVE-2026-111497 (Brotli RCE) ([#24](https://github.com/Presscart/presscart-mcp/issues/24)) ([9841020](https://github.com/Presscart/presscart-mcp/commit/9841020bf1134a29d8796aaa397af13956d464b1))
+
+# [1.3.0](https://github.com/Presscart/presscart-mcp/compare/v1.2.0...v1.3.0) (2026-10-21)
+
+
+### Bug Fixes
+
+* **openai-plugin:** skills never offer new purchases; reviewer prompts name the brand ([#21](https://github.com/Presscart/presscart-mcp/issues/21)) ([731767f](https://github.com/Presscart/presscart-mcp/commit/731767fc9f5db0f387ad452fa97254ff661479a4))
+
+
+### Features
+
+* **openai-plugin:** add listing URLs, logo and composer icon ([#22](https://github.com/Presscart/presscart-mcp/issues/22)) ([55d5ac4](https://github.com/Presscart/presscart-mcp/commit/55d5ac47cfa8de9f37f9732743b2fd6c09fbfad7))
+
+# [1.2.0](https://github.com/Presscart/presscart-mcp/compare/v1.1.1...v1.2.0) (2026-10-20)
+
+
+### Bug Fixes
+
+* **directory:** encode every segment of article page links ([6af212e](https://github.com/Presscart/presscart-mcp/commit/6af212e7dde2677fe7096a6c7c54189d28511b99))
+* **directory:** encode team slug in article page links ([85b8167](https://github.com/Presscart/presscart-mcp/commit/85b816704d0439ed5574c6efafb6459d74e7c7e5))
+* **directory:** never return upstream status text from tool errors ([5aeb180](https://github.com/Presscart/presscart-mcp/commit/5aeb180c9bc1be4178279aaf4deea73f2b6d115e))
+* **directory:** only return http(s) URLs from directory tools ([ac85d68](https://github.com/Presscart/presscart-mcp/commit/ac85d686cc373d7661b5a64168be54c98ee0b6ba))
+* **directory:** reject dot-segment team slugs before calling the API ([8441728](https://github.com/Presscart/presscart-mcp/commit/84417289620c52c29b6f9cd2f439e1215120727f))
+* **directory:** request outlet data for get_order ([b41254b](https://github.com/Presscart/presscart-mcp/commit/b41254b419d4a30806dc697af57ec24fb0d02e33))
+* **directory:** validate team_slug before calling the API ([645c818](https://github.com/Presscart/presscart-mcp/commit/645c81869f192735fc4d7091dc8705f2e3eaa516))
+* **http:** match directory routes and metadata paths exactly ([e874374](https://github.com/Presscart/presscart-mcp/commit/e874374108d839f8ee444c0ac53500bdfa70bbc6))
+* **oauth:** directory routes accept only their own audience (PRE-1386) ([#17](https://github.com/Presscart/presscart-mcp/issues/17)) ([de3a385](https://github.com/Presscart/presscart-mcp/commit/de3a3853d951be4db44d001f8871c0fcd5eaf2ad)), closes [#910](https://github.com/Presscart/presscart-mcp/issues/910) [#910](https://github.com/Presscart/presscart-mcp/issues/910) [#910](https://github.com/Presscart/presscart-mcp/issues/910)
+* **oauth:** stop advertising openid in direct-Supabase metadata (PRE-1397) ([#20](https://github.com/Presscart/presscart-mcp/issues/20)) ([079a815](https://github.com/Presscart/presscart-mcp/commit/079a815240d222fbd6c1fa1f9ffe20ee4d1248a6))
+* **openai-plugin:** package the MCP server so Codex and ChatGPT load it (PRE-1388) ([#18](https://github.com/Presscart/presscart-mcp/issues/18)) ([77db3f7](https://github.com/Presscart/presscart-mcp/commit/77db3f7e2d2567a42da15c3998b422b6b0b9e456))
+* **orders:** match camelCase and invoice/payment variants in the sanitizer ([e2e2ad6](https://github.com/Presscart/presscart-mcp/commit/e2e2ad6c7245651b7ac85c48801390af32ab4b11))
+* **orders:** strip payment, Stripe, invoice and email fields from order tools ([5255520](https://github.com/Presscart/presscart-mcp/commit/525552039eea0f240b78237325b82fdf87fb5d05))
+
+
+### Features
+
+* **directory:** add allowlisting result builders with strict schemas ([59bd6cc](https://github.com/Presscart/presscart-mcp/commit/59bd6ccfe21282ec5b7b43953173411aff8bf4c8))
+* **directory:** add directory profile policy and configuration ([b346720](https://github.com/Presscart/presscart-mcp/commit/b346720d524f7353c59f9445682f84d9f09a17cb))
+* **directory:** get_user returns the account's display name (PRE-1388) ([#19](https://github.com/Presscart/presscart-mcp/issues/19)) ([99368f3](https://github.com/Presscart/presscart-mcp/commit/99368f3fe0a28c0a48fd5e8e5034de631d647399))
+* **directory:** register Stage A read tools on directory MCP servers ([9a46d14](https://github.com/Presscart/presscart-mcp/commit/9a46d146522d83b5684744db3edcff900f7fc25b))
+* **http:** mount directory MCP routes bound to their profile ([70fc258](https://github.com/Presscart/presscart-mcp/commit/70fc258b2d77028a9a724197a56ceeb01d9a2eed))
+* **http:** serve the OpenAI apps domain challenge ([#15](https://github.com/Presscart/presscart-mcp/issues/15)) ([06c6e9e](https://github.com/Presscart/presscart-mcp/commit/06c6e9e739f86f6ede5c7a58a0b100676db98b98))
+* **oauth:** accept several protected resources in the OAuth facade ([cf56bb8](https://github.com/Presscart/presscart-mcp/commit/cf56bb8e6b74027f95ce2e984091cf81421911c1))
+* **oauth:** add per-resource bearer guards and directory audiences ([3054a81](https://github.com/Presscart/presscart-mcp/commit/3054a81537446fe3de52d9d340841ab91f4bda2b))
+* **openai-plugin:** v0.2 connects to /mcp/openai (PRE-1388) ([#16](https://github.com/Presscart/presscart-mcp/issues/16)) ([5240e13](https://github.com/Presscart/presscart-mcp/commit/5240e1394c866a09af5fd31cdae3826dc7bc540e))
+
+## [1.1.1](https://github.com/Presscart/presscart-mcp/compare/v1.1.0...v1.1.1) (2026-07-22)
+
+
+### Bug Fixes
+
+* **auth:** serve authorization server metadata on discovery aliases ([06aa189](https://github.com/Presscart/presscart-mcp/commit/06aa189871e36f26b3bda05c6d42812f407f942b))
+
+# [1.1.0](https://github.com/Presscart/presscart-mcp/compare/v1.0.4...v1.1.0) (2026-07-21)
+
+
+### Bug Fixes
+
+* **auth:** accept the OIDC application_type field on registration ([e4f1de1](https://github.com/Presscart/presscart-mcp/commit/e4f1de12a15ff44f330c3cd5d84ecbc6de966996))
+* **auth:** accept the OIDC prompt parameter on facade authorize ([0d68758](https://github.com/Presscart/presscart-mcp/commit/0d68758cf4044cde7786963b26fedc2a1e410e93))
+* **auth:** align OAuth registration contracts ([ea2e231](https://github.com/Presscart/presscart-mcp/commit/ea2e2319d02584715734163c5a0ab6785cec367f))
+* **auth:** complete portable OAuth refresh support ([699f1a0](https://github.com/Presscart/presscart-mcp/commit/699f1a0884ed27e9d495712a82e61217d7b72966))
+* **auth:** harden OAuth facade request boundaries ([90de3bb](https://github.com/Presscart/presscart-mcp/commit/90de3bb83c50eecb7e01f9d1cc6d676c931aa4b2))
+* **auth:** report canonical MCP resource ([d2d70e7](https://github.com/Presscart/presscart-mcp/commit/d2d70e7a6fa5949893fa6285a2039cb14d789b33))
+* **auth:** require secure public OAuth URLs ([02a3550](https://github.com/Presscart/presscart-mcp/commit/02a35504d0f713ce03cabef509c86c1a226123f2))
+* **auth:** share hosted OAuth route error handling ([441264c](https://github.com/Presscart/presscart-mcp/commit/441264cf5a32efc399099defb2f3932ae532a781))
+* **auth:** validate DCR client secret consistency ([da1fc4c](https://github.com/Presscart/presscart-mcp/commit/da1fc4cf74f37f3aa4eeba231ddbfaf125fc2b55))
+* **logs:** report idle MCP session cleanup at info level ([215650f](https://github.com/Presscart/presscart-mcp/commit/215650f5fa4b9d58af12e0b5f798294334b71884))
+
+
+### Features
+
+* **auth:** add stateless OAuth refresh translator ([0b5ed3e](https://github.com/Presscart/presscart-mcp/commit/0b5ed3ebcab22ee53a3d0c8da08f7f3a524cd8b1))
+* **auth:** define OAuth facade protocol contract ([9fffe7b](https://github.com/Presscart/presscart-mcp/commit/9fffe7b5afaf7ec9aadb3852e6236e3082c2d01e))
+* **auth:** support canonical and legacy MCP audiences ([7ea98d2](https://github.com/Presscart/presscart-mcp/commit/7ea98d2710f38bd5568004ba9fd87a6afaa2c710))
+* **auth:** wire hosted OAuth refresh lifecycle ([9373be0](https://github.com/Presscart/presscart-mcp/commit/9373be0be73b3d81dbcc785403049e9684f27797))
+
 ## [1.0.4](https://github.com/Presscart/presscart-mcp/compare/v1.0.3...v1.0.4) (2026-06-30)
 
 

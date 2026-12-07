@@ -1,6 +1,10 @@
 # Presscart MCP
 
-Standalone stateless MCP 2.0 server for the Presscart reseller and publisher workflows, built with `@modelcontextprotocol/server`, Hono, and Zod v4 to run natively on Cloudflare Workers (`workerd`) and locally on Node.js ≥ 22 (`@hono/node-server`).
+The official [Model Context Protocol](https://modelcontextprotocol.io) server for [Presscart](https://www.presscart.com), a marketplace for disclosed paid editorial placements across 1,700+ publications. It lets AI assistants and agents browse the outlet catalog, manage campaigns and orders, and track article status through the [Presscart API](https://docs.presscart.com).
+
+Hosted endpoint: `https://mcp.presscart.com/mcp` — see [Client Setup](#client-setup) for connecting from Claude, Cursor, VS Code, ChatGPT, and other MCP clients. A Presscart account is required.
+
+Built as a standalone stateless MCP 2.0 server for the Presscart reseller and publisher workflows using `@modelcontextprotocol/server`, Hono, and Zod v4 to run natively on Cloudflare Workers (`workerd`) and locally on Node.js ≥ 22 (`@hono/node-server`).
 
 ## Protocol & Capabilities
 
