@@ -242,7 +242,8 @@ test('resolveRuntimeConfig assembles full config, directory profiles, runtimeEnv
     assert.equal(resolved.analytics.serverBuild, 'sha-worker-1');
 
     const resolveClientIp = () => '198.51.100.1';
-    const appConfig = toHttpAppConfig(resolved, { resolveClientIp });
+    const resolvePresscartApiFetch = () => globalThis.fetch;
+    const appConfig = toHttpAppConfig(resolved, { resolveClientIp, resolvePresscartApiFetch });
     assert.equal(appConfig.host, '0.0.0.0');
     assert.equal(appConfig.mcpServerUrl, resolved.mcpServerUrl);
     assert.equal(appConfig.allowedHosts, resolved.allowedHosts);
@@ -255,6 +256,7 @@ test('resolveRuntimeConfig assembles full config, directory profiles, runtimeEnv
     assert.equal(appConfig.openaiAppsChallengeToken, 'challenge-123');
     assert.equal(appConfig.analytics, resolved.analytics);
     assert.equal(appConfig.resolveClientIp, resolveClientIp);
+    assert.equal(appConfig.resolvePresscartApiFetch, resolvePresscartApiFetch);
     assert.equal('sessionIdleTtlMs' in appConfig, false);
   } finally {
     await resolved.analytics?.shutdown(0);

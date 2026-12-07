@@ -1163,3 +1163,143 @@ test('createAnalyticsFlushBarrier dynamically drains handler promises tracked af
   await Promise.all(scheduled);
   assert.deepEqual([...events], ['late-handler-done', 'chained-handler-done', 'flush']);
 });
+
+test('resolvePresscartApiFetch routes direct-token verification and MCP tools/call per request without calling globalThis.fetch', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin === 'https://api.presscart.test') {
+      throw new Error(`globalThis.fetch must not be called for ${url.href}`);
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+  cleanups.push(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  // 1. Direct API-token mode: both /auth/token verification and /teams tool call use resolvePresscartApiFetch
+  const directCalls: Array<{ path: string; auth: string | null }> = [];
+  const directCustomFetch: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const headers = new Headers(init?.headers);
+    directCalls.push({ path: url.pathname, auth: headers.get('authorization') });
+    if (url.pathname === '/auth/token') {
+      return apiJson({
+        source: 'api_token',
+        team_id: TEAM_ID,
+        token_type: 'api_token',
+        scopes: ['teams.lists'],
+        pro_pricing_enabled: false,
+      });
+    }
+    if (url.pathname === '/teams') {
+      return apiJson({
+        records: [{ id: TEAM_ID, slug: 'direct-binding', name: 'Direct Binding' }],
+        total_records: 1,
+      });
+    }
+    return apiJson({ error: 'unexpected' }, 404);
+  };
+
+  const directApp = createHttpApp(
+    baseConfig({
+      resolvePresscartApiFetch: () => directCustomFetch,
+    }),
+  );
+  cleanups.push(() => directApp.close());
+
+  const directResponse = await directApp.fetch(
+    new Request('https://mcp.presscart.test/mcp', {
+      method: 'POST',
+      headers: {
+        host: '127.0.0.1',
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+        'mcp-protocol-version': '2025-11-25',
+        'x-presscart-api-token': API_TOKEN,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'list_teams', arguments: {} },
+      }),
+    }),
+  );
+  assert.equal(directResponse.status, 200);
+  const directBody = await directResponse.text();
+  assert.match(directBody, /direct-binding/);
+  assert.deepEqual(directCalls, [
+    { path: '/auth/token', auth: `Bearer ${API_TOKEN}` },
+    { path: '/teams', auth: `Bearer ${API_TOKEN}` },
+  ]);
+
+  // 2. OAuth mode: modern 2026-07-28 tools/call uses per-request resolvePresscartApiFetch
+  const oauthCalls: Array<{ path: string; auth: string | null; grantId: string | null }> = [];
+  const oauthCustomFetch: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const headers = new Headers(init?.headers);
+    oauthCalls.push({
+      path: url.pathname,
+      auth: headers.get('authorization'),
+      grantId: headers.get('x-presscart-oauth-grant-id'),
+    });
+    if (url.pathname === '/teams') {
+      return apiJson({
+        records: [{ id: TEAM_ID, slug: 'oauth-binding', name: 'OAuth Binding' }],
+        total_records: 1,
+      });
+    }
+    return apiJson({ error: 'unexpected' }, 404);
+  };
+
+  const oauthApp = createHttpApp(
+    baseConfig({
+      oauth: oauthConfig({ 'access-good': { oauth_grant_id: 'grant-binding-oauth' } }),
+      resolvePresscartApiFetch: () => oauthCustomFetch,
+    }),
+  );
+  cleanups.push(() => oauthApp.close());
+
+  const oauthResponse = await oauthApp.fetch(
+    new Request('https://mcp.presscart.test/mcp', {
+      method: 'POST',
+      headers: {
+        host: '127.0.0.1',
+        authorization: 'Bearer access-good',
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+        'mcp-protocol-version': MODERN_PROTOCOL_VERSION,
+        'mcp-method': 'tools/call',
+        'mcp-name': 'list_teams',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'list_teams',
+          arguments: {},
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': MODERN_PROTOCOL_VERSION,
+            'io.modelcontextprotocol/clientCapabilities': {},
+            'io.modelcontextprotocol/clientInfo': { name: 'http-app-test', version: '1.0.0' },
+          },
+        },
+      }),
+    }),
+  );
+  assert.equal(oauthResponse.status, 200);
+  const oauthJson = (await oauthResponse.json()) as {
+    result?: { isError?: boolean; structuredContent?: { records?: Array<{ slug: string }> } };
+  };
+  assert.equal(oauthJson.result?.isError, undefined);
+  assert.equal(oauthJson.result?.structuredContent?.records?.[0]?.slug, 'oauth-binding');
+  assert.deepEqual(oauthCalls, [
+    {
+      path: '/teams',
+      auth: 'Bearer internal-token-placeholder',
+      grantId: 'grant-binding-oauth',
+    },
+  ]);
+});

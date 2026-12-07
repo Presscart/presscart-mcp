@@ -47,6 +47,10 @@ type WranglerConfig = {
     namespace_id: string;
     simple: { limit: number; period: number };
   }>;
+  services?: Array<{
+    binding: string;
+    service: string;
+  }>;
   durable_objects?: { bindings?: Array<{ name: string; class_name: string }> };
   exports?: Record<string, Record<string, unknown>>;
   containers?: unknown;
@@ -598,6 +602,10 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
     assert.equal(wranglerConfig.compatibility_date, '2026-10-22');
     assert.ok(wranglerConfig.compatibility_flags.includes('nodejs_als'));
     assert.ok(wranglerConfig.compatibility_flags.includes('enable_request_signal'));
+    assert.ok(wranglerConfig.compatibility_flags.includes('global_fetch_strictly_public'));
+    assert.deepEqual(wranglerConfig.services, [
+      { binding: 'PRESSCART_API', service: 'presscart-api' },
+    ]);
     assert.equal(wranglerConfig.workers_dev, false);
     assert.equal(wranglerConfig.vars.MCP_ALLOWED_HOSTS, 'mcp.presscart.com');
     assert.deepEqual(wranglerConfig.triggers?.crons, []);
@@ -1316,6 +1324,228 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
         fastTelemetry.receivedAtMs <= slowTelemetry.receivedAtMs,
         `expected fast telemetry (${fastTelemetry.receivedAtMs}) to arrive no later than slow telemetry (${slowTelemetry.receivedAtMs})`,
       );
+    });
+
+    await t.test('7. routes tools/call through real workerd PRESSCART_API Service Binding with auth headers and AbortSignal timeout', async () => {
+      const bindingUnhandledErrors: Error[] = [];
+      const bindingWorkerdLogs: WorkerdStructuredLog[] = [];
+      const bindingMiniflareLog = new CapturingMiniflareLog();
+
+      const mockApiWorkerSource = `
+        export default {
+          async fetch(request) {
+            const url = new URL(request.url);
+            if (url.origin !== 'https://api.presscart.invalid') {
+              return Response.json(
+                { error: 'unexpected origin: ' + url.origin },
+                { status: 500 },
+              );
+            }
+            if (request.headers.get('authorization') !== 'Bearer internal-token-placeholder') {
+              return Response.json(
+                { error: 'unexpected authorization header' },
+                { status: 401 },
+              );
+            }
+            if (request.headers.get('x-presscart-oauth-grant-id') !== 'test-oauth-grant') {
+              return Response.json(
+                { error: 'missing or unexpected x-presscart-oauth-grant-id header' },
+                { status: 401 },
+              );
+            }
+            if (url.pathname === '/teams' && request.method === 'GET') {
+              return Response.json({
+                records: [
+                  {
+                    id: '${TEAM_ID}',
+                    slug: 'service-binding-team',
+                    name: 'Service Binding Team',
+                  },
+                ],
+                total_records: 1,
+              });
+            }
+            if (url.pathname === '/teams/slug/slow-binding-team' && request.method === 'GET') {
+              await new Promise((resolve) => {
+                const timer = setTimeout(resolve, 5000);
+                request.signal?.addEventListener(
+                  'abort',
+                  () => {
+                    clearTimeout(timer);
+                    resolve();
+                  },
+                  { once: true },
+                );
+              });
+              return Response.json({
+                id: '${TEAM_ID}',
+                slug: 'slow-binding-team',
+                name: 'Slow Binding Team',
+                type: 'CLIENT',
+              });
+            }
+            return Response.json({ error: 'not found' }, { status: 404 });
+          },
+        };
+      `;
+
+      const bindingMf = new Miniflare({
+        host: '127.0.0.1',
+        port: 0,
+        log: bindingMiniflareLog,
+        handleStructuredLogs(entry) {
+          bindingWorkerdLogs.push(entry);
+        },
+        handleUncaughtError(error) {
+          bindingUnhandledErrors.push(error);
+        },
+        workers: [
+          {
+            config: {
+              name: wranglerConfig.name,
+              compatibilityDate: wranglerConfig.compatibility_date,
+              compatibilityFlags: wranglerConfig.compatibility_flags,
+              manifest: {
+                mainModule: 'worker.mjs',
+                modules: {
+                  'worker.mjs': { type: 'esm', contents: bundle.code },
+                },
+              },
+              exports: {
+                McpContainer: { type: 'durable-object', storage: 'sqlite' },
+              },
+              env: {
+                MCP_CONTAINER: {
+                  type: 'durable-object',
+                  worker: wranglerConfig.name,
+                  exportName: 'McpContainer',
+                },
+                PRESSCART_API: {
+                  type: 'worker',
+                  worker: 'presscart-api',
+                },
+                OAUTH_AUTHORIZE_LIMITER: {
+                  type: 'rate-limit',
+                  namespace: '3101',
+                  simple: { limit: 60, period: 60 },
+                },
+                OAUTH_REGISTER_LIMITER: {
+                  type: 'rate-limit',
+                  namespace: '3102',
+                  simple: { limit: 20, period: 60 },
+                },
+                OAUTH_TOKEN_LIMITER: {
+                  type: 'rate-limit',
+                  namespace: '3103',
+                  simple: { limit: 120, period: 60 },
+                },
+                MCP_ALLOWED_HOSTS: { type: 'text', value: 'mcp.presscart.com,127.0.0.1,localhost' },
+                MCP_DIRECTORY_PROFILES: { type: 'text', value: 'openai' },
+                MCP_HOST: { type: 'text', value: '0.0.0.0' },
+                MCP_INTERNAL_AUTH_TOKEN: { type: 'text', value: 'internal-token-placeholder' },
+                MCP_OAUTH_AUDIENCE: { type: 'text', value: 'https://mcp.presscart.com/mcp' },
+                MCP_OAUTH_ENABLED: { type: 'text', value: 'true' },
+                MCP_OAUTH_ISSUER_URL: { type: 'text', value: mockServer.issuer },
+                MCP_OAUTH_TRANSLATOR_ENABLED: { type: 'text', value: 'true' },
+                MCP_OAUTH_UPSTREAM_TIMEOUT_MS: { type: 'text', value: '5000' },
+                MCP_SERVER_URL: { type: 'text', value: 'https://mcp.presscart.com/mcp' },
+                PRESSCART_API_TIMEOUT_MS: { type: 'text', value: '200' },
+                // Deliberately unroutable public origin: succeeds ONLY when PRESSCART_API Service Binding is used.
+                PRESSCART_API_URL: { type: 'text', value: 'https://api.presscart.invalid' },
+              },
+            },
+          },
+          {
+            config: {
+              name: 'presscart-api',
+              compatibilityDate: wranglerConfig.compatibility_date,
+              compatibilityFlags: ['enable_request_signal'],
+              manifest: {
+                mainModule: 'api.mjs',
+                modules: {
+                  'api.mjs': { type: 'esm', contents: mockApiWorkerSource },
+                },
+              },
+            },
+          },
+        ],
+      });
+
+      try {
+        await bindingMf.ready;
+
+        // 7a. list_teams routes through PRESSCART_API Service Binding with auth + grant headers
+        const bindingListRes = await bindingMf.dispatchFetch('https://mcp.presscart.com/mcp', {
+          method: 'POST',
+          headers: {
+            host: 'mcp.presscart.com',
+            authorization: `Bearer ${buyerToken}`,
+            accept: 'application/json, text/event-stream',
+            'content-type': 'application/json',
+            'mcp-protocol-version': MODERN_PROTOCOL_VERSION,
+            'mcp-method': 'tools/call',
+            'mcp-name': 'list_teams',
+          },
+          body: JSON.stringify(
+            modernRequestBody('tools/call', { name: 'list_teams', arguments: {} }, 201),
+          ),
+        });
+        assert.equal(bindingListRes.status, 200);
+        const bindingListBody = (await readMcpResponseBody(bindingListRes)) as {
+          result?: {
+            isError?: boolean;
+            structuredContent?: { records?: Array<{ id: string; slug: string; name: string }> };
+          };
+        };
+        assert.notEqual(bindingListBody.result?.isError, true);
+        assert.deepEqual(bindingListBody.result?.structuredContent?.records, [
+          { id: TEAM_ID, slug: 'service-binding-team', name: 'Service Binding Team' },
+        ]);
+
+        // 7b. AbortSignal.timeout(...) works cleanly over PRESSCART_API Service Binding inside workerd
+        const bindingTimeoutRes = await bindingMf.dispatchFetch('https://mcp.presscart.com/mcp', {
+          method: 'POST',
+          headers: {
+            host: 'mcp.presscart.com',
+            authorization: `Bearer ${buyerToken}`,
+            accept: 'application/json, text/event-stream',
+            'content-type': 'application/json',
+            'mcp-protocol-version': MODERN_PROTOCOL_VERSION,
+            'mcp-method': 'tools/call',
+            'mcp-name': 'get_team',
+          },
+          body: JSON.stringify(
+            modernRequestBody(
+              'tools/call',
+              { name: 'get_team', arguments: { team_slug: 'slow-binding-team' } },
+              202,
+            ),
+          ),
+        });
+        assert.equal(bindingTimeoutRes.status, 200);
+        const bindingTimeoutBody = (await readMcpResponseBody(bindingTimeoutRes)) as {
+          result?: { isError?: boolean; content?: Array<{ text?: string }> };
+        };
+        assert.equal(bindingTimeoutBody.result?.isError, true);
+        assert.match(
+          bindingTimeoutBody.result?.content?.[0]?.text ?? '',
+          /timed out|temporarily unavailable/i,
+        );
+
+        assert.deepEqual(bindingUnhandledErrors, [], 'expected zero uncaught errors on Service Binding worker');
+        assert.deepEqual(bindingMiniflareLog.errors, [], 'expected zero Miniflare errors on Service Binding worker');
+        assert.deepEqual(bindingMiniflareLog.warnings, [], 'expected zero Miniflare warnings on Service Binding worker');
+        const unexpectedBindingLogs = bindingWorkerdLogs.filter(
+          entry => entry.level === 'error' || entry.level === 'warn',
+        );
+        assert.deepEqual(
+          unexpectedBindingLogs,
+          [],
+          `expected zero unexpected workerd warnings/errors on Service Binding worker, got: ${JSON.stringify(unexpectedBindingLogs)}`,
+        );
+      } finally {
+        await bindingMf.dispose();
+      }
     });
 
     await t.test('asserts zero unexpected workerd runtime warnings, errors, NOSENTRY logs, or unhandled rejections', () => {

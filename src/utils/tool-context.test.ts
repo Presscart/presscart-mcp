@@ -206,3 +206,54 @@ test('requires explicit profile_id for profile-scoped workflows', () => {
     /profile_id is required\. Call list_teams, then list_profiles/,
   );
 });
+
+test('createPresscartApiClient threads runtimeEnv.presscartApiFetch to PresscartApiClient without invoking globalThis.fetch', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    throw new Error('globalThis.fetch must not be called when runtimeEnv.presscartApiFetch is provided');
+  }) as typeof fetch;
+
+  const captured: Array<{ url: string; headers: Headers }> = [];
+  const customFetch: typeof fetch = async (input, init) => {
+    captured.push({
+      url: input instanceof Request ? input.url : String(input),
+      headers: new Headers(init?.headers),
+    });
+    return new Response(JSON.stringify({ records: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  try {
+    const client = createPresscartApiClient(
+      {
+        http: {
+          authInfo: {
+            token: 'oauth-jwt',
+            extra: {
+              source: 'mcp',
+              oauth_grant_id: 'grant-binding-1',
+            },
+          },
+        },
+      },
+      {
+        runtimeEnv: {
+          presscartApiUrl: 'https://api.presscart.test',
+          presscartApiTimeoutMs: 5_000,
+          mcpInternalAuthToken: 'internal-secret',
+          presscartApiFetch: customFetch,
+        },
+      },
+    );
+
+    await client.get('/teams');
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0]?.url, 'https://api.presscart.test/teams');
+    assert.equal(captured[0]?.headers.get('authorization'), 'Bearer internal-secret');
+    assert.equal(captured[0]?.headers.get('x-presscart-oauth-grant-id'), 'grant-binding-1');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

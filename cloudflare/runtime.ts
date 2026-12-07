@@ -16,10 +16,15 @@ export type WorkerRateLimitBinding = {
   limit(options: { key: string }): Promise<{ success: boolean }>;
 };
 
+export type WorkerServiceBinding = {
+  fetch(input: Request | string | URL, init?: RequestInit): Promise<Response>;
+};
+
 export type WorkerEnvironment = {
   OAUTH_AUTHORIZE_LIMITER?: WorkerRateLimitBinding;
   OAUTH_REGISTER_LIMITER?: WorkerRateLimitBinding;
   OAUTH_TOKEN_LIMITER?: WorkerRateLimitBinding;
+  PRESSCART_API?: WorkerServiceBinding;
 };
 
 export type WorkerExecutionContext = {
@@ -51,6 +56,7 @@ type CachedWorkerRuntime = {
   fingerprint: string;
   requiresRateLimiters: boolean;
   bindingsByRequest: WeakMap<Request, RequiredRateLimitBindings>;
+  apiFetchByRequest: WeakMap<Request, typeof fetch>;
   httpApp: HttpApp;
   activeRequests: number;
   pendingClose: boolean;
@@ -126,6 +132,7 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions = {}): WorkerR
 
     const runtime = resolveRuntimeConfig(appEnv, { edgeMode: true });
     const bindingsByRequest = new WeakMap<Request, RequiredRateLimitBindings>();
+    const apiFetchByRequest = new WeakMap<Request, typeof fetch>();
     const rateLimiter = requiresRateLimiters
       ? createWorkersOAuthRateLimiter(bindingsByRequest)
       : undefined;
@@ -134,6 +141,7 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions = {}): WorkerR
       toHttpAppConfig(runtime, {
         rateLimiter,
         resolveClientIp: resolveWorkerClientIp,
+        resolvePresscartApiFetch: request => apiFetchByRequest.get(request),
         isSecureRequest: isWorkerRequestSecure,
       }),
     );
@@ -143,6 +151,7 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions = {}): WorkerR
       fingerprint,
       requiresRateLimiters,
       bindingsByRequest,
+      apiFetchByRequest,
       httpApp,
       activeRequests: 0,
       pendingClose: false,
@@ -161,8 +170,19 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions = {}): WorkerR
       const requestBindings = runtime.requiresRateLimiters
         ? requireWorkersRateLimitBindings(environment)
         : undefined;
+      const apiBinding = isServiceBinding(environment.PRESSCART_API)
+        ? environment.PRESSCART_API
+        : undefined;
       if (requestBindings !== undefined) {
         runtime.bindingsByRequest.set(request, requestBindings);
+      }
+      if (apiBinding !== undefined) {
+        runtime.apiFetchByRequest.set(request, (input, init) =>
+          apiBinding.fetch(
+            input as Parameters<WorkerServiceBinding['fetch']>[0],
+            init as Parameters<WorkerServiceBinding['fetch']>[1],
+          ),
+        );
       }
 
       const executionCtx: HonoExecutionContext = {
@@ -182,6 +202,9 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions = {}): WorkerR
           return;
         }
         released = true;
+        if (apiBinding !== undefined) {
+          runtime.apiFetchByRequest.delete(request);
+        }
         runtime.activeRequests -= 1;
         closeReplacedRuntimeIfIdle(runtime, context);
       };
@@ -235,6 +258,15 @@ function isRateLimitBinding(value: unknown): value is WorkerRateLimitBinding {
     value !== null &&
     'limit' in value &&
     typeof (value as { limit?: unknown }).limit === 'function'
+  );
+}
+
+function isServiceBinding(value: unknown): value is WorkerServiceBinding {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'fetch' in value &&
+    typeof (value as { fetch?: unknown }).fetch === 'function'
   );
 }
 
