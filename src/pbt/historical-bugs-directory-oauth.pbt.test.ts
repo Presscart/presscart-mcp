@@ -13,6 +13,7 @@ process.env.PRESSCART_APP_URL = 'https://app.presscart.test';
 process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 
 const { PresscartApiError } = await import('../api.js');
+const { MissingSessionCredentialError } = await import('../utils/tool-context.js');
 const { DIRECTORY_RESULT_SCHEMAS } = await import('../directory/output-schemas.js');
 const {
   DIRECTORY_PROFILES,
@@ -506,10 +507,13 @@ test('PBT [5aeb180] directory/tools/index.ts: formatDirectoryToolError never lea
         assert.equal(plain, 'Internal server error');
         assert.equal(plain.includes(msgCanary), false);
 
-        const missingCred = formatDirectoryToolError(
+        const missingCred = formatDirectoryToolError(new MissingSessionCredentialError());
+        assert.equal(missingCred, 'Unauthorized');
+        const spoofedPrefix = formatDirectoryToolError(
           new Error('No Presscart API credential is bound to the MCP session. extra details'),
         );
-        assert.equal(missingCred, 'Unauthorized');
+        assert.equal(spoofedPrefix, 'Internal server error');
+        assert.equal(spoofedPrefix.includes('extra details'), false);
       },
     ),
     { numRuns: 100 },

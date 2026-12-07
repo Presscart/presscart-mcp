@@ -1094,7 +1094,11 @@ test('PBT [1b4ba23] errors.ts: formatServerError never leaks PresscartApiError.b
         else if (status === 404) assert.equal(formattedApi, 'Presscart API resource not found');
         else if (status === 504) assert.equal(formattedApi, 'Presscart API request timed out');
         else if (status >= 500) assert.equal(formattedApi, 'Presscart API is unavailable');
-        else assert.equal(formattedApi, apiErr.message);
+        else if (status >= 400 && status < 500) assert.equal(formattedApi, apiErr.message);
+        else {
+          assert.equal(formattedApi, 'Internal server error');
+          assert.equal(formattedApi.includes(msgCanary), false);
+        }
 
         const plainErr = new Error(`SECRET_ERR_${msgCanary}`);
         const hiddenPlain = formatServerError(plainErr, { exposeMessage: false });

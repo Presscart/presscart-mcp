@@ -28,6 +28,15 @@ export type ServerOptions = {
   hasPublisherTeam?: boolean;
 };
 
+export class MissingSessionCredentialError extends Error {
+  constructor() {
+    super(
+      'No Presscart API credential is bound to the request. Authenticate with MCP OAuth or send X-Presscart-API-Token on every request when OAuth is disabled.',
+    );
+    this.name = 'MissingSessionCredentialError';
+  }
+}
+
 export function resolveRuntimeApiConfig(options: ServerOptions = {}): RuntimeApiConfig {
   if (options.runtimeEnv) {
     return options.runtimeEnv;
@@ -45,18 +54,14 @@ export function resolveRuntimeApiConfig(options: ServerOptions = {}): RuntimeApi
 export function createPresscartApiClient(extra: ToolExtraLike | undefined, options: ServerOptions) {
   const authInfo = getSessionAuthInfo(extra, options);
   if (!authInfo) {
-    throw new Error(
-      'No Presscart API credential is bound to the request. Authenticate with MCP OAuth or send X-Presscart-API-Token on every request when OAuth is disabled.',
-    );
+    throw new MissingSessionCredentialError();
   }
 
   const runtimeConfig = resolveRuntimeApiConfig(options);
   const credential = resolvePresscartApiCredential(authInfo, runtimeConfig);
 
   if (!credential) {
-    throw new Error(
-      'No Presscart API credential is bound to the request. Authenticate with MCP OAuth or send X-Presscart-API-Token on every request when OAuth is disabled.',
-    );
+    throw new MissingSessionCredentialError();
   }
 
   return new PresscartApiClient(
