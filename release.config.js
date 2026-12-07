@@ -11,7 +11,7 @@ const stablePlugins = [
   [
     '@semantic-release/git',
     {
-      assets: ['CHANGELOG.md', 'package.json', 'package-lock.json', 'src/version.ts'],
+      assets: ['CHANGELOG.md', 'package.json', 'package-lock.json', 'src/version.ts', 'gemini-extension.json'],
       message: 'chore(release): ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}',
     },
   ],
