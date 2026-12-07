@@ -1,7 +1,7 @@
 {
   "name": "presscart",
-  "version": "1.4.0",
-  "description": "Browse 1,700+ publications and manage Presscart media placement campaigns, orders, and articles.",
+  "version": "1.0.4",
+  "description": "Browse Presscart publications and manage media placement campaigns, orders, and articles.",
   "mcpServers": {
     "presscart": {
       "httpUrl": "https://mcp.presscart.com/mcp"
