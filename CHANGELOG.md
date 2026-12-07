@@ -1,3 +1,10 @@
+# [1.5.0](https://github.com/Presscart/presscart-mcp/compare/v1.4.0...v1.5.0) (2026-12-07)
+
+
+### Features
+
+* **release:** ship staging (MCP 2.0) to main ([#44](https://github.com/Presscart/presscart-mcp/issues/44)) ([3b16a7d](https://github.com/Presscart/presscart-mcp/commit/3b16a7d52ac1932f2e7f49b61be62312b03f1302)), closes [#28](https://github.com/Presscart/presscart-mcp/issues/28) [#29](https://github.com/Presscart/presscart-mcp/issues/29) [#30](https://github.com/Presscart/presscart-mcp/issues/30) [#31](https://github.com/Presscart/presscart-mcp/issues/31) [presscart-mcp#26](https://github.com/presscart-mcp/issues/26) [#32](https://github.com/Presscart/presscart-mcp/issues/32) [#33](https://github.com/Presscart/presscart-mcp/issues/33) [#35](https://github.com/Presscart/presscart-mcp/issues/35) [#36](https://github.com/Presscart/presscart-mcp/issues/36) [#37](https://github.com/Presscart/presscart-mcp/issues/37) [#38](https://github.com/Presscart/presscart-mcp/issues/38) [#39](https://github.com/Presscart/presscart-mcp/issues/39) [#34](https://github.com/Presscart/presscart-mcp/issues/34)
+
 # [1.4.0](https://github.com/Presscart/presscart-mcp/compare/v1.3.3...v1.4.0) (2026-11-17)
 
 

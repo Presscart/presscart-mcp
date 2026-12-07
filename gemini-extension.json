@@ -1,6 +1,6 @@
 {
   "name": "presscart",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Browse Presscart publications and manage media placement campaigns, orders, and articles.",
   "mcpServers": {
     "presscart": {
