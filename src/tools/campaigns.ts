@@ -12,6 +12,7 @@ import {
   getArticleLiveUrl,
   omitInternalArticleUrls,
 } from '../utils/article-urls.js';
+import { formatServerError } from '../utils/errors.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
 import {
@@ -348,7 +349,7 @@ async function readCampaignArticleQueue(
   } catch (error) {
     return {
       available: false,
-      reason: error instanceof Error ? error.message : 'Unable to load campaign articles.',
+      reason: formatServerError(error),
     };
   }
 }

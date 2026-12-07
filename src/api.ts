@@ -1,3 +1,5 @@
+import { STATUS_CODES } from 'node:http';
+
 import { isRecord } from './utils/is-record.js';
 
 type QueryValue = string | number | boolean | undefined | null;
@@ -150,8 +152,9 @@ export class PresscartApiClient {
       // Request validation failures name their fields so the agent can fix its input; no backend text is copied.
       const invalidFields = response.status === 400 ? getInvalidFields(body) : [];
       const reason = invalidFields.length > 0 ? `: invalid fields: ${invalidFields.join(', ')}` : '';
+      const statusText = STATUS_CODES[response.status] ?? 'Error';
       throw new PresscartApiError(
-        `Presscart API request failed: ${response.status} ${response.statusText}${reason}`,
+        `Presscart API request failed: ${response.status} ${statusText}${reason}`,
         response.status,
         body
       );
