@@ -12,3 +12,7 @@ export function hasEnumerableObjectPrototypeKeys(): boolean {
   for (const _ in Object.prototype) return true;
   return false;
 }
+
+export function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return isRecord(value) ? value : undefined;
+}

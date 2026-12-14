@@ -1,4 +1,5 @@
 import { PresscartApiError } from '../api.js';
+import { asRecord } from './is-record.js';
 import { appendQueryFilters } from './query-filters.js';
 import {
   createPresscartApiClient,
@@ -49,17 +50,11 @@ export function readAccountNameFromTeams(response: unknown): string | null {
   return name.length > 0 ? name : null;
 }
 
-function readTrimmedString(record: Record<string, unknown> | null, key: string) {
+function readTrimmedString(record: Record<string, unknown> | undefined, key: string) {
   const value = record?.[key];
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
 }
 
 function errorName(error: unknown) {
