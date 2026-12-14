@@ -13,7 +13,7 @@ import { additiveWriteTool, readOnlyTool, replaceTool, updateTool } from './meta
 import { CANONICAL_TOOL_OUTPUT_SCHEMAS } from './output-schemas.js';
 import { paginationSchema, sortSchema, teamSlugSchema, uuidSchema } from './schemas.js';
 
-const COMMENT_ID_PATTERN = /^[^\s/\\?#%\u0000-\u001f\u007f]+$/;
+const COMMENT_ID_PATTERN = /^[^\s/\\?#%&=\u0000-\u001f\u007f]+$/;
 
 const commentIdSchema = z
   .string()
@@ -21,7 +21,7 @@ const commentIdSchema = z
   .min(1)
   .regex(
     COMMENT_ID_PATTERN,
-    'comment_id must not contain whitespace, control characters, or / \\ ? # %'
+    'comment_id must not contain whitespace, control characters, or / \\ ? # % & ='
   )
   .refine(id => !/^\.+$/.test(id), {
     message: 'comment_id must not consist only of dots (path traversal)',
