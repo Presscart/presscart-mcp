@@ -78,8 +78,23 @@ Generated-by: Claude Fable 5 <noreply@anthropic.com>
 
 Co-authored-by: Codex <noreply@openai.com>
 `);
+  const nameOnly = await lintMessage(`fix(auth): forward the prompt parameter
+
+Co-authored-by: ChatGPT <bot@example.com>
+`);
+  const claudeOnly = await lintMessage(`fix(auth): forward the prompt parameter
+
+Co-authored-by: Claude <bot@example.com>
+`);
+  const domainOnly = await lintMessage(`fix(auth): forward the prompt parameter
+
+Generated-by: Build Bot <bot@openai.com>
+`);
   assert.ok(agentTrailerError(generatedBy));
   assert.ok(agentTrailerError(codex));
+  assert.ok(agentTrailerError(nameOnly));
+  assert.ok(agentTrailerError(claudeOnly));
+  assert.ok(agentTrailerError(domainOnly));
 });
 
 test('allows Claude Code mentions that are not attribution trailers', async () => {
@@ -99,10 +114,26 @@ Co-authored-by: Maria <maria.claude@presscart.com>
 
 Signed-off-by: Jane Doe <jane@example.com>
 `);
+  const humanNamedClaude = await lintMessage(`fix(auth): forward the prompt parameter
+
+Co-authored-by: Claude Dupont <cd@example.com>
+`);
+  const quotedTrailer = await lintMessage(`fix(auth): document the forbidden trailer
+
+The line below is an example, not metadata.
+
+\`\`\`
+Co-Authored-By: Claude <claude@anthropic.com>
+\`\`\`
+
+That example is not a trailer.
+`);
   assert.equal(sentence.valid, true, sentence.errors.map(error => error.message).join('\n'));
   assert.equal(bracketed.valid, true, bracketed.errors.map(error => error.message).join('\n'));
   assert.equal(localPart.valid, true, localPart.errors.map(error => error.message).join('\n'));
   assert.equal(signedOff.valid, true, signedOff.errors.map(error => error.message).join('\n'));
+  assert.equal(humanNamedClaude.valid, true, humanNamedClaude.errors.map(error => error.message).join('\n'));
+  assert.equal(quotedTrailer.valid, true, quotedTrailer.errors.map(error => error.message).join('\n'));
 });
 
 test('allows the 0d68758 message once the Claude trailer is gone', async () => {
