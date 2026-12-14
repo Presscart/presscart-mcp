@@ -133,15 +133,10 @@ function normalizePrices(
 
   for (let i = 0; i < len; i += 1) {
     const raw = values[i];
-    if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
+    if (isRecord(raw)) {
       const proto: unknown = Object.getPrototypeOf(raw);
       if (proto === Object.prototype || proto === null) {
-        const normalized = normalizePriceObject(
-          raw as Record<string, unknown>,
-          ancestors,
-          nextSet,
-          checkHasOwn
-        );
+        const normalized = normalizePriceObject(raw, ancestors, nextSet, checkHasOwn);
         prices[i] = normalized;
         if (normalized !== undefined) {
           if (firstPlainIndex === -1) firstPlainIndex = i;
@@ -159,7 +154,7 @@ function normalizePrices(
 
       prices[i] = raw;
       allFreshPlain = false;
-      const tier = (raw as Record<string, unknown>).pricing_tier;
+      const tier = raw.pricing_tier;
       if (proIndex === -1 && tier === 'pro') {
         proIndex = i;
       } else if (basicIndex === -1 && tier === 'basic') {

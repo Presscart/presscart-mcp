@@ -2,6 +2,7 @@ import { createRemoteJWKSet, errors as joseErrors, jwtVerify, type JWTPayload } 
 import { OAuthError, OAuthErrorCode, type AuthInfo } from '@modelcontextprotocol/server';
 
 import { setBoundedTtlEntry } from './utils/bounded-cache.js';
+import { isRecord } from './utils/is-record.js';
 
 export type SupabaseJwkSet = ReturnType<typeof createRemoteJWKSet>;
 
@@ -155,11 +156,9 @@ function readScopeClaim(payload: JWTPayload) {
 
 function readUserMetadataStringClaim(payload: JWTPayload, key: string) {
   const userMetadata = payload.user_metadata;
-  if (!userMetadata || typeof userMetadata !== 'object' || Array.isArray(userMetadata)) {
-    return undefined;
-  }
+  if (!isRecord(userMetadata)) return undefined;
 
-  const value = (userMetadata as Record<string, unknown>)[key];
+  const value = userMetadata[key];
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 

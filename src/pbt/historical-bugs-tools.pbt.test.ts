@@ -20,6 +20,7 @@ const {
   collectPendingBaseOrderItemIds,
 } = await import('../tools/campaigns.js');
 const { isCheckoutPaymentDue } = await import('../tools/orders.js');
+const { isRecord } = await import('../utils/is-record.js');
 
 import type { ConnectedClient, FetchResponder, RecordedRequest } from '../directory/mcp-client.fixtures.js';
 
@@ -87,8 +88,8 @@ async function callMcpTool(
       if (!isError && text.length > 0) {
         try {
           const maybeObj: unknown = JSON.parse(text);
-          if (typeof maybeObj === 'object' && maybeObj !== null && !Array.isArray(maybeObj)) {
-            parsed = maybeObj as Record<string, unknown>;
+          if (isRecord(maybeObj)) {
+            parsed = maybeObj;
           }
         } catch {
           parsed = null;
@@ -835,10 +836,8 @@ test('PBT [70704f1] outlets.ts: get_outlet_authorization maps ONLY exact 404 "Ou
 
         const isExactNotSubmitted =
           status === 404 &&
-          body !== null &&
-          typeof body === 'object' &&
-          !Array.isArray(body) &&
-          (body as { message?: unknown }).message === 'Outlet authorization not found.';
+          isRecord(body) &&
+          body.message === 'Outlet authorization not found.';
 
         if (isExactNotSubmitted) {
           assert.equal(outcome.isError, false);
