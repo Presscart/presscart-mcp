@@ -1,3 +1,12 @@
+## [1.5.1](https://github.com/Presscart/presscart-mcp/compare/v1.5.0...v1.5.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **errors:** prevent upstream statusText and raw error leakage across boundaries ([#42](https://github.com/Presscart/presscart-mcp/issues/42)) ([2839bd6](https://github.com/Presscart/presscart-mcp/commit/2839bd6336cd0811c2f21e5f109f91600425bb40))
+* **release:** keep registry version and Node pin locked to package.json ([#43](https://github.com/Presscart/presscart-mcp/issues/43)) ([2e043b1](https://github.com/Presscart/presscart-mcp/commit/2e043b114a7a9568be4543eaf986481ceef46fc3)), closes [#24](https://github.com/Presscart/presscart-mcp/issues/24)
+* **security:** enforce safe path segments across tools and URL builders ([#41](https://github.com/Presscart/presscart-mcp/issues/41)) ([f1750f4](https://github.com/Presscart/presscart-mcp/commit/f1750f47dffca0a13fb2157130dafe3880cfee38))
+
 # [1.5.0](https://github.com/Presscart/presscart-mcp/compare/v1.4.0...v1.5.0) (2026-12-07)
 
 
