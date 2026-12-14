@@ -173,6 +173,7 @@ test('release.config.js includes gemini-extension.json in stable @semantic-relea
     'package.json',
     'package-lock.json',
     'src/version.ts',
+    'server.json',
     'gemini-extension.json',
   ]) {
     assert.ok(
@@ -198,7 +199,17 @@ test('scripts/sync-version.mjs updates src/version.ts and gemini-extension.json 
     await mkdir(path.join(tempDir, 'src'), { recursive: true });
     await writeFile(
       path.join(tempDir, 'package.json'),
-      JSON.stringify({ name: 'presscart-mcp', version: '2.5.0' }, null, 2),
+      JSON.stringify({ name: 'presscart-mcp', version: '2.5.0', engines: { node: '>=22.23.4' } }, null, 2),
+      'utf8',
+    );
+    await writeFile(
+      path.join(tempDir, 'server.json'),
+      `${JSON.stringify({ name: 'com.presscart/presscart', version: '1.0.0' }, null, 2)}\n`,
+      'utf8',
+    );
+    await writeFile(
+      path.join(tempDir, 'package-lock.json'),
+      `${JSON.stringify({ packages: { '': { engines: { node: '>=22' } } } }, null, 2)}\n`,
       'utf8',
     );
     await writeFile(
@@ -240,6 +251,13 @@ test('scripts/sync-version.mjs updates src/version.ts and gemini-extension.json 
       },
     };
     assert.equal(updatedManifestRaw, `${JSON.stringify(expectedManifest, null, 2)}\n`);
+
+    const updatedServer = JSON.parse(await readFile(path.join(tempDir, 'server.json'), 'utf8')) as {
+      version: string;
+    };
+    assert.equal(updatedServer.version, '2.5.0');
+    const updatedLock = await readFile(path.join(tempDir, 'package-lock.json'), 'utf8');
+    assert.match(updatedLock, /"node": ">=22\.23\.4"/);
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
