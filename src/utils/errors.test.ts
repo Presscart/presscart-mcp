@@ -24,3 +24,26 @@ test('can expose intentionally public HTTP error messages', () => {
     'Bad Request: Mcp-Session-Id header is required'
   );
 });
+
+test('fails closed on non-4xx PresscartApiError statuses such as 3xx redirects', () => {
+  const redirectError = new PresscartApiError(
+    'Presscart API request failed: 302 upstream-secret-detail',
+    302,
+    null
+  );
+
+  assert.equal(formatServerError(redirectError), 'Internal server error');
+});
+
+test('preserves sanitized 4xx PresscartApiError messages outside 401/403/404', () => {
+  const validationError = new PresscartApiError(
+    'Presscart API request failed: 400 Bad Request: invalid fields: name',
+    400,
+    null
+  );
+
+  assert.equal(
+    formatServerError(validationError),
+    'Presscart API request failed: 400 Bad Request: invalid fields: name'
+  );
+});

@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   createPresscartApiClient,
   getSessionAuthInfo,
+  MissingSessionCredentialError,
   requirePermission,
   requireTeamId,
   resolveProfileId,
@@ -171,7 +172,14 @@ test('createPresscartApiClient uses injected options.runtimeEnv without reading 
 test('createPresscartApiClient returns actionable stateless error when credential is missing', () => {
   assert.throws(
     () => createPresscartApiClient(undefined, {}),
-    /No Presscart API credential is bound to the request\. Authenticate with MCP OAuth or send X-Presscart-API-Token on every request when OAuth is disabled\./,
+    (error: unknown) => {
+      assert.ok(error instanceof MissingSessionCredentialError);
+      assert.match(
+        error.message,
+        /No Presscart API credential is bound to the request\. Authenticate with MCP OAuth or send X-Presscart-API-Token on every request when OAuth is disabled\./,
+      );
+      return true;
+    },
   );
   assert.throws(
     () =>
@@ -191,7 +199,14 @@ test('createPresscartApiClient returns actionable stateless error when credentia
           },
         },
       ),
-    /No Presscart API credential is bound to the request\. Authenticate with MCP OAuth or send X-Presscart-API-Token on every request when OAuth is disabled\./,
+    (error: unknown) => {
+      assert.ok(error instanceof MissingSessionCredentialError);
+      assert.match(
+        error.message,
+        /No Presscart API credential is bound to the request\. Authenticate with MCP OAuth or send X-Presscart-API-Token on every request when OAuth is disabled\./,
+      );
+      return true;
+    },
   );
 });
 
