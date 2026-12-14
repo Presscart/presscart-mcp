@@ -69,22 +69,40 @@ Claude-Session: https://claude.ai/code/session_example
   assert.ok(agentTrailerError(report));
 });
 
-test('rejects Generated-by and Generated with Claude Code footers', async () => {
+test('rejects Generated-by and Codex co-author trailers', async () => {
   const generatedBy = await lintMessage(`fix(auth): forward the prompt parameter
 
 Generated-by: Claude Fable 5 <noreply@anthropic.com>
-`);
-  const generatedWith = await lintMessage(`fix(auth): forward the prompt parameter
-
-Generated with Claude Code
 `);
   const codex = await lintMessage(`fix(auth): forward the prompt parameter
 
 Co-authored-by: Codex <noreply@openai.com>
 `);
-  assert.equal(generatedBy.valid, false);
-  assert.equal(generatedWith.valid, false);
-  assert.equal(codex.valid, false);
+  assert.ok(agentTrailerError(generatedBy));
+  assert.ok(agentTrailerError(codex));
+});
+
+test('allows Claude Code mentions that are not attribution trailers', async () => {
+  const sentence = await lintMessage(`fix(auth): forward the prompt parameter
+
+Generated with Claude Code is the stock footer, not a trailer.
+`);
+  const bracketed = await lintMessage(`fix(auth): forward the prompt parameter
+
+Generated with [Claude Code](https://claude.com/claude-code)
+`);
+  const localPart = await lintMessage(`fix(auth): forward the prompt parameter
+
+Co-authored-by: Maria <maria.claude@presscart.com>
+`);
+  const signedOff = await lintMessage(`fix(auth): forward the prompt parameter
+
+Signed-off-by: Jane Doe <jane@example.com>
+`);
+  assert.equal(sentence.valid, true, sentence.errors.map(error => error.message).join('\n'));
+  assert.equal(bracketed.valid, true, bracketed.errors.map(error => error.message).join('\n'));
+  assert.equal(localPart.valid, true, localPart.errors.map(error => error.message).join('\n'));
+  assert.equal(signedOff.valid, true, signedOff.errors.map(error => error.message).join('\n'));
 });
 
 test('allows the 0d68758 message once the Claude trailer is gone', async () => {
