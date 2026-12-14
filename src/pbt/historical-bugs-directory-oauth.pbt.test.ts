@@ -62,6 +62,7 @@ const { createOAuthRouter } = await import('../oauth-router.js');
 const { createServerCardHandler, SERVER_CARD_PATH_SUFFIX } = await import('../server-card.js');
 const { createSupabaseJwkSet, SupabaseOAuthVerifier } = await import('../supabase-oauth.js');
 const { getPresscartAppUrl } = await import('../utils/article-urls.js');
+const { isRecord } = await import('../utils/is-record.js');
 const { teamRoute } = await import('../utils/team-routes.js');
 
 import type { DirectoryProfile, DirectoryToolName } from '../directory/policy.js';
@@ -1155,10 +1156,7 @@ test('PBT [d2d70e7, cd185c6] supabase-oauth.ts: verifier reports configured reso
           const auth = await verifier.verifyAccessToken(jwt);
           assert.equal(auth.resource?.href, canonicalResource.href);
 
-          const metaObj =
-            userMetadata !== null && typeof userMetadata === 'object' && !Array.isArray(userMetadata)
-              ? (userMetadata as Record<string, unknown>)
-              : null;
+          const metaObj = isRecord(userMetadata) ? userMetadata : null;
           const expectedFirst =
             typeof metaObj?.first_name === 'string' && metaObj.first_name.length > 0
               ? metaObj.first_name

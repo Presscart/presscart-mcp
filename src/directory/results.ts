@@ -4,6 +4,7 @@ import {
   safeBuildCampaignArticlePageUrl,
   type AppUrlConfig,
 } from '../utils/article-urls.js';
+import { asRecord } from '../utils/is-record.js';
 import type { AuthInfoLike } from '../utils/tool-context.js';
 import type {
   GetCampaignArticleStatusResult,
@@ -285,11 +286,6 @@ function readPagination(envelope: ApiRecord | undefined): Pagination {
     next_page: readNumber(envelope, 'next_page'),
     previous_page: readNumber(envelope, 'previous_page'),
   };
-}
-
-function asRecord(value: unknown): ApiRecord | undefined {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
-  return value as ApiRecord;
 }
 
 function readRecord(owner: ApiRecord | undefined, key: string) {
