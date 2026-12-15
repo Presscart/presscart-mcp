@@ -324,4 +324,11 @@ test('placementTypeSchema and outlet channel tools accept BROADCAST_TV and DIGIT
     }).success,
     false
   );
+
+  const createDescription = getTool('create_outlet_channel').config.description;
+  const serializedCreateSchema = JSON.stringify(getTool('create_outlet_channel').config.inputSchema);
+  assert.doesNotMatch(createDescription, /Non-website channels should use placement_type=null/i);
+  assert.doesNotMatch(serializedCreateSchema, /Use null for non-website channels/i);
+  assert.match(createDescription, /BROADCAST_TV/);
+  assert.match(createDescription, /DIGITAL_TV/);
 });

@@ -145,7 +145,7 @@ Guide buyers from paid, unassigned placements through campaign setup, questionna
 ## Compliance checks and manual review
 
 1. Call \`start_article_compliance_check\` on a titled client-written draft. A running check for the same draft is reused automatically.
-   - Handle expected errors clearly: \`400\` (missing title -> \`rename_article\`), \`403\` (Presscart-written draft or insufficient access, e.g. \`COMPLIANCE_CHECK_NOT_CLIENT_DOCUMENT\`), \`409 NO_DRAFT_DOCUMENT\` (upload draft first), \`429\` (rate-limited -> inspect \`next_allowed_at\` via \`get_article_compliance_check\`).
+   - Handle expected errors clearly: \`400\` (missing title -> \`rename_article\`), \`403\` (Presscart-written draft or insufficient access), \`409 NO_DRAFT_DOCUMENT\` (upload draft first), \`429\` (rate-limited -> inspect \`next_allowed_at\` via \`get_article_compliance_check\`).
 2. Poll \`get_article_compliance_check\` at modest intervals while \`state\` is \`queued\` or \`checking\`; do not call \`start_article_compliance_check\` repeatedly while running.
 3. Explain outcomes clearly: compliance findings (including claims and other findings) are advisory and do not block \`submit_article\` (\`pending-publishing\`). Users may optionally revise the draft (\`replace_article_file\` + \`start_article_compliance_check\`), request manual Presscart review, or proceed to publishing once confirmed.
 4. If the user asks Presscart to manually review findings, **confirm first** because \`request_compliance_check_review\` posts a public article comment attributed to the signed-in user and notifies the review team. For claim findings, pass \`claims[].id\` in \`issue_ids\` — **never** \`claims[].issue_id\` (which returns \`422 UNKNOWN_PRESS_RELEASE_ISSUES\`).
@@ -153,7 +153,7 @@ Guide buyers from paid, unassigned placements through campaign setup, questionna
 ## Submitting articles
 
 1. **Always confirm explicitly with the user before calling \`submit_article\`.**
-2. Use \`action="draft-ready-for-review"\` to submit a draft for review (for client-written drafts, this starts a background compliance check when applicable; handle \`400\` missing draft or title, \`403 COMPLIANCE_CHECK_NOT_CLIENT_DOCUMENT\` for Presscart-written drafts, and \`429\` \`next_allowed_at\` rate limits).
+2. Use \`action="draft-ready-for-review"\` to submit a draft for review (for client-written drafts, this starts a background compliance check when applicable; handle \`400\` missing draft or title, \`403\` for Presscart-written drafts or insufficient access, and \`429\` rate limits by inspecting \`next_allowed_at\` via \`get_article_compliance_check\`).
 3. Use \`action="pending-publishing"\` only after the user approves the draft for publishing. Compliance findings are advisory and do not block \`pending-publishing\`; \`submit_article\` returns \`409 COMPLIANCE_CHECK_RUNNING\` only while a compliance scan is actively \`queued\` or \`checking\`.
 
 ## Rules
@@ -305,7 +305,7 @@ Manage a publisher team's onboarding, outlets, ownership verification, distribut
 ## Distribution channels
 
 - Call \`list_outlet_channels\` before updating or linking products.
-- Use \`create_outlet_channel\` and \`update_outlet_channel\` across all supported channel types (including \`OTHER\`) and placement types (\`FULL_FEATURE\`, \`PRESS_RELEASE\`, \`MENTION\`, \`QUOTE\`, \`BROADCAST_TV\`, and \`DIGITAL_TV\`). Use \`placement_type: null\` for non-website channels and active \`disclaimer_id\` UUIDs from \`list_disclaimers\`. Presscart measures DR and DA automatically; never try to set them.
+- Use \`create_outlet_channel\` and \`update_outlet_channel\` across all supported channel types (including \`OTHER\`) and placement types (\`FULL_FEATURE\`, \`PRESS_RELEASE\`, \`MENTION\`, \`QUOTE\`, \`BROADCAST_TV\`, and \`DIGITAL_TV\`). Use \`placement_type: null\` when no placement type applies (\`OTHER\` channels can use \`BROADCAST_TV\` or \`DIGITAL_TV\`), and use active \`disclaimer_id\` UUIDs from \`list_disclaimers\`. Presscart measures DR and DA automatically; never try to set them.
 - Always confirm explicitly with the user before calling \`delete_outlet_channel\`.
 
 ## Products

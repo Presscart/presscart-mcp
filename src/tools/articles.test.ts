@@ -386,10 +386,11 @@ test('compliance check tools and submit_article describe advisory findings and p
     assert.match(description, /do not block submit_article/i, name);
     assert.match(description, /409 COMPLIANCE_CHECK_RUNNING/, name);
     assert.match(description, /409 NO_DRAFT_DOCUMENT/, name);
-    assert.match(description, /COMPLIANCE_CHECK_NOT_CLIENT_DOCUMENT/, name);
+    assert.match(description, /403 for a Presscart-written draft or insufficient access/, name);
     assert.match(description, /400.*missing title/i, name);
     assert.match(description, /429/, name);
     assert.match(description, /next_allowed_at/, name);
+    assert.doesNotMatch(description, /COMPLIANCE_CHECK_NOT_CLIENT_DOCUMENT/, name);
     assert.doesNotMatch(description, /must pass before submit_article/i, name);
   }
 
@@ -402,9 +403,10 @@ test('compliance check tools and submit_article describe advisory findings and p
   assert.match(description, /advisory/i);
   assert.match(description, /do not block pending-publishing/i);
   assert.match(description, /409 COMPLIANCE_CHECK_RUNNING/);
-  assert.match(description, /403 COMPLIANCE_CHECK_NOT_CLIENT_DOCUMENT/);
+  assert.match(description, /403 for a Presscart-written draft or insufficient access/);
   assert.match(description, /429/);
-  assert.match(description, /next_allowed_at/);
+  assert.match(description, /read next_allowed_at with get_article_compliance_check/i);
+  assert.doesNotMatch(description, /COMPLIANCE_CHECK_NOT_CLIENT_DOCUMENT/);
   assert.doesNotMatch(
     description,
     /COMPLIANCE_CHECK_REQUIRED|COMPLIANCE_CHECK_FAILED|COMPLIANCE_CHECK_NEEDS_FIXES|PRESS_RELEASE_RECHECK_REQUIRED/
