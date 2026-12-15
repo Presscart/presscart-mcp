@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
+import { withMediaListAccessGuidance } from '../utils/media-list-access.js';
 import { normalizePriceFields } from '../utils/price-fields.js';
 import { appendQueryFilters } from '../utils/query-filters.js';
 import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
@@ -507,7 +508,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
     {
       title: 'List Publications',
       description:
-        'List buyer marketplace publications (outlets) available for paid placements, with nested purchasable placements[] (including product_id, price in USD dollars, and optional basic_price regular price when pro-discounted). Use this for marketplace discovery and purchase planning, not for managing publisher-owned outlets or products. Start with the default limit=25 and paginate or refine filters rather than over-fetching. Prefer structured filters (tags, audience_tags, niches, channel_types, placement_types, min_price/max_price, min_da/max_da, min_dr/max_dr, min_monthly_visits, min_tat/max_tat, disclaimer_ids, country/state/city, is_do_follow, is_indexed, llm_aeo) without search when browsing by criteria; when using search (3+ chars triggers AI semantic ranking), make one concise query rather than looping variations. Call get_publication only for shortlisted outlet_ids before final recommendations or ordering. If the user is planning to buy and wants Presscart internal writers to write the article, call list_add_ons before create_order so you can recommend a writing add-on. All prices (placements[].price, placements[].basic_price, and min_price/max_price filters) are Presscart USD dollar amounts, not Stripe cents; do not divide by 100 or round as cents.',
+        'List buyer marketplace publications (outlets) available for paid placements, with nested purchasable placements[] (including product_id, price in USD dollars, and optional basic_price regular price when pro-discounted). Use this for marketplace discovery and purchase planning, not for managing publisher-owned outlets or products. Start with the default limit=25 and paginate or refine filters rather than over-fetching. Prefer structured filters (tags, audience_tags, niches, channel_types, placement_types, min_price/max_price, min_da/max_da, min_dr/max_dr, min_monthly_visits, min_tat/max_tat, disclaimer_ids, country/state/city, is_do_follow, is_indexed, llm_aeo) without search when browsing by criteria; when using search (3+ chars triggers AI semantic ranking), make one concise query rather than looping variations. Call get_publication only for shortlisted outlet_ids before final recommendations or ordering. If the user is planning to buy and wants Presscart internal writers to write the article, call list_add_ons before create_order so you can recommend a writing add-on. All prices (placements[].price, placements[].basic_price, and min_price/max_price filters) are Presscart USD dollar amounts, not Stripe cents; do not divide by 100 or round as cents. Requires media list access: before calling, you can check get_team for has_media_list_access and relay media_list_access_guidance when false. Follow the 403 error guidance instead of retrying if this tool returns 403.',
       inputSchema: listPublicationsInputSchema,
       outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_publications,
       annotations: readOnlyTool,
@@ -517,7 +518,10 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       const api = createPresscartApiClient(extra, options);
       const { team_slug, filters, ...params } = input;
       const query = appendQueryFilters({ ...params, limit: input.limit ?? 25 }, filters);
-      const response = await api.get(teamRoute(team_slug, '/outlets/marketplace'), query);
+      const response = await withMediaListAccessGuidance(
+        () => api.get(teamRoute(team_slug, '/outlets/marketplace'), query),
+        { api, teamSlug: team_slug, runtimeEnv: options.runtimeEnv }
+      );
       return jsonResult(sanitizeSensitiveFields(response, { stripMarketplacePrivateFields: true }));
     }
   );
@@ -602,7 +606,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
     {
       title: 'Get Publication',
       description:
-        'Fetch one buyer marketplace publication by outlet_id UUID along with all its purchasable placements (products[]). Returns full publication metrics (domain_authority, domain_ranking, monthly_visits, ai_citations_*, median_publish_days, median_publish_sample_size, us_search_visits, ai_crawlers_*, referring_domains, spam_score, domain_registered_year, is_indexed and *_checked_at timestamps), editorial_requirements, niches, channels, and per-placement product_id, prices, submission_requirements, files, and add_ons. Use this for shortlisted outlet_ids from list_publications, especially before final recommendations or create_order; do not call this for every search result. Price fields are returned as prices[].price in USD, with prices[].display_price formatted for display. These are Presscart currency amounts in USD dollars, not Stripe unit_amount cent values; do not divide by 100 or round as cents. Use default_price, or the prices[] item with is_default_price=true, unless the user explicitly asks for a specific tier such as basic.',
+        'Fetch one buyer marketplace publication by outlet_id UUID along with all its purchasable placements (products[]). Returns full publication metrics (domain_authority, domain_ranking, monthly_visits, ai_citations_*, median_publish_days, median_publish_sample_size, us_search_visits, ai_crawlers_*, referring_domains, spam_score, domain_registered_year, is_indexed and *_checked_at timestamps), editorial_requirements, niches, channels, and per-placement product_id, prices, submission_requirements, files, and add_ons. Use this for shortlisted outlet_ids from list_publications, especially before final recommendations or create_order; do not call this for every search result. Price fields are returned as prices[].price in USD, with prices[].display_price formatted for display. These are Presscart currency amounts in USD dollars, not Stripe unit_amount cent values; do not divide by 100 or round as cents. Use default_price, or the prices[] item with is_default_price=true, unless the user explicitly asks for a specific tier such as basic. Requires media list access: before calling, you can check get_team for has_media_list_access and relay media_list_access_guidance when false. Follow the 403 error guidance instead of retrying if this tool returns 403.',
       inputSchema: getPublicationInputSchema,
       outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_publication,
       annotations: readOnlyTool,
@@ -610,8 +614,9 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
     async (input, extra) => {
       requirePermission(extra, options, 'products.read');
       const api = createPresscartApiClient(extra, options);
-      const response = await api.get(
-        teamRoute(input.team_slug, `/outlets/marketplace/${input.outlet_id}/products`)
+      const response = await withMediaListAccessGuidance(
+        () => api.get(teamRoute(input.team_slug, `/outlets/marketplace/${input.outlet_id}/products`)),
+        { api, teamSlug: input.team_slug, runtimeEnv: options.runtimeEnv }
       );
       return jsonResult(
         sanitizeSensitiveFields(normalizePriceFields(response), {
