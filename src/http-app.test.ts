@@ -403,6 +403,81 @@ test('canonical /mcp with OAuth challenges unauthenticated POST/GET/DELETE with 
   assert.equal(((await metadata.json()) as { resource: string }).resource, MCP_SERVER_URL.href);
 });
 
+test('OAuth discovery regression: anonymous /mcp is challenged with the path-specific metadata URL, that URL resolves without auth, and only authenticated callers enumerate tools', async () => {
+  stubApi();
+  const { base } = await start(
+    baseConfig({
+      oauth: oauthConfig({
+        'buyer-only': { has_publisher_team: false },
+        'publisher-user': { has_publisher_team: true },
+      }),
+    }),
+  );
+  const toolsListBody = { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} };
+
+  // 1. Anonymous and bad-token callers are challenged on both protocol eras and never see tools.
+  const challenged = {
+    'anonymous initialize': await sendMcp(base, '/mcp', { body: initializeRequest() }),
+    'anonymous 2025-11-25 tools/list': await sendMcp(base, '/mcp', {
+      body: toolsListBody,
+      headers: legacyProtocolHeaders(),
+    }),
+    'anonymous 2026-07-28 tools/list': await sendModernMcp(base, '/mcp', 'tools/list'),
+    'invalid token tools/list': await sendModernMcp(base, '/mcp', 'tools/list', {}, {
+      authorization: 'Bearer not-a-real-token',
+    }),
+  };
+  const advertisedMetadataUrls = new Set<string>();
+  for (const [label, response] of Object.entries(challenged)) {
+    assert.equal(response.status, 401, label);
+    const challenge = response.headers.get('www-authenticate') ?? '';
+    assert.match(challenge, /^Bearer /i, label);
+    const metadataUrl = /resource_metadata="([^"]+)"/.exec(challenge)?.[1];
+    assert.ok(metadataUrl, `${label} should advertise resource_metadata`);
+    advertisedMetadataUrls.add(metadataUrl);
+    assert.doesNotMatch(JSON.stringify(response.body), /list_product_listings|get_team/, label);
+  }
+
+  // 2. Every challenge advertises the same path-specific discovery URL (RFC 9728), not the bare well-known root.
+  assert.deepEqual([...advertisedMetadataUrls], [
+    'https://mcp.presscart.test/.well-known/oauth-protected-resource/mcp',
+  ]);
+
+  // 3. A client that follows the advertised URL without credentials gets the metadata for this exact resource.
+  const [advertised] = [...advertisedMetadataUrls];
+  assert.ok(advertised);
+  const metadataResponse = await fetch(`${base}${new URL(advertised).pathname}`);
+  assert.equal(metadataResponse.status, 200);
+  assert.match(metadataResponse.headers.get('content-type') ?? '', /application\/json/);
+  assert.deepEqual(await metadataResponse.json(), {
+    resource: MCP_SERVER_URL.href,
+    authorization_servers: ['https://project.supabase.co/auth/v1'],
+    scopes_supported: ['profile'],
+    bearer_methods_supported: ['header'],
+    resource_name: 'Presscart MCP',
+  });
+
+  // 4. Authenticated callers enumerate tools: 63 for a buyer-only account, all 86 for a publisher.
+  const buyerTools = await listToolNames(base, '/mcp', { authorization: 'Bearer buyer-only' });
+  assert.equal(buyerTools.length, CLIENT_ONLY_TOOL_COUNT);
+  assert.equal(CLIENT_ONLY_TOOL_COUNT, 63);
+  for (const name of ['list_teams', 'get_team', 'list_product_listings', 'get_product_listing']) {
+    assert.ok(buyerTools.includes(name), `buyer tools should include ${name}`);
+  }
+  assert.equal(buyerTools.includes('list_outlets'), false);
+
+  const publisherTools = await listToolNames(base, '/mcp', { authorization: 'Bearer publisher-user' });
+  assert.equal(publisherTools.length, LEGACY_TOOL_COUNT);
+  assert.equal(LEGACY_TOOL_COUNT, 86);
+  assert.ok(publisherTools.includes('list_outlets'));
+
+  const modernBuyerTools = await sendModernMcp(base, '/mcp', 'tools/list', {}, {
+    authorization: 'Bearer buyer-only',
+  });
+  assert.equal(modernBuyerTools.status, 200);
+  assert.equal(readResult(modernBuyerTools.body, 'tools').length, CLIENT_ONLY_TOOL_COUNT);
+});
+
 const CHALLENGE_PATH = '/.well-known/openai-apps-challenge';
 const CHALLENGE_TOKEN = 'openai-challenge-placeholder';
 
