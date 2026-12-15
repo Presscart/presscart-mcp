@@ -8,7 +8,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
 
 COPY tsconfig.json tsconfig.build.json ./
-COPY gemini-extension.json ./
+COPY gemini-extension.json server.json ./
 COPY scripts ./scripts
 COPY src ./src
 RUN npm run build
