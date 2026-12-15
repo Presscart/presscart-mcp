@@ -19,6 +19,7 @@ process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 
 const { createPresscartMcpServer } = await import('../server.js');
 const { registerOutletChannelTools } = await import('./outlet-channels.js');
+const { placementTypeSchema } = await import('./schemas.js');
 
 const getTool = (name: string) =>
   getRegisteredTool<ToolInputSchema>(registerOutletChannelTools, name);
@@ -260,4 +261,67 @@ test('create_outlet_channel and update_outlet_channel descriptions instruct call
   assert.match(createDescription, /disclaimer_id/);
   assert.match(updateDescription, /list_disclaimers/);
   assert.match(updateDescription, /disclaimer_id/);
+});
+
+test('placementTypeSchema and outlet channel tools accept BROADCAST_TV and DIGITAL_TV and reject LISTICLE', () => {
+  const validPlacementTypes = [
+    'FULL_FEATURE',
+    'PRESS_RELEASE',
+    'MENTION',
+    'QUOTE',
+    'BROADCAST_TV',
+    'DIGITAL_TV',
+  ] as const;
+
+  for (const placementType of validPlacementTypes) {
+    assert.equal(placementTypeSchema.safeParse(placementType).success, true, placementType);
+  }
+  assert.equal(placementTypeSchema.safeParse('LISTICLE').success, false);
+
+  const createSchema = toInputSchema(getTool('create_outlet_channel').config.inputSchema);
+  const updateSchema = toInputSchema(getTool('update_outlet_channel').config.inputSchema);
+  const outletId = '55555555-5555-4555-8555-555555555555';
+  const channelId = '66666666-6666-4666-8666-666666666666';
+
+  for (const placementType of ['BROADCAST_TV', 'DIGITAL_TV', null] as const) {
+    assert.equal(
+      createSchema.safeParse({
+        team_slug: 'acme-media',
+        outlet_id: outletId,
+        channel_type: 'OTHER',
+        placement_type: placementType,
+      }).success,
+      true,
+      `create ${String(placementType)}`
+    );
+    assert.equal(
+      updateSchema.safeParse({
+        team_slug: 'acme-media',
+        outlet_id: outletId,
+        channel_id: channelId,
+        placement_type: placementType,
+      }).success,
+      true,
+      `update ${String(placementType)}`
+    );
+  }
+
+  assert.equal(
+    createSchema.safeParse({
+      team_slug: 'acme-media',
+      outlet_id: outletId,
+      channel_type: 'WEBSITE',
+      placement_type: 'LISTICLE',
+    }).success,
+    false
+  );
+  assert.equal(
+    updateSchema.safeParse({
+      team_slug: 'acme-media',
+      outlet_id: outletId,
+      channel_id: channelId,
+      placement_type: 'LISTICLE',
+    }).success,
+    false
+  );
 });

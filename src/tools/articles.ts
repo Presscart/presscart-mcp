@@ -64,9 +64,9 @@ const complianceCheckInputShape = {
 const complianceCheckInputSchema = z.object(complianceCheckInputShape);
 
 const complianceCheckGuidance =
-  'Claims findings are advisory and carry no points. The current client-written draft must pass before submit_article can move it to pending-publishing. ' +
+  'Compliance findings (including claims and other findings) are advisory and do not block submit_article (pending-publishing), though submit_article still returns 409 COMPLIANCE_CHECK_RUNNING while a compliance scan is actively queued or checking. ' +
   'If a finished check has findings the user wants Presscart to review manually, confirm with the user and call request_compliance_check_review. ' +
-  'Starting a check can return 400 for a missing title, 403 for a Presscart-written draft or insufficient access, and 409 NO_DRAFT_DOCUMENT for a missing draft. ' +
+  'Starting a check can return 400 for a missing title, 403 for a Presscart-written draft or insufficient access (COMPLIANCE_CHECK_NOT_CLIENT_DOCUMENT), and 409 NO_DRAFT_DOCUMENT for a missing draft. ' +
   'A 429 means checks were requested too often. Read next_allowed_at with get_article_compliance_check before trying again.';
 
 export function registerArticleTools(server: McpServer, options: ServerOptions) {
@@ -369,9 +369,9 @@ export function registerArticleTools(server: McpServer, options: ServerOptions) 
       title: 'Submit Article',
       description:
         'Submit only after the user confirms the article is ready for the requested step. Use draft-ready-for-review to request review. ' +
-        'For a draft the user wrote, this starts a background compliance check. The article enters scanning-for-compliance and moves to draft-ready-for-review only after it passes. ' +
-        'Poll get_article_compliance_check for progress and findings. If the article enters needs-compliance-fixes, fix the draft, upload the revision with replace_article_file, and run start_article_compliance_check again. ' +
-        'Use pending-publishing after the user approves the draft for publishing. Until a client-written draft passes, this action returns 409 with COMPLIANCE_CHECK_REQUIRED, COMPLIANCE_CHECK_RUNNING, COMPLIANCE_CHECK_FAILED, COMPLIANCE_CHECK_NEEDS_FIXES, or PRESS_RELEASE_RECHECK_REQUIRED.',
+        'For a draft the user wrote, this starts a background compliance check when applicable: the article enters scanning-for-compliance and moves to draft-ready-for-review if it passes or needs-compliance-fixes if findings are flagged (returns 400 for a missing draft or title, 403 COMPLIANCE_CHECK_NOT_CLIENT_DOCUMENT for a Presscart-written draft or insufficient access, and 429 with next_allowed_at if rate-limited). ' +
+        'Poll get_article_compliance_check for progress and findings. Findings (including claims and other findings) are advisory and do not block pending-publishing; if the article enters needs-compliance-fixes, the user can optionally revise the draft, upload the revision with replace_article_file, and run start_article_compliance_check again, or proceed once confirmed. ' +
+        'Use pending-publishing after the user approves the draft for publishing. Compliance findings do not block pending-publishing; this action returns 409 COMPLIANCE_CHECK_RUNNING only while a compliance scan is actively queued or checking.',
       inputSchema: z.object({
         team_slug: teamSlugSchema,
         article_id: uuidSchema,

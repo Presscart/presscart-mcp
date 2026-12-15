@@ -50,7 +50,12 @@ const outletPayloadSchema = {
   country: z.string().nullable(),
   state: z.string().nullable(),
   city: z.string().nullable(),
-  is_indexed: z.boolean(),
+  is_indexed: z
+    .boolean()
+    .optional()
+    .describe(
+      'Optional; Presscart verifies Google indexing automatically, so this field may be omitted.'
+    ),
   has_author: z.boolean(),
   has_date: z.boolean(),
   tags: z.array(outletTagSchema),
@@ -141,7 +146,7 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Create Outlet',
       description:
-        'Create an outlet for the selected team. The API associates it with the authenticated publisher provider team. Collect the outlet name, website URL, location fields, index/date/author flags, and tag IDs before calling this tool. Call list_tags first to look up valid active tag_id UUIDs. Use status=DRAFT when the user wants to save without submitting for review.',
+        'Create an outlet for the selected team. The API associates it with the authenticated publisher provider team. Collect the outlet name, website URL, location fields, date/author flags, and tag IDs before calling this tool (is_indexed is optional because Presscart verifies Google indexing automatically). Call list_tags first to look up valid active tag_id UUIDs. Use status=DRAFT when the user wants to save without submitting for review.',
       inputSchema: z.object({
         team_slug: teamSlugSchema,
         ...outletPayloadSchema,
@@ -164,7 +169,7 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Update Outlet',
       description:
-        'Update an outlet owned by the selected team (PUT). Send the full outlet payload, not just changed fields — PUT replaces tags if omitted, so always call get_outlet first and include existing tags, and call list_tags to look up valid active tag_id UUIDs when adding or changing tags. For editorial_requirements, omit the field to keep existing editorial rules unchanged, or pass null to clear them. Use status=DRAFT to keep it as a draft, or status=ACTIVE only when the user explicitly wants to submit it for review and get_publisher_agreement_status shows the publisher agreement is signed. It is not live until Presscart approves it. Report the returned status to the user: a submit returns PENDING_REVIEW, whether or not the agreement is signed. PENDING_AGREEMENT is set later, only if Presscart approves the outlet while the agreement is still unsigned. Do not say it is live. When Presscart approves, every linked product is switched on, so use set_product_active afterwards for any product that should stay off.',
+        'Update an outlet owned by the selected team (PUT). Send the full outlet payload, not just changed fields — PUT replaces tags if omitted, so always call get_outlet first and include existing tags, and call list_tags to look up valid active tag_id UUIDs when adding or changing tags. is_indexed is optional because Presscart verifies Google indexing automatically. For editorial_requirements, omit the field to keep existing editorial rules unchanged, or pass null to clear them. Use status=DRAFT to keep it as a draft, or status=ACTIVE only when the user explicitly wants to submit it for review and get_publisher_agreement_status shows the publisher agreement is signed. It is not live until Presscart approves it. Report the returned status to the user: a submit returns PENDING_REVIEW, whether or not the agreement is signed. PENDING_AGREEMENT is set later, only if Presscart approves the outlet while the agreement is still unsigned. Do not say it is live. When Presscart approves, every linked product is switched on, so use set_product_active afterwards for any product that should stay off.',
       inputSchema: z.object({
         team_slug: teamSlugSchema,
         outlet_id: uuidSchema,

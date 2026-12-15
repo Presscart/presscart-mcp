@@ -19,6 +19,7 @@ import {
   channelTypeSchema,
   outletNicheSchema,
   paginationSchema,
+  placementTypeSchema,
   sortSchema,
   teamSlugSchema,
   uuidSchema,
@@ -120,15 +121,6 @@ const submissionRequirementsSchema = z.strictObject({
   other_requirements: plainTextListSchema,
 });
 
-const marketplacePlacementTypeSchema = z.enum([
-  'FULL_FEATURE',
-  'PRESS_RELEASE',
-  'MENTION',
-  'QUOTE',
-  'BROADCAST_TV',
-  'DIGITAL_TV',
-]);
-
 const llmAeoSchema = z.enum(['YES', 'NO', 'MAYBE', 'DISCRETE']);
 
 const PUBLICATIONS_RANGE_PAIRS = [
@@ -224,7 +216,7 @@ const publicationsFiltersSchema = z
       .optional()
       .describe('Filter by distribution channel types.'),
     placement_types: z
-      .array(marketplacePlacementTypeSchema)
+      .array(placementTypeSchema)
       .min(1)
       .max(6)
       .optional()

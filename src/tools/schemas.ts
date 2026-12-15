@@ -31,7 +31,8 @@ export const placementTypeSchema = z.enum([
   'PRESS_RELEASE',
   'MENTION',
   'QUOTE',
-  'LISTICLE',
+  'BROADCAST_TV',
+  'DIGITAL_TV',
 ]);
 
 export const outletNicheSchema = z.enum([

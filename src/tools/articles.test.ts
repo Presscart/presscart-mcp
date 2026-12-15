@@ -379,13 +379,37 @@ test('request_compliance_check_review surfaces 422 UNKNOWN_PRESS_RELEASE_ISSUES 
   }
 });
 
-test('submit_article describes the compliance check and how to act on its result', () => {
+test('compliance check tools and submit_article describe advisory findings and preserve actual refusals', () => {
+  for (const name of ['get_article_compliance_check', 'start_article_compliance_check'] as const) {
+    const { description } = getTool(name).config;
+    assert.match(description, /advisory/i, name);
+    assert.match(description, /do not block submit_article/i, name);
+    assert.match(description, /409 COMPLIANCE_CHECK_RUNNING/, name);
+    assert.match(description, /409 NO_DRAFT_DOCUMENT/, name);
+    assert.match(description, /COMPLIANCE_CHECK_NOT_CLIENT_DOCUMENT/, name);
+    assert.match(description, /400.*missing title/i, name);
+    assert.match(description, /429/, name);
+    assert.match(description, /next_allowed_at/, name);
+    assert.doesNotMatch(description, /must pass before submit_article/i, name);
+  }
+
   const { description } = getTool('submit_article').config;
   assert.match(description, /confirm/i);
   assert.match(description, /compliance check/i);
   assert.match(description, /get_article_compliance_check/);
   assert.match(description, /needs-compliance-fixes/);
   assert.match(description, /replace_article_file/);
+  assert.match(description, /advisory/i);
+  assert.match(description, /do not block pending-publishing/i);
+  assert.match(description, /409 COMPLIANCE_CHECK_RUNNING/);
+  assert.match(description, /403 COMPLIANCE_CHECK_NOT_CLIENT_DOCUMENT/);
+  assert.match(description, /429/);
+  assert.match(description, /next_allowed_at/);
+  assert.doesNotMatch(
+    description,
+    /COMPLIANCE_CHECK_REQUIRED|COMPLIANCE_CHECK_FAILED|COMPLIANCE_CHECK_NEEDS_FIXES|PRESS_RELEASE_RECHECK_REQUIRED/
+  );
+  assert.doesNotMatch(description, /Until a client-written draft passes/i);
 });
 
 test('list_publisher_articles sets article_page_url to null for rows with empty or invalid IDs instead of failing the page', async () => {
