@@ -739,7 +739,7 @@ const NDA_GUIDANCE = /usually means the media-list NDA has not been accepted yet
 function assertDeniedTeamLookupGuidance(text: string, label?: string) {
   assert.match(
     text,
-    /Marketplace access was denied and the team lookup could not be authorized/,
+    /Marketplace access was denied and the team lookup was rejected/,
     label
   );
   assert.match(
@@ -837,6 +837,7 @@ test('buyer-only MCP server returns NDA guidance without leaking raw team fields
             'pro_pricing_enabled',
             'can_access_paid_media_list',
             'agreement_signed_at',
+            'stripe_customer_id',
             'cus_secret_123',
           ]) {
             assert.equal(text.includes(leaked), false, `${name} should not expose ${leaked}`);
@@ -1149,10 +1150,10 @@ for (const [name, input] of [
     assert.equal(calls.length, 2);
   });
 
-  test(`${name} directs callers to verify permissions when team lookup is denied`, async () => {
-    for (const status of [401, 403, 404]) {
+  test(`${name} directs callers to verify permissions when team lookup is rejected with a permanent 4xx`, async () => {
+    for (const status of [400, 401, 403, 404, 422]) {
       const { calls, error } = await callTool(request =>
-        marketplaceForbidden(request, jsonResponse({ message: 'Insufficient permissions' }, status))
+        marketplaceForbidden(request, jsonResponse({ message: 'Rejected' }, status))
       );
 
       assert.ok(error instanceof PresscartApiError, String(status));
@@ -1165,6 +1166,15 @@ for (const [name, input] of [
 
   test(`${name} points to get_team when the 403 cannot be attributed due to transient lookup failure or omitted entitlement`, async () => {
     const cases: Array<[string, (request: RecordedRequest) => Response]> = [
+      [
+        '408 team lookup timeout',
+        request => marketplaceForbidden(request, jsonResponse({ message: 'Request Timeout' }, 408)),
+      ],
+      [
+        '429 team lookup rate limit',
+        request =>
+          marketplaceForbidden(request, jsonResponse({ message: 'Too Many Requests' }, 429)),
+      ],
       [
         '500 team lookup',
         request => marketplaceForbidden(request, jsonResponse({ message: 'Server error' }, 500)),
@@ -1217,8 +1227,10 @@ test('marketplace tool descriptions tell agents how to handle a media list 403',
   for (const name of ['list_publications', 'get_publication']) {
     const { description } = getProductTool(name).config;
     assert.match(description, /Requires media list access/, name);
+    assert.match(description, /Follow the 403 error guidance/, name);
     assert.match(description, /get_team/, name);
     assert.match(description, /has_media_list_access/, name);
     assert.match(description, /media_list_access_guidance/, name);
+    assert.match(description, /instead of retrying/, name);
   }
 });

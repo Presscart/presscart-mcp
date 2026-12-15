@@ -6,10 +6,15 @@ import { teamBySlugRoute } from './team-routes.js';
 // Only agency teams unlock the media list by accepting the NDA; see the API's
 // services/agreement/get-has-media-list-access.ts.
 const NDA_TEAM_TYPE = 'agency';
-const TEAM_LOOKUP_DENIED_STATUSES = new Set([401, 403, 404]);
 
-function isTeamLookupDenied(error: unknown): boolean {
-  return error instanceof PresscartApiError && TEAM_LOOKUP_DENIED_STATUSES.has(error.status);
+function isPermanentTeamLookupFailure(error: unknown): boolean {
+  return (
+    error instanceof PresscartApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408 &&
+    error.status !== 429
+  );
 }
 
 /**
@@ -65,8 +70,8 @@ export async function withMediaListAccessGuidance<T>(
     try {
       team = await context.api.get<unknown>(teamBySlugRoute(context.teamSlug));
     } catch (lookupError) {
-      if (isTeamLookupDenied(lookupError)) {
-        const guidance = `Marketplace access was denied and the team lookup could not be authorized, so media list access could not be confirmed. Verify team membership, team_slug, and marketplace/team permissions (or ask the user to verify access in Presscart at ${getPresscartAppUrl(context.runtimeEnv)}). Do not retry the denied request or get_team with the same credentials.`;
+      if (isPermanentTeamLookupFailure(lookupError)) {
+        const guidance = `Marketplace access was denied and the team lookup was rejected, so media list access could not be confirmed. Verify team membership, team_slug, and marketplace/team permissions (or ask the user to verify access in Presscart at ${getPresscartAppUrl(context.runtimeEnv)}). Do not retry the denied request or get_team with the same credentials.`;
         throw new PresscartApiError(`${error.message}. ${guidance}`, error.status, error.body);
       }
     }
