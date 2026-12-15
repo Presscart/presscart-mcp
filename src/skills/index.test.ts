@@ -104,6 +104,13 @@ test('all-mode MCP server exposes all 6 skills via skills/list and verified reso
     }
 
     const orderSkill = contentByName.get('discover-and-order-placements') ?? '';
+    assert.match(orderSkill, /list_publications/);
+    assert.match(orderSkill, /get_publication/);
+    assert.doesNotMatch(orderSkill, /list_product_listings/);
+    assert.doesNotMatch(orderSkill, /get_product_listing/);
+    assert.match(orderSkill, /audience_tags/);
+    assert.match(orderSkill, /disclaimer_ids/);
+    assert.match(orderSkill, /min_monthly_visits/);
     assert.match(orderSkill, /idempotency_key/);
     assert.match(orderSkill, /409 DUPLICATE_CREDIT_ORDER/);
     assert.match(orderSkill, /409 idempotency_key_in_flight/);
