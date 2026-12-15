@@ -856,7 +856,7 @@ test('PBT [70704f1] outlets.ts: get_outlet_authorization maps ONLY exact 404 "Ou
 // 5. Products Tools (src/tools/products.ts)
 // ============================================================================
 
-test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_delivery_days (null when omitted), update_product preserves paired/null/omitted delivery bounds and rejects one-sided or inverted numeric bounds, list_product_listings defaults limit=100', async () => {
+test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_delivery_days (null when omitted), update_product preserves paired/null/omitted delivery bounds and rejects one-sided or inverted numeric bounds, list_publications defaults limit=25 and validates strict filters while buyer publication tools never leak private fields', async () => {
   const deliveryDayArb = fc.oneof(
     fc.constant(undefined),
     fc.constant(null),
@@ -978,12 +978,176 @@ test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_de
     { numRuns: 25 },
   );
 
-  // f41af68: list_product_listings defaults limit to 100 when omitted
-  const listRes = await callMcpTool('list_product_listings', { team_slug: TEAM_SLUG }, () =>
+  // list_publications defaults limit to 25 when omitted and hits /outlets/marketplace
+  const listRes = await callMcpTool('list_publications', { team_slug: TEAM_SLUG }, () =>
     jsonResponse({ records: [] }),
   );
   assert.equal(listRes.isError, false);
-  assert.equal(listRes.calls[0]?.url.searchParams.get('limit'), '100');
+  assert.equal(listRes.calls[0]?.url.pathname, `/teams/${TEAM_SLUG}/outlets/marketplace`);
+  assert.equal(listRes.calls[0]?.url.searchParams.get('limit'), '25');
+
+  // Strict filters reject deprecated/unsupported keys such as outlet_list_id locally with 0 API calls
+  const unsupportedFilterRes = await callMcpTool(
+    'list_publications',
+    { team_slug: TEAM_SLUG, filters: { outlet_list_id: OUTLET_ID } },
+    () => jsonResponse({ records: [] }),
+  );
+  assert.equal(unsupportedFilterRes.isError, true);
+  assert.equal(unsupportedFilterRes.calls.length, 0);
+
+  // Inverted numeric filter ranges in list_publications must always be rejected locally with 0 API calls
+  const invertedRangeArb = fc.oneof(
+    fc
+      .integer({ min: 0, max: 9999 })
+      .chain(max =>
+        fc.integer({ min: max + 1, max: 10_000 }).map(min => ({ min_price: min, max_price: max })),
+      ),
+    fc
+      .integer({ min: 0, max: 99 })
+      .chain(max => fc.integer({ min: max + 1, max: 100 }).map(min => ({ min_da: min, max_da: max }))),
+    fc
+      .integer({ min: 0, max: 99 })
+      .chain(max => fc.integer({ min: max + 1, max: 100 }).map(min => ({ min_dr: min, max_dr: max }))),
+    fc
+      .integer({ min: 0, max: 364 })
+      .chain(max =>
+        fc.integer({ min: max + 1, max: 365 }).map(min => ({ min_tat: min, max_tat: max })),
+      ),
+  );
+
+  await fc.assert(
+    fc.asyncProperty(invertedRangeArb, async filters => {
+      const res = await callMcpTool('list_publications', { team_slug: TEAM_SLUG, filters }, () =>
+        jsonResponse({ records: [] }),
+      );
+      assert.equal(res.isError, true);
+      assert.equal(res.calls.length, 0);
+    }),
+    { numRuns: 30 },
+  );
+
+  // Neither list_publications nor get_publication ever leaks marketplace-private keys at any depth
+  const privateKeyBaseArb = fc.constantFrom(
+    'internal_cost',
+    'vendor_cost',
+    'commission_amount',
+    'reseller_price',
+    'pro_price',
+    'provider',
+    'provider_id',
+    'provider_name',
+    'provider_team_id',
+    'other_provider_name',
+    'monthly_visits_source',
+    'domain_authority_source',
+    'metrics_domain',
+    'metrics_override_reason',
+    'metrics_override_by',
+    'metrics_override_at',
+    'metrics_override_domain',
+    'reviewed_by',
+    'file_key',
+    'search_mode',
+  );
+  const keyVariantArb = fc
+    .tuple(privateKeyBaseArb, fc.constantFrom('snake', 'camel', 'kebab'))
+    .map(([base, style]) => {
+      if (style === 'kebab') return base.replace(/_/g, '-');
+      if (style === 'camel') {
+        return base.replace(/_([a-z])/g, (_, ch: string) => ch.toUpperCase());
+      }
+      return base;
+    });
+
+  await fc.assert(
+    fc.asyncProperty(
+      fc.uniqueArray(keyVariantArb, { minLength: 1, maxLength: 6 }),
+      fc.string({ minLength: 1, maxLength: 12 }),
+      async (leakedKeys, secretVal) => {
+        const injected: Record<string, unknown> = {};
+        for (const k of leakedKeys) {
+          injected[k] = secretVal;
+        }
+
+        const listLeakRes = await callMcpTool('list_publications', { team_slug: TEAM_SLUG }, () =>
+          jsonResponse({
+            ...injected,
+            records: [
+              {
+                outlet_id: OUTLET_ID,
+                name: 'Safe Pub',
+                ...injected,
+                placements: [
+                  {
+                    product_id: PRODUCT_ID,
+                    price: 500,
+                    basic_price: 600,
+                    ...injected,
+                  },
+                ],
+              },
+            ],
+            total_records: 1,
+          }),
+        );
+        assert.equal(listLeakRes.isError, false);
+        const listKeys = collectAllKeys(listLeakRes.parsed);
+        for (const k of leakedKeys) {
+          assert.equal(listKeys.has(k), false, `list_publications leaked ${k}`);
+        }
+
+        const detailLeakRes = await callMcpTool(
+          'get_publication',
+          { team_slug: TEAM_SLUG, outlet_id: OUTLET_ID },
+          () =>
+            jsonResponse({
+              outlet: {
+                outlet_id: OUTLET_ID,
+                name: 'Safe Pub',
+                ...injected,
+              },
+              products: [
+                {
+                  product_id: PRODUCT_ID,
+                  ...injected,
+                  prices: [
+                    {
+                      id: 'price-1',
+                      pricing_tier: 'basic',
+                      unit_amount: 500,
+                      currency: 'usd',
+                      ...injected,
+                    },
+                  ],
+                  submission_requirements: {
+                    version: 1,
+                    content: {
+                      images: {
+                        allowed_sources: ['Getty'],
+                      },
+                    },
+                  },
+                  add_ons: [
+                    {
+                      id: 'addon-1',
+                      ...injected,
+                      prices: [{ id: 'ap-1', unit_amount: 100, currency: 'usd', ...injected }],
+                    },
+                  ],
+                },
+              ],
+            }),
+        );
+        assert.equal(detailLeakRes.isError, false);
+        const detailKeys = collectAllKeys(detailLeakRes.parsed);
+        for (const k of leakedKeys) {
+          assert.equal(detailKeys.has(k), false, `get_publication leaked ${k}`);
+        }
+        assert.equal(detailKeys.has('allowed_sources'), true);
+      },
+    ),
+    { numRuns: 30 },
+  );
 });
 
 // ============================================================================
