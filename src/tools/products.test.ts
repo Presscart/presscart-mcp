@@ -676,3 +676,161 @@ test('buyer-only MCP server exposes list_publications and get_publication with s
     await conn.close();
   }
 });
+
+test('list_publications and get_publication reject unknown top-level keys locally with 0 API calls', async () => {
+  const conn = await connectInMemoryClient(
+    createPresscartMcpServer({
+      hasPublisherTeam: false,
+      getSessionAuthInfo: () => oauthExtra().authInfo,
+    })
+  );
+
+  try {
+    const { tools } = await conn.client.listTools();
+    const listPubs = tools.find(t => t.name === 'list_publications');
+    const getPub = tools.find(t => t.name === 'get_publication');
+    assert.equal(listPubs?.inputSchema.additionalProperties, false);
+    assert.equal(getPub?.inputSchema.additionalProperties, false);
+
+    await withStubbedFetch(
+      () => jsonResponse({ records: [], total_records: 0 }),
+      async calls => {
+        for (const args of [
+          { team_slug: 'acme-media', outlet_list_id: ids.outletId },
+          { team_slug: 'acme-media', min_da: 50 },
+          { team_slug: 'acme-media', search: 'fintech' },
+        ]) {
+          const res = await conn.client.callTool({
+            name: 'list_publications',
+            arguments: args,
+          });
+          assert.equal(
+            res.isError,
+            true,
+            `expected list_publications to reject unknown top-level args ${JSON.stringify(args)}`
+          );
+        }
+
+        for (const args of [
+          { team_slug: 'acme-media', outlet_id: ids.outletId, outlet_list_id: ids.outletId2 },
+          { team_slug: 'acme-media', outlet_id: ids.outletId, include_prices: true },
+        ]) {
+          const res = await conn.client.callTool({
+            name: 'get_publication',
+            arguments: args,
+          });
+          assert.equal(
+            res.isError,
+            true,
+            `expected get_publication to reject unknown top-level args ${JSON.stringify(args)}`
+          );
+        }
+
+        assert.equal(calls.length, 0);
+      }
+    );
+  } finally {
+    await conn.close();
+  }
+});
+
+test('list_publications rejects over-limit filter arrays locally with 0 API calls and accepts exact boundary lengths', async () => {
+  const makeStrings = (count: number, prefix: string) =>
+    Array.from({ length: count }, (_, i) => `${prefix}-${i + 1}`);
+  const makeUuids = (count: number) =>
+    Array.from(
+      { length: count },
+      (_, i) => `11111111-1111-4111-8111-${String(i + 1).padStart(12, '0')}`
+    );
+
+  const allNiches = [
+    'CRYPTO',
+    'CBD',
+    'GAMBLING',
+    'ADULT_CONTENT',
+    'SUPPLEMENTS',
+    'MEDICAL',
+    'INVESTING',
+    'POLITICAL',
+    'WEIGHT_LOSS',
+    'GRAY_AREA_SERVICES',
+  ];
+  const allChannelTypes = [
+    'WEBSITE',
+    'NEWSLETTER',
+    'INSTAGRAM',
+    'LINKEDIN',
+    'YOUTUBE',
+    'TIKTOK',
+    'TWITTER_X',
+    'PODCAST',
+    'OTHER',
+  ];
+  const allPlacementTypes = [
+    'FULL_FEATURE',
+    'PRESS_RELEASE',
+    'MENTION',
+    'QUOTE',
+    'BROADCAST_TV',
+    'DIGITAL_TV',
+  ];
+  const allLlmAeo = ['YES', 'NO', 'MAYBE', 'DISCRETE'];
+
+  const conn = await connectInMemoryClient(
+    createPresscartMcpServer({
+      hasPublisherTeam: false,
+      getSessionAuthInfo: () => oauthExtra().authInfo,
+    })
+  );
+
+  try {
+    await withStubbedFetch(
+      () => jsonResponse({ records: [], total_records: 0 }),
+      async calls => {
+        const overLimitCases: Array<[string, Record<string, unknown>]> = [
+          ['tags (101)', { tags: makeStrings(101, 'topic') }],
+          ['audience_tags (101)', { audience_tags: makeStrings(101, 'aud') }],
+          ['disclaimer_ids (101)', { disclaimer_ids: makeUuids(101) }],
+          ['product_ids (101)', { product_ids: makeUuids(101) }],
+          ['outlet_ids (51)', { outlet_ids: makeUuids(51) }],
+          ['niches (11)', { niches: [...allNiches, 'CRYPTO'] }],
+          ['channel_types (10)', { channel_types: [...allChannelTypes, 'WEBSITE'] }],
+          ['placement_types (7)', { placement_types: [...allPlacementTypes, 'FULL_FEATURE'] }],
+          ['llm_aeo (5)', { llm_aeo: [...allLlmAeo, 'YES'] }],
+        ];
+
+        for (const [label, filters] of overLimitCases) {
+          const res = await conn.client.callTool({
+            name: 'list_publications',
+            arguments: { team_slug: 'acme-media', filters },
+          });
+          assert.equal(res.isError, true, `expected over-limit ${label} to be rejected locally`);
+        }
+        assert.equal(calls.length, 0);
+
+        const boundaryCases: Array<[string, Record<string, unknown>]> = [
+          ['tags (100)', { tags: makeStrings(100, 'topic') }],
+          ['audience_tags (100)', { audience_tags: makeStrings(100, 'aud') }],
+          ['disclaimer_ids (100)', { disclaimer_ids: makeUuids(100) }],
+          ['product_ids (100)', { product_ids: makeUuids(100) }],
+          ['outlet_ids (50)', { outlet_ids: makeUuids(50) }],
+          ['niches (10)', { niches: allNiches }],
+          ['channel_types (9)', { channel_types: allChannelTypes }],
+          ['placement_types (6)', { placement_types: allPlacementTypes }],
+          ['llm_aeo (4)', { llm_aeo: allLlmAeo }],
+        ];
+
+        for (const [label, filters] of boundaryCases) {
+          const res = await conn.client.callTool({
+            name: 'list_publications',
+            arguments: { team_slug: 'acme-media', filters },
+          });
+          assert.equal(Boolean(res.isError), false, `expected boundary ${label} to succeed`);
+        }
+        assert.equal(calls.length, boundaryCases.length);
+      }
+    );
+  } finally {
+    await conn.close();
+  }
+});

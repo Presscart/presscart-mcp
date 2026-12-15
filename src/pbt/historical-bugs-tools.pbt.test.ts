@@ -995,6 +995,80 @@ test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_de
   assert.equal(unsupportedFilterRes.isError, true);
   assert.equal(unsupportedFilterRes.calls.length, 0);
 
+  // Unknown top-level keys on list_publications and get_publication are rejected locally with 0 API calls
+  const listPubAllowedKeys = new Set([
+    'team_slug',
+    'limit',
+    'page',
+    'sort_by',
+    'order_by',
+    'filters',
+  ]);
+  const getPubAllowedKeys = new Set(['team_slug', 'outlet_id']);
+  const unknownTopLevelKeyArb = fc.oneof(
+    fc.constantFrom('outlet_list_id', 'min_da', 'search', 'tags', 'include_prices', 'outlet_ids'),
+    fc
+      .string({ unit: fc.constantFrom(...LOWER_ALPHA_NUM, '_'), minLength: 2, maxLength: 18 })
+      .filter(k => !listPubAllowedKeys.has(k) && !getPubAllowedKeys.has(k) && k !== '__proto__'),
+  );
+
+  await fc.assert(
+    fc.asyncProperty(unknownTopLevelKeyArb, async unknownKey => {
+      const listResUnknown = await callMcpTool(
+        'list_publications',
+        { team_slug: TEAM_SLUG, [unknownKey]: 'unexpected' },
+        () => jsonResponse({ records: [] }),
+      );
+      assert.equal(listResUnknown.isError, true, `list_publications should reject top-level ${unknownKey}`);
+      assert.equal(listResUnknown.calls.length, 0);
+
+      const getResUnknown = await callMcpTool(
+        'get_publication',
+        { team_slug: TEAM_SLUG, outlet_id: OUTLET_ID, [unknownKey]: 'unexpected' },
+        () => jsonResponse({ outlet: { outlet_id: OUTLET_ID }, products: [] }),
+      );
+      assert.equal(getResUnknown.isError, true, `get_publication should reject top-level ${unknownKey}`);
+      assert.equal(getResUnknown.calls.length, 0);
+    }),
+    { numRuns: 25 },
+  );
+
+  // Over-limit filter arrays on list_publications are always rejected locally with 0 API calls
+  const overLimitArrayFilterArb = fc.oneof(
+    fc.integer({ min: 101, max: 120 }).map(n => ({ tags: Array.from({ length: n }, (_, i) => `t${i}`) })),
+    fc
+      .integer({ min: 101, max: 120 })
+      .map(n => ({ audience_tags: Array.from({ length: n }, (_, i) => `a${i}`) })),
+    fc
+      .integer({ min: 101, max: 120 })
+      .map(n => ({ disclaimer_ids: Array.from({ length: n }, () => OUTLET_ID) })),
+    fc
+      .integer({ min: 101, max: 120 })
+      .map(n => ({ product_ids: Array.from({ length: n }, () => PRODUCT_ID) })),
+    fc
+      .integer({ min: 51, max: 70 })
+      .map(n => ({ outlet_ids: Array.from({ length: n }, () => OUTLET_ID) })),
+    fc.integer({ min: 11, max: 20 }).map(n => ({ niches: Array.from({ length: n }, () => 'CRYPTO') })),
+    fc
+      .integer({ min: 10, max: 20 })
+      .map(n => ({ channel_types: Array.from({ length: n }, () => 'WEBSITE') })),
+    fc
+      .integer({ min: 7, max: 15 })
+      .map(n => ({ placement_types: Array.from({ length: n }, () => 'FULL_FEATURE') })),
+    fc.integer({ min: 5, max: 12 }).map(n => ({ llm_aeo: Array.from({ length: n }, () => 'YES') })),
+  );
+
+  await fc.assert(
+    fc.asyncProperty(overLimitArrayFilterArb, async filters => {
+      const res = await callMcpTool('list_publications', { team_slug: TEAM_SLUG, filters }, () =>
+        jsonResponse({ records: [] }),
+      );
+      assert.equal(res.isError, true);
+      assert.equal(res.calls.length, 0);
+    }),
+    { numRuns: 30 },
+  );
+
   // Inverted numeric filter ranges in list_publications must always be rejected locally with 0 API calls
   const invertedRangeArb = fc.oneof(
     fc

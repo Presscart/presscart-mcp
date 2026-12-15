@@ -200,6 +200,7 @@ const publicationsFiltersSchema = z
     niches: z
       .array(outletNicheSchema)
       .min(1)
+      .max(10)
       .optional()
       .describe('Filter by sensitive niche topic acceptance (e.g. CRYPTO, CBD, GAMBLING).'),
     include_conditional_niches: z
@@ -209,11 +210,13 @@ const publicationsFiltersSchema = z
     channel_types: z
       .array(channelTypeSchema)
       .min(1)
+      .max(9)
       .optional()
       .describe('Filter by distribution channel types.'),
     placement_types: z
       .array(marketplacePlacementTypeSchema)
       .min(1)
+      .max(6)
       .optional()
       .describe(
         'Filter by placement types: FULL_FEATURE, PRESS_RELEASE, MENTION, QUOTE, BROADCAST_TV, DIGITAL_TV.'
@@ -274,16 +277,19 @@ const publicationsFiltersSchema = z
     tags: z
       .array(z.string().trim().min(1))
       .min(1)
+      .max(100)
       .optional()
       .describe('Filter by topic tag names (look up via list_tags with category=TOPIC).'),
     audience_tags: z
       .array(z.string().trim().min(1))
       .min(1)
+      .max(100)
       .optional()
       .describe('Filter by audience tag names (look up via list_tags with category=AUDIENCE).'),
     disclaimer_ids: z
       .array(uuidSchema)
       .min(1)
+      .max(100)
       .optional()
       .describe('Filter by disclaimer UUIDs (look up via list_disclaimers).'),
     country: z.string().trim().min(1).optional(),
@@ -294,6 +300,7 @@ const publicationsFiltersSchema = z
     llm_aeo: z
       .array(z.enum(['YES', 'NO', 'MAYBE', 'DISCRETE']))
       .min(1)
+      .max(4)
       .optional()
       .describe('Filter by citable in AI search status.'),
     most_popular: z.boolean().optional(),
@@ -301,6 +308,7 @@ const publicationsFiltersSchema = z
     product_ids: z
       .array(uuidSchema)
       .min(1)
+      .max(100)
       .optional()
       .describe('Filter to publications offering specific product UUIDs.'),
     outlet_ids: z
@@ -358,7 +366,7 @@ const publicationsFiltersSchema = z
   })
   .optional();
 
-const listPublicationsInputSchema = z.object({
+const listPublicationsInputSchema = z.strictObject({
   team_slug: teamSlugSchema,
   ...paginationSchema,
   limit: publicationsLimitSchema,
@@ -403,7 +411,7 @@ const listCitiesInputSchema = z.object({
   state: z.string().trim().optional(),
 });
 
-const getPublicationInputSchema = z.object({
+const getPublicationInputSchema = z.strictObject({
   team_slug: teamSlugSchema,
   outlet_id: uuidSchema,
 });
