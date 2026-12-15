@@ -1069,6 +1069,18 @@ test('PBT [70704f1, f41af68] products.ts: create_product always sends min/max_de
     { numRuns: 30 },
   );
 
+  // Page numbers exceeding presscart-app's strictPaginationQuerySchema cap (10_000) are rejected locally with 0 API calls
+  await fc.assert(
+    fc.asyncProperty(fc.integer({ min: 10_001, max: 1_000_000 }), async page => {
+      const res = await callMcpTool('list_publications', { team_slug: TEAM_SLUG, page }, () =>
+        jsonResponse({ records: [] }),
+      );
+      assert.equal(res.isError, true, `list_publications should reject page=${page}`);
+      assert.equal(res.calls.length, 0);
+    }),
+    { numRuns: 25 },
+  );
+
   // Inverted numeric filter ranges in list_publications must always be rejected locally with 0 API calls
   const invertedRangeArb = fc.oneof(
     fc

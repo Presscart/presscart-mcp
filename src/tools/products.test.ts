@@ -834,3 +834,36 @@ test('list_publications rejects over-limit filter arrays locally with 0 API call
     await conn.close();
   }
 });
+
+test('list_publications accepts page=10000 and rejects page=10001 locally with 0 API calls', async () => {
+  const conn = await connectInMemoryClient(
+    createPresscartMcpServer({
+      hasPublisherTeam: false,
+      getSessionAuthInfo: () => oauthExtra().authInfo,
+    })
+  );
+
+  try {
+    await withStubbedFetch(
+      () => jsonResponse({ records: [], total_records: 0 }),
+      async calls => {
+        const rejected = await conn.client.callTool({
+          name: 'list_publications',
+          arguments: { team_slug: 'acme-media', page: 10_001 },
+        });
+        assert.equal(rejected.isError, true, 'expected page=10001 to be rejected locally');
+        assert.equal(calls.length, 0);
+
+        const accepted = await conn.client.callTool({
+          name: 'list_publications',
+          arguments: { team_slug: 'acme-media', page: 10_000 },
+        });
+        assert.equal(Boolean(accepted.isError), false, 'expected page=10000 to succeed');
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0]?.url.searchParams.get('page'), '10000');
+      }
+    );
+  } finally {
+    await conn.close();
+  }
+});

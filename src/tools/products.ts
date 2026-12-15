@@ -370,6 +370,7 @@ const listPublicationsInputSchema = z.strictObject({
   team_slug: teamSlugSchema,
   ...paginationSchema,
   limit: publicationsLimitSchema,
+  page: z.number().int().positive().max(10_000).optional(),
   sort_by: z
     .enum([
       'price',
