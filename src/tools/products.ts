@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
+import { toMarketplaceListingFilters } from '../utils/marketplace-filters.js';
 import { normalizePriceFields } from '../utils/price-fields.js';
 import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
 import {
@@ -192,12 +193,21 @@ const productListingsFiltersSchema = z
         'SUSPENDED',
       ])
       .optional()
-      .describe('Product listing publication status (defaults to ACTIVE)'),
-    channel_type: channelTypeSchema.optional(),
-    placement_type: placementTypeSchema.optional(),
+      .describe(
+        'Deprecated. The marketplace only returns ACTIVE listings, so omit this. ACTIVE is accepted and has no effect; any other value is rejected.'
+      ),
+    channel_type: channelTypeSchema.optional().describe('Only listings on this channel type'),
+    placement_type: placementTypeSchema
+      .optional()
+      .describe('Only listings with this placement type'),
     is_do_follow: z.boolean().optional(),
     is_indexed: z.boolean().optional(),
-    disclaimer: z.string().optional(),
+    disclaimer: z
+      .string()
+      .optional()
+      .describe(
+        'Disclaimer UUID to filter by: the id from list_disclaimers, not the disclaimer name.'
+      ),
     tags: z.array(z.string()).optional().describe('Filter by tag names'),
     turnaround_time: z
       .object({
@@ -212,21 +222,27 @@ const productListingsFiltersSchema = z
         max: z.number().optional().describe('Maximum price in USD dollars'),
       })
       .optional()
-      .describe('Filter by price range in the listed currency. Do not divide by 100.'),
+      .describe(
+        'Filter by price range in the listed currency, compared against the basic tier price. Do not divide by 100.'
+      ),
     domain_authority: z
       .object({
         min: z.number().optional().describe('Minimum DA score'),
         max: z.number().optional().describe('Maximum DA score'),
       })
       .optional()
-      .describe('Filter by domain authority score range'),
+      .describe(
+        'Filter by domain authority score range. Only website channels have a DA score, so this also limits results to WEBSITE channels.'
+      ),
     domain_ranking: z
       .object({
         min: z.number().optional().describe('Minimum DR score'),
         max: z.number().optional().describe('Maximum DR score'),
       })
       .optional()
-      .describe('Filter by domain ranking score range'),
+      .describe(
+        'Filter by domain ranking score range. Only website channels have a DR score, so this also limits results to WEBSITE channels.'
+      ),
     country: z.string().optional(),
     state: z.string().optional(),
     city: z.string().optional(),
@@ -395,7 +411,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       const { team_slug, filters, ...params } = input;
       const query = appendQueryFilters(
         { ...(params as QueryParams), limit: input.limit ?? 100 },
-        filters
+        toMarketplaceListingFilters(filters)
       );
       const response = await api.get(teamRoute(team_slug, '/products/marketplace/listings'), query);
       return jsonResult(normalizePriceFields(response));
