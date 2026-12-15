@@ -12,6 +12,7 @@ const { PresscartApiClient, PresscartApiError } = await import('../api.js');
 const { booleanEnvSchema, env, optionalTrimmedEnvSchema } = await import('../env.js');
 const { teamSlugSchema } = await import('../tools/schemas.js');
 const { fetchAccountName, readAccountNameFromTeams } = await import('../utils/account-name.js');
+const { isRecord } = await import('../utils/is-record.js');
 const {
   buildCampaignArticlePageUrl,
   buildPublisherArticlePageUrl,
@@ -134,10 +135,6 @@ function collectNestedKeys(value: unknown, depth = 0, keys = new Set<string>()):
     }
   }
   return keys;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 // ============================================================================
@@ -770,7 +767,7 @@ test('PBT [f41af68, 5255520, e2e2ad6] sensitive-fields.ts: strips all sensitive 
 
         // Non-mutation
         assert.equal(afterSnapshot, beforeSnapshot);
-        assert.ok(isPlainRecord(sanitized));
+        assert.ok(isRecord(sanitized));
 
         // No injected sensitive key survives anywhere
         const allKeys = collectAllKeys(sanitized);
@@ -803,7 +800,7 @@ test('PBT [f41af68, 5255520, e2e2ad6] sensitive-fields.ts: strips all sensitive 
         `{"__proto__":{"polluted":${JSON.stringify(payloadVal)}},"total":42,"client_secret":"s"}`,
       ) as Record<string, unknown>;
       const cleaned = sanitizeSensitiveFields(protoPayload);
-      assert.ok(isPlainRecord(cleaned));
+      assert.ok(isRecord(cleaned));
       assert.equal(Object.hasOwn(cleaned, '__proto__'), false);
       assert.equal(({} as Record<string, unknown>).polluted, undefined);
       assert.equal(cleaned.total, 42);
@@ -814,7 +811,7 @@ test('PBT [f41af68, 5255520, e2e2ad6] sensitive-fields.ts: strips all sensitive 
       cyclicArr.push(cyclicArr);
       cyclicObj.arr = cyclicArr;
       const cleanedCyclic = sanitizeSensitiveFields(cyclicObj);
-      assert.ok(isPlainRecord(cleanedCyclic));
+      assert.ok(isRecord(cleanedCyclic));
       assert.equal(Object.hasOwn(cleanedCyclic, 'client_secret'), false);
       assert.equal(cleanedCyclic.total, 10);
       assert.equal(cleanedCyclic.self, undefined);
@@ -858,7 +855,7 @@ test('PBT [34e7564, 223b6ca, 3a91294] price-fields.ts: converts unit_amount pres
   });
 
   function isPriceRecordInput(value: unknown): value is PriceRecordInput {
-    return isPlainRecord(value);
+    return isRecord(value);
   }
 
   const oracleFormatters = new Map<string, Intl.NumberFormat | null>();
@@ -906,7 +903,7 @@ test('PBT [34e7564, 223b6ca, 3a91294] price-fields.ts: converts unit_amount pres
         const beforeSnapshot = JSON.stringify(product);
         const normalized = normalizePriceFields(product);
         assert.equal(JSON.stringify(product), beforeSnapshot, 'must not mutate input');
-        assert.ok(isPlainRecord(normalized));
+        assert.ok(isRecord(normalized));
 
         // Non-prices unit_amount stays untouched
         assert.deepEqual(normalized.unrelated_nested, { unit_amount: 1234 });
@@ -921,14 +918,14 @@ test('PBT [34e7564, 223b6ca, 3a91294] price-fields.ts: converts unit_amount pres
         }
         if (recordInputs.length > 0) {
           const defaultFlags = outPrices
-            .filter(isPlainRecord)
+            .filter(isRecord)
             .map(entry => entry.is_default_price);
           assert.equal(
             defaultFlags.filter(flag => flag === true).length,
             1,
             'exactly one price record must be is_default_price === true',
           );
-          assert.ok(isPlainRecord(outPrices[0]));
+          assert.ok(isRecord(outPrices[0]));
           assert.equal(outPrices[0].is_default_price, true);
 
           // Verify pro > basic > first precedence
@@ -940,7 +937,7 @@ test('PBT [34e7564, 223b6ca, 3a91294] price-fields.ts: converts unit_amount pres
 
           // Every price record stripped unit_amount, preserved exact numeric dollar value, valid display_price
           for (const entry of outPrices) {
-            if (!isPlainRecord(entry)) continue;
+            if (!isRecord(entry)) continue;
             assert.equal(Object.hasOwn(entry, 'unit_amount'), false);
             assert.equal(typeof entry.price, 'number');
             assert.equal(Number.isFinite(entry.price), true);
@@ -1018,9 +1015,9 @@ test('PBT [34e7564, 223b6ca, 3a91294] price-fields.ts: converts unit_amount pres
       const out = normalizePriceFields({
         prices: [{ id: 'p1', unit_amount: rawPrice, currency }],
       });
-      assert.ok(isPlainRecord(out) && Array.isArray(out.prices));
+      assert.ok(isRecord(out) && Array.isArray(out.prices));
       const entry = out.prices[0];
-      assert.ok(isPlainRecord(entry));
+      assert.ok(isRecord(entry));
       const expectedPrice = rawPrice === 0 ? 0 : rawPrice;
       assert.equal(entry.price, expectedPrice);
       assert.equal(Object.is(entry.price, -0), false);
@@ -1044,9 +1041,9 @@ test('PBT [34e7564, 223b6ca, 3a91294] price-fields.ts: converts unit_amount pres
         const out = normalizePriceFields({
           prices: [{ id: 'p1', unit_amount: rawPrice, currency: currency.toLowerCase() }],
         });
-        assert.ok(isPlainRecord(out) && Array.isArray(out.prices));
+        assert.ok(isRecord(out) && Array.isArray(out.prices));
         const entry = out.prices[0];
-        assert.ok(isPlainRecord(entry));
+        assert.ok(isRecord(entry));
         const expectedPrice = rawPrice === 0 ? 0 : rawPrice;
         const expectedDisplay = new Intl.NumberFormat('en-US', {
           style: 'currency',
@@ -1066,7 +1063,7 @@ test('PBT [34e7564, 223b6ca, 3a91294] price-fields.ts: converts unit_amount pres
     '{"__proto__":{"pollutedPrice":true},"prices":[{"unit_amount":50,"__proto__":{"pollutedInner":true}}]}',
   ) as Record<string, unknown>;
   const cleaned = normalizePriceFields(protoProduct);
-  assert.ok(isPlainRecord(cleaned));
+  assert.ok(isRecord(cleaned));
   assert.equal(({} as Record<string, unknown>).pollutedPrice, undefined);
   assert.equal(({} as Record<string, unknown>).pollutedInner, undefined);
 
@@ -1094,7 +1091,11 @@ test('PBT [1b4ba23] errors.ts: formatServerError never leaks PresscartApiError.b
         else if (status === 404) assert.equal(formattedApi, 'Presscart API resource not found');
         else if (status === 504) assert.equal(formattedApi, 'Presscart API request timed out');
         else if (status >= 500) assert.equal(formattedApi, 'Presscart API is unavailable');
-        else assert.equal(formattedApi, apiErr.message);
+        else if (status >= 400 && status < 500) assert.equal(formattedApi, apiErr.message);
+        else {
+          assert.equal(formattedApi, 'Internal server error');
+          assert.equal(formattedApi.includes(msgCanary), false);
+        }
 
         const plainErr = new Error(`SECRET_ERR_${msgCanary}`);
         const hiddenPlain = formatServerError(plainErr, { exposeMessage: false });

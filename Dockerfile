@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-alpine AS builder
+FROM node:22.22.0-alpine AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json ./
@@ -8,12 +8,12 @@ COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
 
 COPY tsconfig.json tsconfig.build.json ./
-COPY gemini-extension.json ./
+COPY gemini-extension.json server.json ./
 COPY scripts ./scripts
 COPY src ./src
 RUN npm run build
 
-FROM node:22-alpine AS runtime
+FROM node:22.22.0-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 

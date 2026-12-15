@@ -13,6 +13,7 @@ process.env.PRESSCART_APP_URL = 'https://app.presscart.test';
 process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 
 const { PresscartApiError } = await import('../api.js');
+const { MissingSessionCredentialError } = await import('../utils/tool-context.js');
 const { DIRECTORY_RESULT_SCHEMAS } = await import('../directory/output-schemas.js');
 const {
   DIRECTORY_PROFILES,
@@ -62,6 +63,7 @@ const { createOAuthRouter } = await import('../oauth-router.js');
 const { createServerCardHandler, SERVER_CARD_PATH_SUFFIX } = await import('../server-card.js');
 const { createSupabaseJwkSet, SupabaseOAuthVerifier } = await import('../supabase-oauth.js');
 const { getPresscartAppUrl } = await import('../utils/article-urls.js');
+const { isRecord } = await import('../utils/is-record.js');
 const { teamRoute } = await import('../utils/team-routes.js');
 
 import type { DirectoryProfile, DirectoryToolName } from '../directory/policy.js';
@@ -506,10 +508,13 @@ test('PBT [5aeb180] directory/tools/index.ts: formatDirectoryToolError never lea
         assert.equal(plain, 'Internal server error');
         assert.equal(plain.includes(msgCanary), false);
 
-        const missingCred = formatDirectoryToolError(
+        const missingCred = formatDirectoryToolError(new MissingSessionCredentialError());
+        assert.equal(missingCred, 'Unauthorized');
+        const spoofedPrefix = formatDirectoryToolError(
           new Error('No Presscart API credential is bound to the MCP session. extra details'),
         );
-        assert.equal(missingCred, 'Unauthorized');
+        assert.equal(spoofedPrefix, 'Internal server error');
+        assert.equal(spoofedPrefix.includes('extra details'), false);
       },
     ),
     { numRuns: 100 },
@@ -1155,10 +1160,7 @@ test('PBT [d2d70e7, cd185c6] supabase-oauth.ts: verifier reports configured reso
           const auth = await verifier.verifyAccessToken(jwt);
           assert.equal(auth.resource?.href, canonicalResource.href);
 
-          const metaObj =
-            userMetadata !== null && typeof userMetadata === 'object' && !Array.isArray(userMetadata)
-              ? (userMetadata as Record<string, unknown>)
-              : null;
+          const metaObj = isRecord(userMetadata) ? userMetadata : null;
           const expectedFirst =
             typeof metaObj?.first_name === 'string' && metaObj.first_name.length > 0
               ? metaObj.first_name
