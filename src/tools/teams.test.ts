@@ -161,9 +161,9 @@ test('get_team reports has_media_list_access: false with NDA guidance for an uns
       assert.equal(typeof output.media_list_access_guidance, 'string');
       assert.match(
         String(output.media_list_access_guidance),
-        /has not accepted the Presscart media-list NDA/
+        /usually means the media-list NDA has not been accepted yet/
       );
-      assert.match(String(output.media_list_access_guidance), /An agent cannot accept the NDA/);
+      assert.match(String(output.media_list_access_guidance), /An agent cannot grant access or accept the NDA/);
       assert.match(
         String(output.media_list_access_guidance),
         /sign in to Presscart \(https:\/\/app\.presscart\.test\)/

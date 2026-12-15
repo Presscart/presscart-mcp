@@ -21,7 +21,7 @@ const LISTINGS_PATH = `/teams/${TEAM_SLUG}/products/marketplace/listings`;
 const TEAM_PATH = `/teams/slug/${TEAM_SLUG}`;
 const PRODUCT_ID = '5d0c2b1e-8a43-4c1f-9f7d-2e6b8f1a3c55';
 const DISCLAIMER_ID = '7a1f6f0e-2a53-4a0e-9f0e-1c7c4f6f2b11';
-const NDA_GUIDANCE = /has not accepted the Presscart media-list NDA/;
+const NDA_GUIDANCE = /usually means the media-list NDA has not been accepted yet/;
 
 const getTool = (name: string) => getRegisteredTool(registerProductTools, name);
 
@@ -312,7 +312,7 @@ for (const [name, input] of [
     assert.match(error.message, /^Presscart API request failed: 403 Forbidden\. /);
     assert.match(error.message, NDA_GUIDANCE);
     assert.match(error.message, /has_media_list_access is false/);
-    assert.match(error.message, /An agent cannot accept the NDA/);
+    assert.match(error.message, /An agent cannot grant access or accept the NDA/);
     assert.match(error.message, /sign in to Presscart \(https:\/\/app\.presscart\.test\)/);
     assert.doesNotMatch(error.message, /Insufficient permissions/);
     // One marketplace attempt, then one team lookup. The refused request is never retried.
@@ -361,7 +361,8 @@ for (const [name, input] of [
     assert.equal(error.status, 403);
     assert.match(error.message, /^Presscart API request failed: 403 Forbidden\. /);
     assert.match(error.message, /Call get_team and check has_media_list_access/);
-    assert.match(error.message, /media-list NDA/);
+    assert.match(error.message, /relay get_team\.media_list_access_guidance/);
+    assert.doesNotMatch(error.message, /If it is false, ask the user to sign in.*accept the media-list NDA/);
   });
 
   test(`${name} does not look up the team for errors other than 403`, async () => {

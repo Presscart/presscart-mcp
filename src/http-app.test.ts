@@ -423,7 +423,11 @@ test('OAuth discovery regression: anonymous /mcp is challenged with the path-spe
       headers: legacyProtocolHeaders(),
     }),
     'anonymous 2026-07-28 tools/list': await sendModernMcp(base, '/mcp', 'tools/list'),
-    'invalid token tools/list': await sendModernMcp(base, '/mcp', 'tools/list', {}, {
+    'invalid token 2025-11-25 tools/list': await sendMcp(base, '/mcp', {
+      body: toolsListBody,
+      headers: legacyProtocolHeaders({ authorization: 'Bearer not-a-real-token' }),
+    }),
+    'invalid token 2026-07-28 tools/list': await sendModernMcp(base, '/mcp', 'tools/list', {}, {
       authorization: 'Bearer not-a-real-token',
     }),
   };

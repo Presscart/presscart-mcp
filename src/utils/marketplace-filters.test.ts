@@ -163,3 +163,18 @@ test('trims the disclaimer and ignores a blank one', () => {
   });
   assert.deepEqual(toMarketplaceListingFilters({ disclaimer: '   ' }), {});
 });
+
+test('rejects fractional and out-of-range int32 bounds for DA, DR, and turnaround_time while allowing fractional pricing', () => {
+  assert.deepEqual(toMarketplaceListingFilters({ pricing: { min: 99.5, max: 499.99 } }), {
+    min_price: 99.5,
+    max_price: 499.99,
+  });
+  for (const input of [
+    { domain_authority: { min: 40.5 } },
+    { domain_ranking: { max: 2147483648 } },
+    { turnaround_time: { max: 1.5 } },
+    { domain_authority: { min: -2147483649 } },
+  ]) {
+    assert.throws(() => toMarketplaceListingFilters(input), /32-bit integer/);
+  }
+});

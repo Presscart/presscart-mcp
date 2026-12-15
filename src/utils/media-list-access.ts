@@ -25,7 +25,7 @@ export function buildMediaListAccessGuidance(team: unknown, runtimeEnv?: AppUrlC
   const appUrl = getPresscartAppUrl(runtimeEnv);
 
   if (isNdaTeam(team)) {
-    return `This agency team has not accepted the Presscart media-list NDA, so marketplace listings are locked for MCP and API access (has_media_list_access is false). An agent cannot accept the NDA. Ask the user to sign in to Presscart (${appUrl}), open the marketplace, and accept the media-list NDA, then retry.`;
+    return `This agency team does not currently have Presscart media list access, so marketplace listings are locked for MCP and API access (has_media_list_access is false). This usually means the media-list NDA has not been accepted yet. An agent cannot grant access or accept the NDA. Ask the user to sign in to Presscart (${appUrl}), open the marketplace to accept the media-list NDA (or finish team setup / contact Presscart support if no NDA prompt appears), then retry.`;
   }
 
   return `This team does not have Presscart media list access, so marketplace listings are locked for MCP and API access (has_media_list_access is false). An agent cannot grant it. Ask the user to finish setting up the team account in Presscart (${appUrl}) or to contact Presscart support, then retry.`;
@@ -65,7 +65,7 @@ export async function withMediaListAccessGuidance<T>(
     const guidance =
       hasAccess === false
         ? buildMediaListAccessGuidance(team, context.runtimeEnv)
-        : `Marketplace tools need media list access, which could not be confirmed for this team. Call get_team and check has_media_list_access. If it is false, ask the user to sign in to Presscart (${getPresscartAppUrl(context.runtimeEnv)}), open the marketplace, and accept the media-list NDA, then retry.`;
+        : `Marketplace tools need media list access, which could not be confirmed for this team. Call get_team and check has_media_list_access; if it is false, relay get_team.media_list_access_guidance to the user (or ask the user to sign in to Presscart (${getPresscartAppUrl(context.runtimeEnv)}) to complete any required media-list NDA or account setup), then retry.`;
 
     throw new PresscartApiError(`${error.message}. ${guidance}`, error.status, error.body);
   }

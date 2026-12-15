@@ -30,12 +30,16 @@ const MARKETPLACE_LISTING_STATUS = 'ACTIVE';
 // Matches the `outlet_channels.disclaimer_id` column, which the API compares as a UUID.
 const DISCLAIMER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// MCP range filter name -> the flat [min, max] names the marketplace listings API reads.
+// PostgreSQL signed 32-bit integer range for DA, DR, and turnaround_time columns.
+const PG_INT32_MIN = -2147483648;
+const PG_INT32_MAX = 2147483647;
+
+// MCP range filter name -> [minName, maxName, integerOnly] expected by the marketplace listings API.
 const RANGE_FILTER_NAMES = [
-  ['turnaround_time', 'min_tat', 'max_tat'],
-  ['pricing', 'min_price', 'max_price'],
-  ['domain_authority', 'min_da', 'max_da'],
-  ['domain_ranking', 'min_dr', 'max_dr'],
+  ['turnaround_time', 'min_tat', 'max_tat', true],
+  ['pricing', 'min_price', 'max_price', false],
+  ['domain_authority', 'min_da', 'max_da', true],
+  ['domain_ranking', 'min_dr', 'max_dr', true],
 ] as const;
 
 // Filters the marketplace listings API reads under the same name the MCP advertises.
@@ -78,14 +82,36 @@ export function toMarketplaceListingFilters(
   const disclaimerId = readDisclaimerId(filters.disclaimer);
   if (disclaimerId) translated.disclaimer_ids = [disclaimerId];
 
-  for (const [name, minName, maxName] of RANGE_FILTER_NAMES) {
+  for (const [name, minName, maxName, integerOnly] of RANGE_FILTER_NAMES) {
     const range = filters[name];
     if (!range) continue;
-    if (typeof range.min === 'number') translated[minName] = range.min;
-    if (typeof range.max === 'number') translated[maxName] = range.max;
+    if (typeof range.min === 'number') {
+      assertValidRangeBound(name, 'min', range.min, integerOnly);
+      translated[minName] = range.min;
+    }
+    if (typeof range.max === 'number') {
+      assertValidRangeBound(name, 'max', range.max, integerOnly);
+      translated[maxName] = range.max;
+    }
   }
 
   return translated;
+}
+
+function assertValidRangeBound(
+  filterName: string,
+  boundName: 'min' | 'max',
+  value: number,
+  integerOnly: boolean
+) {
+  if (!Number.isFinite(value)) {
+    throw new Error(`filters.${filterName}.${boundName} must be a finite number.`);
+  }
+  if (integerOnly && (!Number.isInteger(value) || value < PG_INT32_MIN || value > PG_INT32_MAX)) {
+    throw new Error(
+      `filters.${filterName}.${boundName} must be a 32-bit integer between ${PG_INT32_MIN} and ${PG_INT32_MAX}.`
+    );
+  }
 }
 
 function assertSupportedStatus(status: string | undefined) {

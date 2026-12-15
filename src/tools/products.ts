@@ -209,11 +209,11 @@ const productListingsFiltersSchema = z
       .describe(
         'Disclaimer UUID to filter by: the id from list_disclaimers, not the disclaimer name.'
       ),
-    tags: z.array(z.string()).optional().describe('Filter by tag names'),
+    tags: z.array(z.string()).max(101).optional().describe('Filter by tag names (up to 101)'),
     turnaround_time: z
       .object({
-        min: z.number().optional().describe('Minimum delivery days'),
-        max: z.number().optional().describe('Maximum delivery days'),
+        min: z.number().int().min(-2147483648).max(2147483647).optional().describe('Minimum delivery days (integer)'),
+        max: z.number().int().min(-2147483648).max(2147483647).optional().describe('Maximum delivery days (integer)'),
       })
       .optional()
       .describe('Filter by turnaround/delivery time in days'),
@@ -228,8 +228,8 @@ const productListingsFiltersSchema = z
       ),
     domain_authority: z
       .object({
-        min: z.number().optional().describe('Minimum DA score'),
-        max: z.number().optional().describe('Maximum DA score'),
+        min: z.number().int().min(-2147483648).max(2147483647).optional().describe('Minimum DA score (integer)'),
+        max: z.number().int().min(-2147483648).max(2147483647).optional().describe('Maximum DA score (integer)'),
       })
       .optional()
       .describe(
@@ -237,8 +237,8 @@ const productListingsFiltersSchema = z
       ),
     domain_ranking: z
       .object({
-        min: z.number().optional().describe('Minimum DR score'),
-        max: z.number().optional().describe('Maximum DR score'),
+        min: z.number().int().min(-2147483648).max(2147483647).optional().describe('Minimum DR score (integer)'),
+        max: z.number().int().min(-2147483648).max(2147483647).optional().describe('Maximum DR score (integer)'),
       })
       .optional()
       .describe(
