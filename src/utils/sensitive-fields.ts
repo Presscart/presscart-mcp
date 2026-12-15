@@ -5,6 +5,8 @@ export type SanitizeSensitiveFieldsOptions = {
   keepCheckoutLink?: boolean;
   /** list_pending_swaps omits swap payment_url (and case/delimiter variants) at any depth. */
   stripPaymentUrl?: boolean;
+  /** Buyer marketplace responses omit internal costs, outlet providers, metric provenance/overrides, review metadata, storage keys, and internal search engine names at any depth. */
+  stripMarketplacePrivateFields?: boolean;
 };
 
 const MAX_KEY_CACHE_SIZE = 2048;
@@ -14,11 +16,13 @@ const KEY_SAFE = 0;
 const KEY_SENSITIVE = 1;
 const KEY_CHECKOUT_LINK = 2;
 const KEY_PAYMENT_URL = 3;
+const KEY_MARKETPLACE_PRIVATE = 4;
 type KeyClassification =
   | typeof KEY_SAFE
   | typeof KEY_SENSITIVE
   | typeof KEY_CHECKOUT_LINK
-  | typeof KEY_PAYMENT_URL;
+  | typeof KEY_PAYMENT_URL
+  | typeof KEY_MARKETPLACE_PRIVATE;
 
 const keyClassificationCache = new Map<string, KeyClassification>();
 
@@ -72,6 +76,46 @@ const sensitiveTokenPatterns = [
   /(^|_)payment_tokens?(_|$)/,
 ];
 
+const exactMarketplacePrivateKeys = new Set([
+  // Internal cost / pricing fields
+  'internal_cost',
+  'vendor_cost',
+  'commission_amount',
+  'reseller_price',
+  'pro_price',
+  // Internal metric provenance & admin overrides
+  'monthly_visits_source',
+  'domain_authority_source',
+  'domain_ranking_source',
+  'ai_citations_source',
+  'is_indexed_source',
+  'us_search_visits_source',
+  'referring_domains_source',
+  'spam_score_source',
+  'domain_registered_source',
+  'domain_authority_domain',
+  'domain_ranking_domain',
+  'monthly_visits_domain',
+  'ai_citations_domain',
+  'is_indexed_domain',
+  'us_search_visits_domain',
+  'ai_crawlers_domain',
+  'referring_domains_domain',
+  'spam_score_domain',
+  'domain_registered_domain',
+  'metrics_domain',
+  // Internal review / admin / storage / external-ref / search-engine fields
+  'external_ref_id',
+  'reviewed_by',
+  'reviewed_at',
+  'review_notes',
+  'rejection_reason',
+  'file_key',
+  'search_mode',
+]);
+
+const marketplacePrivateTokenPatterns = [/(^|_)providers?\d*(_|$)/, /^metrics_override_/];
+
 /**
  * paymentIntentId, PaymentIntentID, payment-intent-id and payment.intent/id all become payment_intent_id.
  * Acronym plurals such as EMAILs, userEMAILs, SECRETs, INVOICEs, CUSTOMERs, and STRIPEs stay intact.
@@ -104,6 +148,11 @@ function classifyAndCacheKey(key: string): KeyClassification {
     sensitiveTokenPatterns.some(pattern => pattern.test(normalized))
   ) {
     classification = KEY_SENSITIVE;
+  } else if (
+    exactMarketplacePrivateKeys.has(normalized) ||
+    marketplacePrivateTokenPatterns.some(pattern => pattern.test(normalized))
+  ) {
+    classification = KEY_MARKETPLACE_PRIVATE;
   } else {
     classification = KEY_SAFE;
   }
@@ -119,6 +168,19 @@ function classifyAndCacheKey(key: string): KeyClassification {
   return classification;
 }
 
+function shouldStripClassification(
+  classification: KeyClassification,
+  stripPaymentUrl: boolean,
+  stripMarketplacePrivateFields: boolean,
+  keepCheckoutLinkAtCurrentDepth: boolean
+): boolean {
+  if (classification === KEY_SAFE) return false;
+  if (classification === KEY_SENSITIVE) return true;
+  if (classification === KEY_CHECKOUT_LINK) return !keepCheckoutLinkAtCurrentDepth;
+  if (classification === KEY_PAYMENT_URL) return stripPaymentUrl;
+  return stripMarketplacePrivateFields;
+}
+
 export function sanitizeSensitiveFields(
   data: unknown,
   options: SanitizeSensitiveFieldsOptions = {}
@@ -127,6 +189,7 @@ export function sanitizeSensitiveFields(
 
   const checkHasOwn = hasEnumerableObjectPrototypeKeys();
   const stripPaymentUrl = options.stripPaymentUrl === true;
+  const stripMarketplacePrivateFields = options.stripMarketplacePrivateFields === true;
   if (options.keepCheckoutLink === true && !Array.isArray(data)) {
     const proto: unknown = Object.getPrototypeOf(data);
     if (proto !== Object.prototype && proto !== null) {
@@ -142,14 +205,27 @@ export function sanitizeSensitiveFields(
         const c = keyClassificationCache.get(key);
         if (c !== KEY_SAFE) {
           const resolved = c !== undefined ? c : classifyAndCacheKey(key);
-          if (resolved === KEY_SENSITIVE || (resolved === KEY_PAYMENT_URL && stripPaymentUrl)) {
+          if (
+            shouldStripClassification(
+              resolved,
+              stripPaymentUrl,
+              stripMarketplacePrivateFields,
+              true
+            )
+          ) {
             continue;
           }
         }
         const value = record[key];
         sanitized[key] =
           typeof value === 'object' && value !== null
-            ? sanitizeNodeSlow(value, seenSet, true, stripPaymentUrl)
+            ? sanitizeNodeSlow(
+                value,
+                seenSet,
+                true,
+                stripPaymentUrl,
+                stripMarketplacePrivateFields
+              )
             : value;
       }
       return sanitized;
@@ -160,33 +236,57 @@ export function sanitizeSensitiveFields(
       const c = keyClassificationCache.get(key);
       if (c !== KEY_SAFE) {
         const resolved = c !== undefined ? c : classifyAndCacheKey(key);
-        if (resolved === KEY_SENSITIVE || (resolved === KEY_PAYMENT_URL && stripPaymentUrl)) {
+        if (
+          shouldStripClassification(
+            resolved,
+            stripPaymentUrl,
+            stripMarketplacePrivateFields,
+            true
+          )
+        ) {
           continue;
         }
       }
       const value = record[key];
       sanitized[key] =
         typeof value === 'object' && value !== null
-          ? sanitizeNodeFast(value, ancestors, stripPaymentUrl)
+          ? sanitizeNodeFast(value, ancestors, stripPaymentUrl, stripMarketplacePrivateFields)
           : value;
     }
     return sanitized;
   }
 
   if (checkHasOwn) {
-    return sanitizeNodeSlow(data, new Set<object>(), true, stripPaymentUrl);
+    return sanitizeNodeSlow(
+      data,
+      new Set<object>(),
+      true,
+      stripPaymentUrl,
+      stripMarketplacePrivateFields
+    );
   }
-  return sanitizeNodeFast(data, [], stripPaymentUrl);
+  return sanitizeNodeFast(data, [], stripPaymentUrl, stripMarketplacePrivateFields);
 }
 
-function sanitizeNodeFast(data: object, ancestors: object[], stripPaymentUrl: boolean): unknown {
+function sanitizeNodeFast(
+  data: object,
+  ancestors: object[],
+  stripPaymentUrl: boolean,
+  stripMarketplacePrivateFields: boolean
+): unknown {
   if (Array.isArray(data)) {
     const depth = ancestors.length;
     for (let i = 0; i < depth; i += 1) {
       if (ancestors[i] === data) return undefined;
     }
     if (depth >= ANCESTOR_SET_PROMOTION_THRESHOLD) {
-      return sanitizeNodeSlow(data, new Set(ancestors), false, stripPaymentUrl);
+      return sanitizeNodeSlow(
+        data,
+        new Set(ancestors),
+        false,
+        stripPaymentUrl,
+        stripMarketplacePrivateFields
+      );
     }
 
     ancestors.push(data);
@@ -196,7 +296,7 @@ function sanitizeNodeFast(data: object, ancestors: object[], stripPaymentUrl: bo
       const item = data[i];
       result[i] =
         typeof item === 'object' && item !== null
-          ? sanitizeNodeFast(item, ancestors, stripPaymentUrl)
+          ? sanitizeNodeFast(item, ancestors, stripPaymentUrl, stripMarketplacePrivateFields)
           : item;
     }
     ancestors.pop();
@@ -213,7 +313,13 @@ function sanitizeNodeFast(data: object, ancestors: object[], stripPaymentUrl: bo
     if (ancestors[i] === data) return undefined;
   }
   if (depth >= ANCESTOR_SET_PROMOTION_THRESHOLD) {
-    return sanitizeNodeSlow(data, new Set(ancestors), false, stripPaymentUrl);
+    return sanitizeNodeSlow(
+      data,
+      new Set(ancestors),
+      false,
+      stripPaymentUrl,
+      stripMarketplacePrivateFields
+    );
   }
 
   ancestors.push(data);
@@ -223,7 +329,14 @@ function sanitizeNodeFast(data: object, ancestors: object[], stripPaymentUrl: bo
     const c = keyClassificationCache.get(key);
     if (c !== KEY_SAFE) {
       const resolved = c !== undefined ? c : classifyAndCacheKey(key);
-      if (resolved !== KEY_SAFE && (resolved !== KEY_PAYMENT_URL || stripPaymentUrl)) {
+      if (
+        shouldStripClassification(
+          resolved,
+          stripPaymentUrl,
+          stripMarketplacePrivateFields,
+          false
+        )
+      ) {
         continue;
       }
     }
@@ -231,7 +344,7 @@ function sanitizeNodeFast(data: object, ancestors: object[], stripPaymentUrl: bo
     const value = record[key];
     sanitized[key] =
       typeof value === 'object' && value !== null
-        ? sanitizeNodeFast(value, ancestors, stripPaymentUrl)
+        ? sanitizeNodeFast(value, ancestors, stripPaymentUrl, stripMarketplacePrivateFields)
         : value;
   }
   ancestors.pop();
@@ -242,7 +355,8 @@ function sanitizeNodeSlow(
   data: object,
   seenSet: Set<object>,
   checkHasOwn: boolean,
-  stripPaymentUrl: boolean
+  stripPaymentUrl: boolean,
+  stripMarketplacePrivateFields: boolean
 ): unknown {
   if (Array.isArray(data)) {
     if (seenSet.has(data)) return undefined;
@@ -253,7 +367,13 @@ function sanitizeNodeSlow(
       const item = data[i];
       result[i] =
         typeof item === 'object' && item !== null
-          ? sanitizeNodeSlow(item, seenSet, checkHasOwn, stripPaymentUrl)
+          ? sanitizeNodeSlow(
+              item,
+              seenSet,
+              checkHasOwn,
+              stripPaymentUrl,
+              stripMarketplacePrivateFields
+            )
           : item;
     }
     seenSet.delete(data);
@@ -277,7 +397,14 @@ function sanitizeNodeSlow(
     const c = keyClassificationCache.get(key);
     if (c !== KEY_SAFE) {
       const resolved = c !== undefined ? c : classifyAndCacheKey(key);
-      if (resolved !== KEY_SAFE && (resolved !== KEY_PAYMENT_URL || stripPaymentUrl)) {
+      if (
+        shouldStripClassification(
+          resolved,
+          stripPaymentUrl,
+          stripMarketplacePrivateFields,
+          false
+        )
+      ) {
         continue;
       }
     }
@@ -285,7 +412,13 @@ function sanitizeNodeSlow(
     const value = record[key];
     sanitized[key] =
       typeof value === 'object' && value !== null
-        ? sanitizeNodeSlow(value, seenSet, checkHasOwn, stripPaymentUrl)
+        ? sanitizeNodeSlow(
+            value,
+            seenSet,
+            checkHasOwn,
+            stripPaymentUrl,
+            stripMarketplacePrivateFields
+          )
         : value;
   }
   seenSet.delete(data);

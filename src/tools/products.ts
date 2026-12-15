@@ -2,7 +2,8 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { normalizePriceFields } from '../utils/price-fields.js';
-import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
+import { appendQueryFilters } from '../utils/query-filters.js';
+import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import {
   createPresscartApiClient,
   requirePermission,
@@ -15,8 +16,8 @@ import { additiveWriteTool, readOnlyTool, updateTool } from './metadata.js';
 import { CANONICAL_TOOL_OUTPUT_SCHEMAS } from './output-schemas.js';
 import {
   channelTypeSchema,
+  outletNicheSchema,
   paginationSchema,
-  placementTypeSchema,
   sortSchema,
   teamSlugSchema,
   uuidSchema,
@@ -33,8 +34,8 @@ const nullableBooleanSchema = z.boolean().nullable();
 const plainTextSchema = z.string().trim().min(1).max(2000);
 const plainTextListSchema = z.array(plainTextSchema).max(50);
 
-function isOrderedRange(minimum: number | null, maximum: number | null) {
-  return minimum === null || maximum === null || minimum <= maximum;
+function isOrderedRange(minimum: number | null | undefined, maximum: number | null | undefined) {
+  return minimum == null || maximum == null || minimum <= maximum;
 }
 
 const submissionLifespanSchema = z
@@ -118,15 +119,33 @@ const submissionRequirementsSchema = z.strictObject({
   other_requirements: plainTextListSchema,
 });
 
-const marketplaceDiscoveryLimitSchema = z
+const marketplacePlacementTypeSchema = z.enum([
+  'FULL_FEATURE',
+  'PRESS_RELEASE',
+  'MENTION',
+  'QUOTE',
+  'BROADCAST_TV',
+  'DIGITAL_TV',
+]);
+
+const llmAeoSchema = z.enum(['YES', 'NO', 'MAYBE', 'DISCRETE']);
+
+const PUBLICATIONS_RANGE_PAIRS = [
+  ['min_price', 'max_price'],
+  ['min_da', 'max_da'],
+  ['min_dr', 'max_dr'],
+  ['min_tat', 'max_tat'],
+] as const;
+
+const publicationsLimitSchema = z
   .number()
   .int()
   .positive()
   .max(100)
   .optional()
-  .default(100)
+  .default(25)
   .describe(
-    'Defaults to 100. Use 100 for broad marketplace recommendation or discovery tasks; use a smaller limit only for exact lookups or narrow refinements.'
+    'Publications per page (defaults to 25, max 100). Start with 25 and paginate or refine filters rather than over-fetching.'
   );
 
 const productPayloadSchema = {
@@ -177,72 +196,176 @@ const listProductTypesInputSchema = z.object({
   fetch_all: z.boolean().optional(),
 });
 
-const productListingsFiltersSchema = z
-  .object({
-    search: z.string().trim().optional().describe('Search by product or outlet name'),
-    status: z
-      .enum([
-        'DRAFT',
-        'PENDING_REVIEW',
-        'PENDING_AGREEMENT',
-        'REJECTED',
-        'ACTIVE',
-        'INACTIVE',
-        'ARCHIVED',
-        'SUSPENDED',
-      ])
+const publicationsFiltersSchema = z
+  .strictObject({
+    search: z
+      .string()
+      .trim()
+      .min(1)
       .optional()
-      .describe('Product listing publication status (defaults to ACTIVE)'),
-    channel_type: channelTypeSchema.optional(),
-    placement_type: placementTypeSchema.optional(),
+      .describe(
+        'Publication name or short natural-language search (3+ chars triggers AI semantic ranking with match_probability and search_constraints). Make one concise query rather than looping variations; omit search when filtering solely by structured fields.'
+      ),
+    niches: z
+      .array(outletNicheSchema)
+      .min(1)
+      .max(10)
+      .optional()
+      .describe('Filter by sensitive niche topic acceptance (e.g. CRYPTO, CBD, GAMBLING).'),
+    include_conditional_niches: z
+      .boolean()
+      .optional()
+      .describe('When true alongside niches, include publications marked MAYBE in addition to YES.'),
+    channel_types: z
+      .array(channelTypeSchema)
+      .min(1)
+      .max(9)
+      .optional()
+      .describe('Filter by distribution channel types.'),
+    placement_types: z
+      .array(marketplacePlacementTypeSchema)
+      .min(1)
+      .max(6)
+      .optional()
+      .describe(
+        'Filter by placement types: FULL_FEATURE, PRESS_RELEASE, MENTION, QUOTE, BROADCAST_TV, DIGITAL_TV.'
+      ),
+    min_price: z
+      .number()
+      .nonnegative()
+      .optional()
+      .describe('Minimum placement price in USD dollars (do not divide by 100).'),
+    max_price: z
+      .number()
+      .nonnegative()
+      .optional()
+      .describe('Maximum placement price in USD dollars (do not divide by 100).'),
+    min_da: z
+      .number()
+      .int()
+      .min(0)
+      .max(100)
+      .optional()
+      .describe('Minimum Moz Domain Authority (DA) score.'),
+    max_da: z
+      .number()
+      .int()
+      .min(0)
+      .max(100)
+      .optional()
+      .describe('Maximum Moz Domain Authority (DA) score.'),
+    min_dr: z
+      .number()
+      .int()
+      .min(0)
+      .max(100)
+      .optional()
+      .describe('Minimum Ahrefs Domain Rating (DR) score.'),
+    max_dr: z
+      .number()
+      .int()
+      .min(0)
+      .max(100)
+      .optional()
+      .describe('Maximum Ahrefs Domain Rating (DR) score.'),
+    min_monthly_visits: z
+      .number()
+      .int()
+      .min(0)
+      .max(2_147_483_647)
+      .optional()
+      .describe('Minimum monthly visits.'),
+    min_tat: z
+      .number()
+      .int()
+      .nonnegative()
+      .max(2_147_483_647)
+      .optional()
+      .describe('Minimum turnaround/delivery time in days.'),
+    max_tat: z
+      .number()
+      .int()
+      .nonnegative()
+      .max(2_147_483_647)
+      .optional()
+      .describe('Maximum turnaround/delivery time in days.'),
+    tags: z
+      .array(z.string().trim().min(1))
+      .min(1)
+      .max(100)
+      .optional()
+      .describe('Filter by topic tag names (look up via list_tags with category=TOPIC).'),
+    audience_tags: z
+      .array(z.string().trim().min(1))
+      .min(1)
+      .max(100)
+      .optional()
+      .describe('Filter by audience tag names (look up via list_tags with category=AUDIENCE).'),
+    disclaimer_ids: z
+      .array(uuidSchema)
+      .min(1)
+      .max(100)
+      .optional()
+      .describe('Filter by disclaimer UUIDs (look up via list_disclaimers).'),
+    country: z.string().trim().min(1).optional(),
+    state: z.string().trim().min(1).optional(),
+    city: z.string().trim().min(1).optional(),
     is_do_follow: z.boolean().optional(),
     is_indexed: z.boolean().optional(),
-    disclaimer: z.string().optional(),
-    tags: z.array(z.string()).optional().describe('Filter by tag names'),
-    turnaround_time: z
-      .object({
-        min: z.number().optional().describe('Minimum delivery days'),
-        max: z.number().optional().describe('Maximum delivery days'),
-      })
+    llm_aeo: z
+      .array(llmAeoSchema)
+      .min(1)
+      .max(llmAeoSchema.options.length)
       .optional()
-      .describe('Filter by turnaround/delivery time in days'),
-    pricing: z
-      .object({
-        min: z.number().optional().describe('Minimum price in USD dollars'),
-        max: z.number().optional().describe('Maximum price in USD dollars'),
-      })
+      .describe('Filter by citable in AI search status.'),
+    most_popular: z.boolean().optional(),
+    new_last_60_days: z.boolean().optional(),
+    product_ids: z
+      .array(uuidSchema)
+      .min(1)
+      .max(100)
       .optional()
-      .describe('Filter by price range in the listed currency. Do not divide by 100.'),
-    domain_authority: z
-      .object({
-        min: z.number().optional().describe('Minimum DA score'),
-        max: z.number().optional().describe('Maximum DA score'),
-      })
+      .describe('Filter to publications offering specific product UUIDs.'),
+    outlet_ids: z
+      .array(uuidSchema)
+      .min(1)
+      .max(50)
       .optional()
-      .describe('Filter by domain authority score range'),
-    domain_ranking: z
-      .object({
-        min: z.number().optional().describe('Minimum DR score'),
-        max: z.number().optional().describe('Maximum DR score'),
-      })
-      .optional()
-      .describe('Filter by domain ranking score range'),
-    country: z.string().optional(),
-    state: z.string().optional(),
-    city: z.string().optional(),
+      .describe('Filter to up to 50 specific publication (outlet) UUIDs.'),
+  })
+  .superRefine((filters, ctx) => {
+    for (const [minKey, maxKey] of PUBLICATIONS_RANGE_PAIRS) {
+      if (!isOrderedRange(filters[minKey], filters[maxKey])) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `${minKey} cannot exceed ${maxKey}`,
+          path: [maxKey],
+        });
+      }
+    }
   })
   .optional();
 
-const listProductListingsInputSchema = z.object({
+const listPublicationsInputSchema = z.strictObject({
   team_slug: teamSlugSchema,
-  ...paginationSchema,
-  limit: marketplaceDiscoveryLimitSchema,
+  limit: publicationsLimitSchema,
+  page: z.number().int().positive().max(10_000).optional(),
   sort_by: z
-    .enum(['name', 'created_at', 'domain_authority', 'domain_ranking'])
+    .enum([
+      'price',
+      'domain_authority',
+      'domain_ranking',
+      'monthly_visits',
+      'created_at',
+      'name',
+      'order_count',
+    ])
     .optional()
-    .describe('Field to sort results by'),
-  order_by: z.enum(['asc', 'desc']).optional(),
-  filters: productListingsFiltersSchema,
+    .describe(
+      'Field to sort publications by (defaults to domain_authority desc, or relevance first when search is set).'
+    ),
+  order_by: sortSchema.order_by,
+  filters: publicationsFiltersSchema,
 });
 
 const listAddOnsInputSchema = z.object({
@@ -268,9 +391,9 @@ const listCitiesInputSchema = z.object({
   state: z.string().trim().optional(),
 });
 
-const getProductListingInputSchema = z.object({
+const getPublicationInputSchema = z.strictObject({
   team_slug: teamSlugSchema,
-  product_id: uuidSchema,
+  outlet_id: uuidSchema,
 });
 
 const listProductsInputSchema = z.object({
@@ -335,7 +458,7 @@ const updateProductInputSchema = z.object({
       'Slowest turnaround in days (0 or more). When setting a numeric value, provide min_delivery_days together (or pass min_delivery_days=null for an open lower bound) so the saved delivery range cannot become inverted. Omit both to keep unchanged, or pass null to clear.'
     ),
   is_featured: z.boolean().optional(),
-  llm_aeo: z.enum(['YES', 'NO', 'MAYBE', 'DISCRETE']).nullable().optional(),
+  llm_aeo: llmAeoSchema.nullable().optional(),
   internal_cost: z
     .number()
     .finite()
@@ -380,25 +503,22 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
   );
 
   server.registerTool(
-    'list_product_listings',
+    'list_publications',
     {
-      title: 'List Product Listings',
+      title: 'List Publications',
       description:
-        'List buyer marketplace product listings available for purchase, including outlet details. Use this for marketplace discovery and purchase planning, not for managing publisher-owned products. For recommendation tasks, make one broad call with limit=100 and relevant filters, tags, or search terms, then call get_product_listing only for shortlisted candidates. Do not make many narrow list calls unless refining after the broad result set. If the user is planning to buy and wants Presscart internal writers to write the article, call list_add_ons before create_order so you can recommend a writing add-on. Price fields are returned as prices[].price in the listed currency, with prices[].display_price formatted for display. These are Presscart currency amounts, not Stripe unit_amount cent values; do not divide by 100 or round as cents. Use default_price, or the prices[] item with is_default_price=true, unless the user explicitly asks for a specific tier such as basic.',
-      inputSchema: listProductListingsInputSchema,
-      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_product_listings,
+        'List buyer marketplace publications (outlets) available for paid placements, with nested purchasable placements[] (including product_id, price in USD dollars, and optional basic_price regular price when pro-discounted). Use this for marketplace discovery and purchase planning, not for managing publisher-owned outlets or products. Start with the default limit=25 and paginate or refine filters rather than over-fetching. Prefer structured filters (tags, audience_tags, niches, channel_types, placement_types, min_price/max_price, min_da/max_da, min_dr/max_dr, min_monthly_visits, min_tat/max_tat, disclaimer_ids, country/state/city, is_do_follow, is_indexed, llm_aeo) without search when browsing by criteria; when using search (3+ chars triggers AI semantic ranking), make one concise query rather than looping variations. Call get_publication only for shortlisted outlet_ids before final recommendations or ordering. If the user is planning to buy and wants Presscart internal writers to write the article, call list_add_ons before create_order so you can recommend a writing add-on. All prices (placements[].price, placements[].basic_price, and min_price/max_price filters) are Presscart USD dollar amounts, not Stripe cents; do not divide by 100 or round as cents.',
+      inputSchema: listPublicationsInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_publications,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
       requirePermission(extra, options, 'products.lists');
       const api = createPresscartApiClient(extra, options);
       const { team_slug, filters, ...params } = input;
-      const query = appendQueryFilters(
-        { ...(params as QueryParams), limit: input.limit ?? 100 },
-        filters
-      );
-      const response = await api.get(teamRoute(team_slug, '/products/marketplace/listings'), query);
-      return jsonResult(normalizePriceFields(response));
+      const query = appendQueryFilters({ ...params, limit: input.limit ?? 25 }, filters);
+      const response = await api.get(teamRoute(team_slug, '/outlets/marketplace'), query);
+      return jsonResult(sanitizeSensitiveFields(response, { stripMarketplacePrivateFields: true }));
     }
   );
 
@@ -429,7 +549,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
     {
       title: 'List Countries',
       description:
-        'List country values that currently have visible buyer marketplace product listings. Use this before list_product_listings when the user wants to filter product listings by location or asks what countries are available.',
+        'List country values that currently have visible buyer marketplace publications. Use this before list_publications when the user wants to filter publications by location or asks what countries are available.',
       inputSchema: listCountriesInputSchema,
       outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_countries,
       annotations: readOnlyTool,
@@ -446,7 +566,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
     {
       title: 'List States',
       description:
-        'List state or region values that currently have visible buyer marketplace product listings. Pass country when the user has selected one, then use the returned state values as filters for list_product_listings.',
+        'List state or region values that currently have visible buyer marketplace publications. Pass country when the user has selected one, then use the returned state values as filters for list_publications.',
       inputSchema: listStatesInputSchema,
       outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_states,
       annotations: readOnlyTool,
@@ -464,7 +584,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
     {
       title: 'List Cities',
       description:
-        'List city values that currently have visible buyer marketplace product listings. Pass country and state when known, then use the returned city values as filters for list_product_listings.',
+        'List city values that currently have visible buyer marketplace publications. Pass country and state when known, then use the returned city values as filters for list_publications.',
       inputSchema: listCitiesInputSchema,
       outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_cities,
       annotations: readOnlyTool,
@@ -478,22 +598,26 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
   );
 
   server.registerTool(
-    'get_product_listing',
+    'get_publication',
     {
-      title: 'Get Product Listing',
+      title: 'Get Publication',
       description:
-        'Fetch one buyer marketplace product listing by UUID. Use this for shortlisted listings from list_product_listings, especially before final recommendations or purchase/order actions. Do not call this for every search result. Price fields are returned as prices[].price in the listed currency, with prices[].display_price formatted for display. These are Presscart currency amounts, not Stripe unit_amount cent values; do not divide by 100 or round as cents. Use default_price, or the prices[] item with is_default_price=true, unless the user explicitly asks for a specific tier such as basic.',
-      inputSchema: getProductListingInputSchema,
-      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_product_listing,
+        'Fetch one buyer marketplace publication by outlet_id UUID along with all its purchasable placements (products[]). Returns full publication metrics (domain_authority, domain_ranking, monthly_visits, ai_citations_*, median_publish_days, median_publish_sample_size, us_search_visits, ai_crawlers_*, referring_domains, spam_score, domain_registered_year, is_indexed and *_checked_at timestamps), editorial_requirements, niches, channels, and per-placement product_id, prices, submission_requirements, files, and add_ons. Use this for shortlisted outlet_ids from list_publications, especially before final recommendations or create_order; do not call this for every search result. Price fields are returned as prices[].price in USD, with prices[].display_price formatted for display. These are Presscart currency amounts in USD dollars, not Stripe unit_amount cent values; do not divide by 100 or round as cents. Use default_price, or the prices[] item with is_default_price=true, unless the user explicitly asks for a specific tier such as basic.',
+      inputSchema: getPublicationInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_publication,
       annotations: readOnlyTool,
     },
     async (input, extra) => {
       requirePermission(extra, options, 'products.read');
       const api = createPresscartApiClient(extra, options);
       const response = await api.get(
-        teamRoute(input.team_slug, `/products/marketplace/listings/${input.product_id}`)
+        teamRoute(input.team_slug, `/outlets/marketplace/${input.outlet_id}/products`)
       );
-      return jsonResult(normalizePriceFields(response));
+      return jsonResult(
+        sanitizeSensitiveFields(normalizePriceFields(response), {
+          stripMarketplacePrivateFields: true,
+        })
+      );
     }
   );
 

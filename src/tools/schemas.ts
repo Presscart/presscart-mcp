@@ -33,3 +33,16 @@ export const placementTypeSchema = z.enum([
   'QUOTE',
   'LISTICLE',
 ]);
+
+export const outletNicheSchema = z.enum([
+  'CRYPTO',
+  'CBD',
+  'GAMBLING',
+  'ADULT_CONTENT',
+  'SUPPLEMENTS',
+  'MEDICAL',
+  'INVESTING',
+  'POLITICAL',
+  'WEIGHT_LOSS',
+  'GRAY_AREA_SERVICES',
+]);
