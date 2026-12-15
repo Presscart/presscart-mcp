@@ -45,10 +45,10 @@ Guide buyers through discovering paid article placements in Presscart and creati
 | Tool | Purpose |
 | --- | --- |
 | \`list_teams\`, \`list_profiles\` | Establish \`team_slug\`, \`team_id\`, and \`profile_id\` |
-| \`list_tags\`, \`list_disclaimers\` | Look up active topic tags and active disclaimers for filtering |
-| \`list_countries\`, \`list_states\`, \`list_cities\` | Look up marketplace locations with active listings |
-| \`list_product_listings\` | Broad marketplace search (use \`limit=100\` with filters) |
-| \`get_product_listing\` | Inspect shortlisted publications before recommending or ordering |
+| \`list_tags\`, \`list_disclaimers\` | Look up active topic/audience tags (\`category=TOPIC\` / \`AUDIENCE\`) and active disclaimer UUIDs for filtering |
+| \`list_countries\`, \`list_states\`, \`list_cities\` | Look up marketplace locations with visible publications |
+| \`list_publications\` | Search buyer marketplace publications (\`limit=25\` default; structured filters + optional AI semantic \`search\`) |
+| \`get_publication\` | Inspect one shortlisted publication (\`outlet_id\`) with full metrics, niches, and purchasable \`products[]\` |
 | \`list_add_ons\` | Look up Presscart internal writing add-ons |
 | \`get_team_credits\`, \`get_team_funding\` | Inspect available Team Credits and read-only funding options |
 | \`create_order\` | Create checkout order (confirm with user first) |
@@ -58,10 +58,11 @@ Guide buyers through discovering paid article placements in Presscart and creati
 ## Marketplace discovery
 
 1. Call \`list_teams\` first to select \`team_slug\` and \`profile_id\` (use \`list_profiles\` only if profiles are ambiguous). Do not call order or campaign tools solely to recommend publications.
-2. When filtering by topic, disclaimer, or geography, call \`list_tags\`, \`list_disclaimers\`, and \`list_countries\` / \`list_states\` / \`list_cities\` first so filter values match the live catalog.
-3. Make one broad \`list_product_listings\` call with \`limit=100\` and relevant filters (\`search\`, \`channel_type\`, \`placement_type\`, \`is_do_follow\`, \`is_indexed\`, \`disclaimer\`, \`tags\`, \`turnaround_time\`, \`pricing\`, \`domain_authority\`, \`domain_ranking\`, \`country\`, \`state\`, \`city\`).
-4. Call \`get_product_listing\` only for shortlisted candidates before finalizing recommendations or building an order.
-5. Prices (\`default_price\`, \`prices[].price\`, \`prices[].display_price\`) are Presscart currency amounts in USD dollars, not Stripe cents. Never divide by 100.
+2. When filtering by topic, audience, disclaimer, or geography, call \`list_tags\` (\`category=TOPIC\` for \`tags\`, \`category=AUDIENCE\` for \`audience_tags\`), \`list_disclaimers\` (for \`disclaimer_ids\`), and \`list_countries\` / \`list_states\` / \`list_cities\` first so filter values match the live catalog.
+3. Call \`list_publications\` starting with the default \`limit=25\` (paginate or refine filters rather than over-fetching) using \`sort_by\` (\`monthly_visits\`, \`domain_authority\`, \`domain_ranking\`, \`price\`, \`order_count\`, \`created_at\`, \`name\`) and structured \`filters\`: \`search\`, \`tags\`, \`audience_tags\`, \`niches\`, \`include_conditional_niches\`, \`channel_types\`, \`placement_types\`, \`min_price\`/\`max_price\`, \`min_da\`/\`max_da\`, \`min_dr\`/\`max_dr\`, \`min_monthly_visits\`, \`min_tat\`/\`max_tat\`, \`disclaimer_ids\`, \`country\`, \`state\`, \`city\`, \`is_do_follow\`, \`is_indexed\`, \`llm_aeo\`, \`most_popular\`, \`new_last_60_days\`, \`product_ids\`, \`outlet_ids\`.
+   - **Search cost discipline:** Prefer structured filters without \`search\` when browsing by criteria. When using \`search\` (3+ chars triggers AI semantic ranking with \`match_probability\` and \`search_constraints\`), make one concise query rather than looping variations.
+4. Call \`get_publication\` only for shortlisted \`outlet_id\`s before finalizing recommendations or building an order. It returns full publication metrics — AI citations (\`ai_citations_*\`), median time to publish (\`median_publish_days\`, \`median_publish_sample_size\`), and Reach & visibility (\`us_search_visits\`, \`ai_crawlers_*\`, \`referring_domains\`, \`spam_score\`, \`domain_registered_year\`, \`is_indexed\` and \`*_checked_at\` timestamps) — plus \`editorial_requirements\`, \`niches\`, \`channels\`, and purchasable \`products[]\` (\`product_id\`, \`prices\`, \`default_price\`, \`submission_requirements\`, \`files\`, \`add_ons\`).
+5. All prices — \`placements[].price\` (and optional \`placements[].basic_price\` regular price when pro-discounted) on \`list_publications\`, and \`products[].default_price\`, \`products[].prices[].price\`, \`products[].prices[].display_price\` on \`get_publication\` — are Presscart currency amounts in USD dollars, not Stripe cents. Never divide by 100.
 6. If the user wants Presscart internal writers, call \`list_add_ons\` and recommend a writing add-on. Always also explain the self-submitted story option: $0 add-on cost, where the user writes the story following Presscart editorial guidelines and outlet requirements.
 
 ## Pre-order checks and user confirmation

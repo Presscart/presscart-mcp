@@ -55,7 +55,7 @@ export const getTeamOutputSchema = z.looseObject({
     .boolean()
     .optional()
     .describe(
-      'Whether the team can use the marketplace tools (list_product_listings, get_product_listing). False means those tools answer 403 until a human unlocks access in Presscart.'
+      'Whether the team can use the marketplace tools (list_publications, get_publication). False means those tools answer 403 until a human unlocks access in Presscart.'
     ),
   media_list_access_guidance: z
     .string()
@@ -299,6 +299,16 @@ export const questionnaireTemplatesOutputSchema = z.looseObject({
   next_step: z.string(),
 });
 
+export const publicationDetailOutputSchema = z.looseObject({
+  outlet: z
+    .looseObject({
+      outlet_id: z.string().nullish(),
+      is_premium_locked: z.boolean().nullish(),
+    })
+    .nullish(),
+  products: z.array(z.unknown()).nullish(),
+});
+
 export const CANONICAL_TOOL_OUTPUT_SCHEMAS = Object.freeze({
   // Auth (1)
   get_user: getUserOutputSchema,
@@ -347,12 +357,12 @@ export const CANONICAL_TOOL_OUTPUT_SCHEMAS = Object.freeze({
 
   // Products (12)
   list_product_types: paginatedListOutputSchema,
-  list_product_listings: paginatedListOutputSchema,
+  list_publications: paginatedListOutputSchema,
   list_add_ons: paginatedListOutputSchema,
   list_countries: countriesListOutputSchema,
   list_states: statesListOutputSchema,
   list_cities: citiesListOutputSchema,
-  get_product_listing: entityOutputSchema,
+  get_publication: publicationDetailOutputSchema,
   list_products: paginatedListOutputSchema,
   get_product: entityOutputSchema,
   create_product: mutationResultOutputSchema,

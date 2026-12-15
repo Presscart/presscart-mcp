@@ -439,7 +439,11 @@ test('OAuth discovery regression: anonymous /mcp is challenged with the path-spe
     const metadataUrl = /resource_metadata="([^"]+)"/.exec(challenge)?.[1];
     assert.ok(metadataUrl, `${label} should advertise resource_metadata`);
     advertisedMetadataUrls.add(metadataUrl);
-    assert.doesNotMatch(JSON.stringify(response.body), /list_product_listings|get_team/, label);
+    assert.doesNotMatch(
+      JSON.stringify(response.body),
+      /list_publications|get_publication|get_team/,
+      label
+    );
   }
 
   // 2. Every challenge advertises the same path-specific discovery URL (RFC 9728), not the bare well-known root.
@@ -465,7 +469,7 @@ test('OAuth discovery regression: anonymous /mcp is challenged with the path-spe
   const buyerTools = await listToolNames(base, '/mcp', { authorization: 'Bearer buyer-only' });
   assert.equal(buyerTools.length, CLIENT_ONLY_TOOL_COUNT);
   assert.equal(CLIENT_ONLY_TOOL_COUNT, 63);
-  for (const name of ['list_teams', 'get_team', 'list_product_listings', 'get_product_listing']) {
+  for (const name of ['list_teams', 'get_team', 'list_publications', 'get_publication']) {
     assert.ok(buyerTools.includes(name), `buyer tools should include ${name}`);
   }
   assert.equal(buyerTools.includes('list_outlets'), false);

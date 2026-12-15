@@ -590,3 +590,254 @@ test('strips payment_token variants everywhere while preserving payment_url by d
     swaps: [{ id: 'swap-1' }],
   });
 });
+
+test('preserves marketplace-private fields by default and strips them at any depth when stripMarketplacePrivateFields is true', () => {
+  const buyerAllowedFields = {
+    outlet_id: '11111111-1111-4111-8111-111111111111',
+    name: 'Tech Chronicle',
+    logo: 'https://cdn.example.com/logo.png',
+    website_url: 'https://techchronicle.example',
+    city: 'San Francisco',
+    state: 'CA',
+    country: 'US',
+    is_indexed: true,
+    is_indexed_checked_at: '2026-12-01T00:00:00.000Z',
+    monthly_visits: 2_500_000,
+    monthly_visits_previous: 2_300_000,
+    monthly_visits_checked_at: '2026-12-01T00:00:00.000Z',
+    domain_authority: 78,
+    domain_authority_checked_at: '2026-12-01T00:00:00.000Z',
+    domain_ranking: 82,
+    domain_ranking_checked_at: '2026-12-01T00:00:00.000Z',
+    ai_citations_total: 1450,
+    ai_citations_previous: 1200,
+    ai_citations_chatgpt: 640,
+    ai_citations_google_ai_overviews: 810,
+    ai_citations_checked_at: '2026-12-01T00:00:00.000Z',
+    median_publish_days: 5,
+    median_publish_sample_size: 42,
+    us_search_visits: 910_000,
+    us_search_visits_checked_at: '2026-12-01T00:00:00.000Z',
+    ai_crawlers_allowed_count: 8,
+    ai_crawlers_total_count: 10,
+    ai_crawlers_bots: [{ name: 'GPTBot', allowed: true }],
+    ai_crawlers_checked_at: '2026-12-01T00:00:00.000Z',
+    referring_domains: 18_400,
+    referring_domains_checked_at: '2026-12-01T00:00:00.000Z',
+    spam_score: 2,
+    spam_score_checked_at: '2026-12-01T00:00:00.000Z',
+    domain_registered_year: 2011,
+    domain_registered_checked_at: '2026-12-01T00:00:00.000Z',
+    tags: ['Technology', 'Startups'],
+    description: 'Leading startup publication',
+    requirements: 'Original reporting only',
+    editorial_requirements: { version: 1, prohibited_topics: ['Gambling'] },
+    niches: [{ id: 'n1', niche: 'CRYPTO', acceptance: 'YES', notes: null }],
+    channels: [{ id: 'c1', channel_type: 'WEBSITE' }],
+    disclaimer: { id: 'd1', name: 'Sponsored' },
+    llm_aeo: 'YES',
+    is_do_follow: true,
+    min_delivery_days: 3,
+    max_delivery_days: 7,
+    is_premium_locked: false,
+    match_probability: 0.91,
+    search_constraints: { min_da: 70 },
+    placements: [
+      {
+        product_id: '22222222-2222-4222-8222-222222222222',
+        price: 950,
+        basic_price: 1200,
+      },
+    ],
+    products: [
+      {
+        product_id: '22222222-2222-4222-8222-222222222222',
+        default_price: {
+          price: 950,
+          display_price: '$950.00',
+          is_default_price: true,
+        },
+        prices: [
+          {
+            price: 950,
+            display_price: '$950.00',
+            is_default_price: true,
+          },
+        ],
+        submission_requirements: {
+          version: 1,
+          content: {
+            images: {
+              allowed_sources: ['Getty Images', 'Unsplash'],
+            },
+          },
+        },
+        files: [{ id: 'f1', name: 'Media Kit.pdf' }],
+        add_ons: [{ id: 'a1', price: 200 }],
+        includes: ['1 do-follow link'],
+      },
+    ],
+  };
+
+  const marketplacePrivateFields = {
+    internal_cost: 450,
+    vendor_cost: 400,
+    commission_amount: 100,
+    reseller_price: 850,
+    pro_price: 950,
+    internalCost: 450,
+    'vendor-cost': 400,
+    ResellerPrice: 850,
+    provider: { id: 'prov-1', name: 'Hidden Supplier' },
+    provider_id: 'prov-1',
+    provider_name: 'Hidden Supplier',
+    provider_team_id: 'team-prov-1',
+    other_provider_name: 'Backup Supplier',
+    outlet_provider: 'Hidden Outlet Supplier',
+    providers: ['prov-1'],
+    provider2: 'prov-2',
+    providerTeamId: 'team-prov-camel',
+    'other-provider-name': 'Kebab Supplier',
+    monthly_visits_source: 'similarweb',
+    domain_authority_source: 'moz',
+    domain_ranking_source: 'ahrefs',
+    ai_citations_source: 'semrush',
+    is_indexed_source: 'google',
+    us_search_visits_source: 'semrush',
+    referring_domains_source: 'ahrefs',
+    spam_score_source: 'moz',
+    domain_registered_source: 'rdap',
+    domain_authority_domain: 'techchronicle.example',
+    domain_ranking_domain: 'techchronicle.example',
+    monthly_visits_domain: 'techchronicle.example',
+    ai_citations_domain: 'techchronicle.example',
+    is_indexed_domain: 'techchronicle.example',
+    us_search_visits_domain: 'techchronicle.example',
+    ai_crawlers_domain: 'techchronicle.example',
+    referring_domains_domain: 'techchronicle.example',
+    spam_score_domain: 'techchronicle.example',
+    domain_registered_domain: 'techchronicle.example',
+    metrics_domain: 'techchronicle.example',
+    metrics_override_reason: 'Admin verified traffic',
+    metrics_override_by: 'admin-1',
+    metrics_override_at: '2026-11-15T00:00:00.000Z',
+    metrics_override_domain: 'techchronicle.example',
+    metrics_override_notes: 'Verified via internal analytics',
+    metricsOverrideReason: 'Admin camel',
+    metricsOverrideSource: 'manual',
+    external_ref_id: 'ext-ref-999',
+    externalRefId: 'ext-ref-camel',
+    reviewed_by: 'reviewer-1',
+    reviewed_at: '2026-11-10T00:00:00.000Z',
+    review_notes: 'Approved after verification',
+    rejection_reason: null,
+    file_key: 'private/uploads/media-kit.pdf',
+    fileKey: 'private/uploads/camel-kit.pdf',
+    search_mode: 'jev_hybrid_v2',
+    searchMode: 'jev_hybrid_v2',
+  };
+
+  const payload = {
+    ...buyerAllowedFields,
+    ...marketplacePrivateFields,
+    guest_email: 'leak@example.com',
+    stripe_product_id: 'prod_secret',
+    products: [
+      {
+        ...buyerAllowedFields.products[0],
+        internal_cost: 425,
+        provider_id: 'prov-nested',
+        other_provider_name: 'Nested Supplier',
+        file_key: 'private/product.pdf',
+        stripe_price_id: 'price_secret',
+        add_ons: [
+          {
+            ...buyerAllowedFields.products[0].add_ons[0],
+            vendor_cost: 75,
+            reseller_price: 180,
+          },
+        ],
+      },
+    ],
+  };
+
+  // Default (stripMarketplacePrivateFields omitted or false): keeps marketplace-private keys for publisher tools,
+  // while still stripping always-sensitive keys like guest_email and stripe_*.
+  const expectedDefault = {
+    ...buyerAllowedFields,
+    ...marketplacePrivateFields,
+    products: [
+      {
+        ...buyerAllowedFields.products[0],
+        internal_cost: 425,
+        provider_id: 'prov-nested',
+        other_provider_name: 'Nested Supplier',
+        file_key: 'private/product.pdf',
+        add_ons: [
+          {
+            ...buyerAllowedFields.products[0].add_ons[0],
+            vendor_cost: 75,
+            reseller_price: 180,
+          },
+        ],
+      },
+    ],
+  };
+
+  assert.deepEqual(sanitizeSensitiveFields(payload), expectedDefault);
+  assert.deepEqual(
+    sanitizeSensitiveFields(payload, { stripMarketplacePrivateFields: false }),
+    expectedDefault
+  );
+
+  // Opt-in stripMarketplacePrivateFields: true strips every marketplace-private key at any depth
+  // while preserving every legitimate buyer field (including allowed_sources, basic_price, default_price, etc.).
+  assert.deepEqual(
+    sanitizeSensitiveFields(payload, { stripMarketplacePrivateFields: true }),
+    buyerAllowedFields
+  );
+
+  // Calling default again verifies keyClassificationCache does not leak stripMarketplacePrivateFields.
+  assert.deepEqual(sanitizeSensitiveFields(payload), expectedDefault);
+
+  // Combined with keepCheckoutLink: true still strips marketplace-private keys at depth 0 and nested depths.
+  assert.deepEqual(
+    sanitizeSensitiveFields(
+      {
+        ...payload,
+        checkout_link: 'https://app.presscart.com/orders/checkout/ABC',
+      },
+      { keepCheckoutLink: true, stripMarketplacePrivateFields: true }
+    ),
+    {
+      ...buyerAllowedFields,
+      checkout_link: 'https://app.presscart.com/orders/checkout/ABC',
+    }
+  );
+
+  // Deep nesting past ancestor-set promotion threshold (>= 32) still honors stripMarketplacePrivateFields.
+  let deepPayload: Record<string, unknown> = {
+    name: 'Leaf Pub',
+    internal_cost: 300,
+    provider_id: 'prov-deep',
+    allowed_sources: ['Getty'],
+  };
+  for (let i = 0; i < 40; i += 1) {
+    deepPayload = { child: deepPayload };
+  }
+  let strippedLeaf = sanitizeSensitiveFields(deepPayload, {
+    stripMarketplacePrivateFields: true,
+  }) as Record<string, unknown>;
+  let defaultLeaf = sanitizeSensitiveFields(deepPayload) as Record<string, unknown>;
+  for (let i = 0; i < 40; i += 1) {
+    strippedLeaf = strippedLeaf.child as Record<string, unknown>;
+    defaultLeaf = defaultLeaf.child as Record<string, unknown>;
+  }
+  assert.deepEqual(strippedLeaf, { name: 'Leaf Pub', allowed_sources: ['Getty'] });
+  assert.deepEqual(defaultLeaf, {
+    name: 'Leaf Pub',
+    internal_cost: 300,
+    provider_id: 'prov-deep',
+    allowed_sources: ['Getty'],
+  });
+});

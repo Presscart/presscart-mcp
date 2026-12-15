@@ -16,7 +16,13 @@ import { jsonResult } from '../utils/tool-result.js';
 import { teamRoute } from '../utils/team-routes.js';
 import { additiveWriteTool, readOnlyTool, updateTool } from './metadata.js';
 import { CANONICAL_TOOL_OUTPUT_SCHEMAS } from './output-schemas.js';
-import { paginationSchema, sortSchema, teamSlugSchema, uuidSchema } from './schemas.js';
+import {
+  outletNicheSchema,
+  paginationSchema,
+  sortSchema,
+  teamSlugSchema,
+  uuidSchema,
+} from './schemas.js';
 
 const outletTagSchema = z.object({
   tag_id: uuidSchema,
@@ -26,19 +32,6 @@ const editorialRequirementsSchema = z.strictObject({
   version: z.literal(1),
   prohibited_topics: z.array(z.string().trim().min(1).max(2000)).max(50),
 });
-
-const outletNicheSchema = z.enum([
-  'CRYPTO',
-  'CBD',
-  'GAMBLING',
-  'ADULT_CONTENT',
-  'SUPPLEMENTS',
-  'MEDICAL',
-  'INVESTING',
-  'POLITICAL',
-  'WEIGHT_LOSS',
-  'GRAY_AREA_SERVICES',
-]);
 
 const outletNicheAcceptanceSchema = z.enum(['YES', 'MAYBE', 'NO']);
 
@@ -103,7 +96,7 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
     {
       title: 'List Outlets',
       description:
-        'List outlet records owned by the selected team. Use this for publisher/team outlet management. For buyer marketplace discovery, use list_product_listings instead.',
+        'List outlet records owned by the selected team. Use this for publisher/team outlet management. For buyer marketplace discovery, use list_publications instead.',
       inputSchema: z.object({
         team_slug: teamSlugSchema,
         ...paginationSchema,

@@ -106,12 +106,18 @@ test('get_team reports has_media_list_access: true without guidance when the tea
         pro_pricing_enabled: false,
         has_media_list_access: true,
       }),
-    async () => {
+    async calls => {
       const tool = getTool('get_team');
       const result = await tool.handler(
         tool.config.inputSchema.parse({ team_slug: 'raintech' }),
         apiTokenExtra()
       );
+
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.method, 'GET');
+      assert.equal(calls[0]?.url.pathname, '/teams/slug/raintech');
+      assert.equal(calls[0]?.url.search, '');
+      assert.equal(calls[0]?.body, undefined);
 
       const output = toolOutput(result);
       assert.deepEqual(output, {
@@ -141,12 +147,18 @@ test('get_team reports has_media_list_access: false with NDA guidance for an uns
         pro_pricing_enabled: false,
         has_media_list_access: false,
       }),
-    async () => {
+    async calls => {
       const tool = getTool('get_team');
       const result = await tool.handler(
         tool.config.inputSchema.parse({ team_slug: 'raintech' }),
         apiTokenExtra()
       );
+
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.method, 'GET');
+      assert.equal(calls[0]?.url.pathname, '/teams/slug/raintech');
+      assert.equal(calls[0]?.url.search, '');
+      assert.equal(calls[0]?.body, undefined);
 
       const output = toolOutput(result);
       assert.deepEqual(Object.keys(output).sort(), [
@@ -175,6 +187,9 @@ test('get_team reports has_media_list_access: false with NDA guidance for an uns
 
 test('get_team description explains has_media_list_access and the NDA handoff', () => {
   const { description } = getTool('get_team').config;
+  assert.match(description, /list_publications/);
+  assert.match(description, /get_publication/);
+  assert.doesNotMatch(description, /list_product_listings|get_product_listing/);
   assert.match(description, /has_media_list_access/);
   assert.match(description, /media_list_access_guidance/);
   assert.match(description, /media-list NDA/);

@@ -1,8 +1,7 @@
 {
   "name": "presscart-mcp",
-  "version": "1.5.1",
+  "version": "1.0.4",
   "private": true,
-  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "tsx src/http.ts",
@@ -22,7 +21,7 @@
     "release:staging:dry-run": "PRESSCART_RELEASE_TARGET=staging semantic-release --dry-run"
   },
   "engines": {
-    "node": ">=22.23.4"
+    "node": ">=22.22.0"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",

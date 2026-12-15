@@ -63,4 +63,29 @@ test('Node runtime pins stay locked to package.json engines.node', () => {
     workflow.includes(`node-version: '${nodeVersion}'`),
     `.github/workflows/release.yml must set node-version: '${nodeVersion}' to match package.json engines.node (${pkg.engines.node}).`
   );
+
+  const dockerfileLines = dockerfile
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line.length > 0 && !line.startsWith('#'));
+  const builderStart = dockerfileLines.findIndex(line => /^FROM\s+.+\s+AS\s+builder$/i.test(line));
+  const nextStage = dockerfileLines.slice(builderStart + 1).findIndex(line => /^FROM\s+/i.test(line));
+  const builderLines =
+    nextStage === -1
+      ? dockerfileLines.slice(builderStart + 1)
+      : dockerfileLines.slice(builderStart + 1, builderStart + 1 + nextStage);
+  const buildIndex = builderLines.findIndex(line => /^RUN\s+npm\s+run\s+build\b/.test(line));
+  const copyServerIndex = builderLines.findIndex(line => {
+    if (!/^COPY\s+/i.test(line)) return false;
+    const sources = line
+      .replace(/^COPY\s+/i, '')
+      .split(/\s+/)
+      .filter(token => !token.startsWith('--'))
+      .slice(0, -1);
+    return sources.some(source => source === 'server.json' || source === './server.json');
+  });
+  assert.ok(
+    builderStart >= 0 && copyServerIndex >= 0 && copyServerIndex < buildIndex,
+    'Dockerfile builder must COPY server.json before RUN npm run build. sync:version reads server.json.'
+  );
 });
