@@ -1227,10 +1227,12 @@ test('marketplace tool descriptions tell agents how to handle a media list 403',
   for (const name of ['list_publications', 'get_publication']) {
     const { description } = getProductTool(name).config;
     assert.match(description, /Requires media list access/, name);
+    assert.match(description, /before calling, you can check get_team/, name);
     assert.match(description, /Follow the 403 error guidance/, name);
     assert.match(description, /get_team/, name);
     assert.match(description, /has_media_list_access/, name);
     assert.match(description, /media_list_access_guidance/, name);
     assert.match(description, /instead of retrying/, name);
+    assert.doesNotMatch(description, /403.*get_team/, name);
   }
 });
