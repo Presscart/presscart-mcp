@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { connectInMemoryClient } from '../directory/mcp-client.fixtures.js';
+import { connectInMemoryClient, readTextContent } from '../directory/mcp-client.fixtures.js';
 import {
   collectKeys,
   createToolHarness,
@@ -734,6 +734,33 @@ test('get_publication passes through is_premium_locked redacted responses cleanl
   );
 });
 
+const NDA_GUIDANCE = /usually means the media-list NDA has not been accepted yet/;
+
+function assertDeniedTeamLookupGuidance(text: string, label?: string) {
+  assert.match(
+    text,
+    /Marketplace access was denied and the team lookup could not be authorized/,
+    label
+  );
+  assert.match(
+    text,
+    /Verify team membership, team_slug, and marketplace\/team permissions/,
+    label
+  );
+  assert.match(
+    text,
+    /verify access in Presscart at https:\/\/app\.presscart\.test/,
+    label
+  );
+  assert.match(
+    text,
+    /Do not retry the denied request or get_team with the same credentials/,
+    label
+  );
+  assert.doesNotMatch(text, /Call get_team/, label);
+  assert.doesNotMatch(text, NDA_GUIDANCE, label);
+}
+
 test('buyer-only MCP server exposes list_publications and get_publication with strict filter JSON Schema and surfaces backend 403 permission denials cleanly', async () => {
   await withBuyerClient(async conn => {
     const { tools } = await conn.client.listTools();
@@ -756,17 +783,65 @@ test('buyer-only MCP server exposes list_publications and get_publication with s
           headers: { 'content-type': 'application/json' },
         }),
       async calls => {
-        const listDenied = await conn.client.callTool({
-          name: 'list_publications',
-          arguments: { team_slug: 'acme-media' },
-        });
-        assert.equal(listDenied.isError, true);
+        for (const [name, args] of [
+          ['list_publications', { team_slug: 'acme-media' }],
+          ['get_publication', { team_slug: 'acme-media', outlet_id: ids.outletId }],
+        ] as const) {
+          const denied = await conn.client.callTool({ name, arguments: args });
+          assert.equal(denied.isError, true, name);
+          assertDeniedTeamLookupGuidance(readTextContent(denied), name);
+        }
 
-        const getDenied = await conn.client.callTool({
-          name: 'get_publication',
-          arguments: { team_slug: 'acme-media', outlet_id: ids.outletId },
-        });
-        assert.equal(getDenied.isError, true);
+        assert.deepEqual(
+          calls.map(call => call.url.pathname),
+          [
+            '/teams/acme-media/outlets/marketplace',
+            '/teams/slug/acme-media',
+            `/teams/acme-media/outlets/marketplace/${ids.outletId}/products`,
+            '/teams/slug/acme-media',
+          ]
+        );
+      }
+    );
+  });
+});
+
+test('buyer-only MCP server returns NDA guidance without leaking raw team fields on marketplace 403', async () => {
+  await withBuyerClient(async conn => {
+    await withStubbedFetch(
+      request =>
+        request.url.pathname === '/teams/slug/acme-media'
+          ? jsonResponse({
+              name: 'Acme Media',
+              type: 'Agency',
+              type_prefix: 'agency',
+              has_media_list_access: false,
+              pro_pricing_enabled: false,
+              can_access_paid_media_list: false,
+              agreement_signed_at: null,
+              stripe_customer_id: 'cus_secret_123',
+            })
+          : jsonResponse({ message: 'Forbidden' }, 403),
+      async calls => {
+        for (const [name, args] of [
+          ['list_publications', { team_slug: 'acme-media' }],
+          ['get_publication', { team_slug: 'acme-media', outlet_id: ids.outletId }],
+        ] as const) {
+          const result = await conn.client.callTool({ name, arguments: args });
+          assert.equal(result.isError, true, name);
+          const text = readTextContent(result);
+          assert.match(text, NDA_GUIDANCE, name);
+          assert.match(text, /has_media_list_access is false/, name);
+          assert.match(text, /An agent cannot grant access or accept the NDA/, name);
+          for (const leaked of [
+            'pro_pricing_enabled',
+            'can_access_paid_media_list',
+            'agreement_signed_at',
+            'cus_secret_123',
+          ]) {
+            assert.equal(text.includes(leaked), false, `${name} should not expose ${leaked}`);
+          }
+        }
         assert.deepEqual(
           calls.map(call => call.url.pathname),
           [
@@ -993,13 +1068,12 @@ test('list_publications rejects fractional DA/DR and out-of-range int4 TAT filte
 
 const MEDIA_ACCESS_TEAM_SLUG = 'raintech';
 const MEDIA_ACCESS_TEAM_PATH = `/teams/slug/${MEDIA_ACCESS_TEAM_SLUG}`;
-const NDA_GUIDANCE = /usually means the media-list NDA has not been accepted yet/;
 
 for (const [name, input] of [
   ['list_publications', { team_slug: MEDIA_ACCESS_TEAM_SLUG }],
   ['get_publication', { team_slug: MEDIA_ACCESS_TEAM_SLUG, outlet_id: ids.outletId }],
 ] as const) {
-  const callTool = async (responder: (request: RecordedRequest) => Response) =>
+  const callTool = async (responder: (request: RecordedRequest) => Response | Promise<Response>) =>
     withStubbedFetch(responder, async calls => {
       const tool = getProductTool(name);
       const schema = toInputSchema(tool.config.inputSchema);
@@ -1075,20 +1149,56 @@ for (const [name, input] of [
     assert.equal(calls.length, 2);
   });
 
-  test(`${name} points to get_team when the 403 cannot be attributed`, async () => {
-    const { error } = await callTool(request =>
-      marketplaceForbidden(request, jsonResponse({ message: 'Insufficient permissions' }, 403))
-    );
+  test(`${name} directs callers to verify permissions when team lookup is denied`, async () => {
+    for (const status of [401, 403, 404]) {
+      const { calls, error } = await callTool(request =>
+        marketplaceForbidden(request, jsonResponse({ message: 'Insufficient permissions' }, status))
+      );
 
-    assert.ok(error instanceof PresscartApiError);
-    assert.equal(error.status, 403);
-    assert.match(error.message, /^Presscart API request failed: 403 Forbidden\. /);
-    assert.match(error.message, /Call get_team and check has_media_list_access/);
-    assert.match(error.message, /relay get_team\.media_list_access_guidance/);
-    assert.doesNotMatch(
-      error.message,
-      /If it is false, ask the user to sign in.*accept the media-list NDA/
-    );
+      assert.ok(error instanceof PresscartApiError, String(status));
+      assert.equal(error.status, 403, String(status));
+      assert.match(error.message, /^Presscart API request failed: 403 Forbidden\. /, String(status));
+      assertDeniedTeamLookupGuidance(error.message, String(status));
+      assert.equal(calls.length, 2, String(status));
+    }
+  });
+
+  test(`${name} points to get_team when the 403 cannot be attributed due to transient lookup failure or omitted entitlement`, async () => {
+    const cases: Array<[string, (request: RecordedRequest) => Response]> = [
+      [
+        '500 team lookup',
+        request => marketplaceForbidden(request, jsonResponse({ message: 'Server error' }, 500)),
+      ],
+      [
+        'network error during team lookup',
+        request => {
+          if (request.url.pathname === MEDIA_ACCESS_TEAM_PATH) {
+            throw new TypeError('fetch failed');
+          }
+          return jsonResponse({ message: 'Insufficient permissions' }, 403);
+        },
+      ],
+      [
+        '200 team response missing has_media_list_access',
+        request => marketplaceForbidden(request, jsonResponse({})),
+      ],
+    ];
+
+    for (const [label, responder] of cases) {
+      const { calls, error } = await callTool(responder);
+
+      assert.ok(error instanceof PresscartApiError, label);
+      assert.equal(error.status, 403, label);
+      assert.match(error.message, /^Presscart API request failed: 403 Forbidden\. /, label);
+      assert.match(error.message, /Call get_team and check has_media_list_access/, label);
+      assert.match(error.message, /relay get_team\.media_list_access_guidance/, label);
+      assert.doesNotMatch(
+        error.message,
+        /If it is false, ask the user to sign in.*accept the media-list NDA/,
+        label
+      );
+      assert.equal(calls.length, 2, label);
+    }
   });
 
   test(`${name} does not look up the team for errors other than 403`, async () => {
