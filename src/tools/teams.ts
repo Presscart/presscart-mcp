@@ -50,7 +50,8 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
     'get_team',
     {
       title: 'Get Team',
-      description: 'Fetch a team workspace by slug. Use list_teams first if the team slug is unknown.',
+      description:
+        'Fetch a team workspace by slug. Use list_teams first if the team slug is unknown. has_media_list_access reports whether the team can use the marketplace tools (list_product_listings, get_product_listing). When it is false those tools answer 403 and media_list_access_guidance explains what the user must do in Presscart, usually accepting the media-list NDA. An agent cannot accept the NDA, so relay the guidance to the user instead of retrying.',
       inputSchema: z.object({
         team_slug: teamSlugSchema,
       }),
@@ -61,7 +62,7 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
       requirePermission(extra, options, 'teams.read');
       const api = createPresscartApiClient(extra, options);
       const response = await api.get(teamBySlugRoute(input.team_slug));
-      return jsonResult(toTeamDetailsResponse(response));
+      return jsonResult(toTeamDetailsResponse(response, options.runtimeEnv));
     }
   );
 

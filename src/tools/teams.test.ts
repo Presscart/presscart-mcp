@@ -91,6 +91,96 @@ test('get_team calls GET /teams/slug/{team_slug} and returns curated team detail
   );
 });
 
+test('get_team reports has_media_list_access: true without guidance when the team can use the marketplace', async () => {
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        id: ids.teamId,
+        slug: 'raintech',
+        name: 'Raintech',
+        type: 'Agency',
+        type_prefix: 'agency',
+        billing_email: 'billing@example.com',
+        contact_email: 'contact@example.com',
+        can_access_paid_media_list: false,
+        pro_pricing_enabled: false,
+        has_media_list_access: true,
+      }),
+    async () => {
+      const tool = getTool('get_team');
+      const result = await tool.handler(
+        tool.config.inputSchema.parse({ team_slug: 'raintech' }),
+        apiTokenExtra()
+      );
+
+      const output = toolOutput(result);
+      assert.deepEqual(output, {
+        name: 'Raintech',
+        type: 'Agency',
+        billing_email: 'billing@example.com',
+        contact_email: 'contact@example.com',
+        has_media_list_access: true,
+      });
+      assert.equal(tool.config.outputSchema?.safeParse(output).success, true);
+    }
+  );
+});
+
+test('get_team reports has_media_list_access: false with NDA guidance for an unsigned agency', async () => {
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        id: ids.teamId,
+        slug: 'raintech',
+        name: 'Raintech',
+        type: 'Agency',
+        type_prefix: 'agency',
+        billing_email: 'billing@example.com',
+        contact_email: 'contact@example.com',
+        can_access_paid_media_list: false,
+        pro_pricing_enabled: false,
+        has_media_list_access: false,
+      }),
+    async () => {
+      const tool = getTool('get_team');
+      const result = await tool.handler(
+        tool.config.inputSchema.parse({ team_slug: 'raintech' }),
+        apiTokenExtra()
+      );
+
+      const output = toolOutput(result);
+      assert.deepEqual(Object.keys(output).sort(), [
+        'billing_email',
+        'contact_email',
+        'has_media_list_access',
+        'media_list_access_guidance',
+        'name',
+        'type',
+      ]);
+      assert.equal(output.has_media_list_access, false);
+      assert.equal(typeof output.media_list_access_guidance, 'string');
+      assert.match(
+        String(output.media_list_access_guidance),
+        /has not accepted the Presscart media-list NDA/
+      );
+      assert.match(String(output.media_list_access_guidance), /An agent cannot accept the NDA/);
+      assert.match(
+        String(output.media_list_access_guidance),
+        /sign in to Presscart \(https:\/\/app\.presscart\.test\)/
+      );
+      assert.equal(tool.config.outputSchema?.safeParse(output).success, true);
+    }
+  );
+});
+
+test('get_team description explains has_media_list_access and the NDA handoff', () => {
+  const { description } = getTool('get_team').config;
+  assert.match(description, /has_media_list_access/);
+  assert.match(description, /media_list_access_guidance/);
+  assert.match(description, /media-list NDA/);
+  assert.match(description, /cannot accept the NDA/);
+});
+
 test('list_profiles uses explicit team_id or falls back to bound session team_id', async () => {
   await withStubbedFetch(
     () =>

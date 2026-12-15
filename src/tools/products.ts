@@ -2,6 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { toMarketplaceListingFilters } from '../utils/marketplace-filters.js';
+import { withMediaListAccessGuidance } from '../utils/media-list-access.js';
 import { normalizePriceFields } from '../utils/price-fields.js';
 import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
 import {
@@ -400,7 +401,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
     {
       title: 'List Product Listings',
       description:
-        'List buyer marketplace product listings available for purchase, including outlet details. Use this for marketplace discovery and purchase planning, not for managing publisher-owned products. For recommendation tasks, make one broad call with limit=100 and relevant filters, tags, or search terms, then call get_product_listing only for shortlisted candidates. Do not make many narrow list calls unless refining after the broad result set. If the user is planning to buy and wants Presscart internal writers to write the article, call list_add_ons before create_order so you can recommend a writing add-on. Price fields are returned as prices[].price in the listed currency, with prices[].display_price formatted for display. These are Presscart currency amounts, not Stripe unit_amount cent values; do not divide by 100 or round as cents. Use default_price, or the prices[] item with is_default_price=true, unless the user explicitly asks for a specific tier such as basic.',
+        'List buyer marketplace product listings available for purchase, including outlet details. Use this for marketplace discovery and purchase planning, not for managing publisher-owned products. For recommendation tasks, make one broad call with limit=100 and relevant filters, tags, or search terms, then call get_product_listing only for shortlisted candidates. Do not make many narrow list calls unless refining after the broad result set. If the user is planning to buy and wants Presscart internal writers to write the article, call list_add_ons before create_order so you can recommend a writing add-on. Price fields are returned as prices[].price in the listed currency, with prices[].display_price formatted for display. These are Presscart currency amounts, not Stripe unit_amount cent values; do not divide by 100 or round as cents. Use default_price, or the prices[] item with is_default_price=true, unless the user explicitly asks for a specific tier such as basic. Requires media list access: a 403 here usually means the team has not accepted the media-list NDA, so call get_team, check has_media_list_access, and relay media_list_access_guidance to the user.',
       inputSchema: listProductListingsInputSchema,
       outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.list_product_listings,
       annotations: readOnlyTool,
@@ -413,7 +414,10 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
         { ...(params as QueryParams), limit: input.limit ?? 100 },
         toMarketplaceListingFilters(filters)
       );
-      const response = await api.get(teamRoute(team_slug, '/products/marketplace/listings'), query);
+      const response = await withMediaListAccessGuidance(
+        () => api.get(teamRoute(team_slug, '/products/marketplace/listings'), query),
+        { api, teamSlug: team_slug, runtimeEnv: options.runtimeEnv }
+      );
       return jsonResult(normalizePriceFields(response));
     }
   );
@@ -498,7 +502,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
     {
       title: 'Get Product Listing',
       description:
-        'Fetch one buyer marketplace product listing by UUID. Use this for shortlisted listings from list_product_listings, especially before final recommendations or purchase/order actions. Do not call this for every search result. Price fields are returned as prices[].price in the listed currency, with prices[].display_price formatted for display. These are Presscart currency amounts, not Stripe unit_amount cent values; do not divide by 100 or round as cents. Use default_price, or the prices[] item with is_default_price=true, unless the user explicitly asks for a specific tier such as basic.',
+        'Fetch one buyer marketplace product listing by UUID. Use this for shortlisted listings from list_product_listings, especially before final recommendations or purchase/order actions. Do not call this for every search result. Price fields are returned as prices[].price in the listed currency, with prices[].display_price formatted for display. These are Presscart currency amounts, not Stripe unit_amount cent values; do not divide by 100 or round as cents. Use default_price, or the prices[] item with is_default_price=true, unless the user explicitly asks for a specific tier such as basic. Requires media list access: a 403 here usually means the team has not accepted the media-list NDA, so call get_team, check has_media_list_access, and relay media_list_access_guidance to the user.',
       inputSchema: getProductListingInputSchema,
       outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_product_listing,
       annotations: readOnlyTool,
@@ -506,8 +510,10 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
     async (input, extra) => {
       requirePermission(extra, options, 'products.read');
       const api = createPresscartApiClient(extra, options);
-      const response = await api.get(
-        teamRoute(input.team_slug, `/products/marketplace/listings/${input.product_id}`)
+      const response = await withMediaListAccessGuidance(
+        () =>
+          api.get(teamRoute(input.team_slug, `/products/marketplace/listings/${input.product_id}`)),
+        { api, teamSlug: input.team_slug, runtimeEnv: options.runtimeEnv }
       );
       return jsonResult(normalizePriceFields(response));
     }

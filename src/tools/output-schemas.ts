@@ -51,6 +51,18 @@ export const getTeamOutputSchema = z.looseObject({
   type: z.string().nullish(),
   billing_email: z.string().nullish(),
   contact_email: z.string().nullish(),
+  has_media_list_access: z
+    .boolean()
+    .optional()
+    .describe(
+      'Whether the team can use the marketplace tools (list_product_listings, get_product_listing). False means those tools answer 403 until a human unlocks access in Presscart.'
+    ),
+  media_list_access_guidance: z
+    .string()
+    .optional()
+    .describe(
+      'Present only when has_media_list_access is false: what the user must do in Presscart to unlock the marketplace.'
+    ),
 });
 
 export const countriesListOutputSchema = z.looseObject({
