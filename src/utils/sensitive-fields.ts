@@ -104,11 +104,8 @@ const exactMarketplacePrivateKeys = new Set([
   'spam_score_domain',
   'domain_registered_domain',
   'metrics_domain',
-  'metrics_override_reason',
-  'metrics_override_by',
-  'metrics_override_at',
-  'metrics_override_domain',
-  // Internal review / admin / storage / search-engine fields
+  // Internal review / admin / storage / external-ref / search-engine fields
+  'external_ref_id',
   'reviewed_by',
   'reviewed_at',
   'review_notes',
@@ -117,7 +114,7 @@ const exactMarketplacePrivateKeys = new Set([
   'search_mode',
 ]);
 
-const marketplacePrivateTokenPatterns = [/(^|_)providers?\d*(_|$)/];
+const marketplacePrivateTokenPatterns = [/(^|_)providers?\d*(_|$)/, /^metrics_override_/];
 
 /**
  * paymentIntentId, PaymentIntentID, payment-intent-id and payment.intent/id all become payment_intent_id.

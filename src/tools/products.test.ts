@@ -3,7 +3,6 @@ import test from 'node:test';
 
 import { connectInMemoryClient } from '../directory/mcp-client.fixtures.js';
 import {
-  apiTokenExtra,
   collectKeys,
   createToolHarness,
   getRegisteredTool,
@@ -25,6 +24,22 @@ const { CANONICAL_TOOL_OUTPUT_SCHEMAS } = await import('./output-schemas.js');
 
 const getProductTool = (name: string) =>
   getRegisteredTool<ToolInputSchema>(registerProductTools, name);
+
+async function withBuyerClient<T>(
+  fn: (conn: Awaited<ReturnType<typeof connectInMemoryClient>>) => Promise<T>
+): Promise<T> {
+  const conn = await connectInMemoryClient(
+    createPresscartMcpServer({
+      hasPublisherTeam: false,
+      getSessionAuthInfo: () => oauthExtra().authInfo,
+    })
+  );
+  try {
+    return await fn(conn);
+  } finally {
+    await conn.close();
+  }
+}
 
 const ids = {
   outletId: '11111111-1111-4111-8111-111111111111',
@@ -74,15 +89,23 @@ test('list_publications calls GET /teams/{slug}/outlets/marketplace with default
             monthly_visits_checked_at: '2026-12-01T00:00:00.000Z',
             is_indexed: true,
             is_indexed_checked_at: '2026-12-01T00:00:00.000Z',
+            tags: ['Fintech', 'Finance'],
+            is_premium_locked: false,
             editorial_requirements: { version: 1, prohibited_topics: ['Gambling'] },
             niches: [{ id: 'n1', niche: 'CRYPTO', acceptance: 'YES', notes: null }],
             match_probability: 0.94,
             placements: [
               {
                 product_id: ids.productId,
-                name: 'Full Feature',
+                type: 'FULL_FEATURE',
+                channel_type: 'WEBSITE',
                 price: 900,
                 basic_price: 1100,
+                min_delivery_days: 3,
+                max_delivery_days: 7,
+                is_do_follow: false,
+                llm_aeo: 'YES',
+                disclaimer: { id: ids.disclaimerId, name: 'Sponsored' },
                 internal_cost: 400,
                 vendor_cost: 350,
                 commission_amount: 90,
@@ -100,6 +123,8 @@ test('list_publications calls GET /teams/{slug}/outlets/marketplace with default
             domain_authority_source: 'moz',
             metrics_domain: 'fintechdaily.example',
             metrics_override_reason: 'manual audit',
+            metrics_override_notes: 'internal note',
+            external_ref_id: 'ext-pub-1',
             reviewed_by: 'admin-1',
             file_key: 'private/media-kit.pdf',
             guest_email: 'guest@example.com',
@@ -108,7 +133,7 @@ test('list_publications calls GET /teams/{slug}/outlets/marketplace with default
         total_records: 1,
         current_page: 1,
         total_pages: 1,
-        search_constraints: { min_da: 50 },
+        search_constraints: ['No-follow'],
         search_mode: 'jev_hybrid_v2',
       }),
     async calls => {
@@ -154,6 +179,8 @@ test('list_publications calls GET /teams/{slug}/outlets/marketplace with default
         'domain_authority_source',
         'metrics_domain',
         'metrics_override_reason',
+        'metrics_override_notes',
+        'external_ref_id',
         'reviewed_by',
         'file_key',
         'search_mode',
@@ -163,9 +190,11 @@ test('list_publications calls GET /teams/{slug}/outlets/marketplace with default
         assert.equal(keys.has(forbidden), false, `${forbidden} must be stripped from list_publications`);
       }
 
-      assert.deepEqual(output.search_constraints, { min_da: 50 });
+      assert.deepEqual(output.search_constraints, ['No-follow']);
       const records = output.records as Array<Record<string, unknown>>;
       assert.equal(records.length, 1);
+      assert.deepEqual(records[0]?.tags, ['Fintech', 'Finance']);
+      assert.equal(records[0]?.is_premium_locked, false);
       assert.equal(records[0]?.domain_authority_checked_at, '2026-12-01T00:00:00.000Z');
       assert.equal(records[0]?.domain_ranking_checked_at, '2026-12-01T00:00:00.000Z');
       assert.equal(records[0]?.monthly_visits_checked_at, '2026-12-01T00:00:00.000Z');
@@ -181,9 +210,15 @@ test('list_publications calls GET /teams/{slug}/outlets/marketplace with default
       assert.deepEqual(records[0]?.placements, [
         {
           product_id: ids.productId,
-          name: 'Full Feature',
+          type: 'FULL_FEATURE',
+          channel_type: 'WEBSITE',
           price: 900,
           basic_price: 1100,
+          min_delivery_days: 3,
+          max_delivery_days: 7,
+          is_do_follow: false,
+          llm_aeo: 'YES',
+          disclaimer: { id: ids.disclaimerId, name: 'Sponsored' },
         },
       ]);
     }
@@ -233,7 +268,7 @@ test('list_publications serializes all marketplace filter keys and sort_by=month
         },
       }) as Record<string, unknown>;
 
-      await tool.handler(parsed, apiTokenExtra());
+      await tool.handler(parsed, oauthExtra());
 
       assert.equal(calls.length, 1);
       const params = calls[0]?.url.searchParams;
@@ -362,10 +397,6 @@ test('get_publication fetches outlet marketplace products, normalizes prices, pr
           outlet_id: ids.outletId,
           name: 'Global Venture Review',
           website_url: 'https://gvr.example',
-          domain_authority: 81,
-          domain_authority_checked_at: '2026-12-01T00:00:00.000Z',
-          domain_ranking: 84,
-          domain_ranking_checked_at: '2026-12-01T00:00:00.000Z',
           monthly_visits: 3_400_000,
           monthly_visits_previous: 3_100_000,
           monthly_visits_checked_at: '2026-12-01T00:00:00.000Z',
@@ -380,7 +411,10 @@ test('get_publication fetches outlet marketplace products, normalizes prices, pr
           us_search_visits_checked_at: '2026-12-01T00:00:00.000Z',
           ai_crawlers_allowed_count: 9,
           ai_crawlers_total_count: 10,
-          ai_crawlers_bots: [{ name: 'GPTBot', allowed: true }],
+          ai_crawlers_bots: [
+            { agent: 'OAI-SearchBot', allowed: true },
+            { agent: 'GPTBot', allowed: true },
+          ],
           ai_crawlers_checked_at: '2026-12-01T00:00:00.000Z',
           referring_domains: 22_500,
           referring_domains_checked_at: '2026-12-01T00:00:00.000Z',
@@ -392,7 +426,16 @@ test('get_publication fetches outlet marketplace products, normalizes prices, pr
           is_indexed_checked_at: '2026-12-01T00:00:00.000Z',
           editorial_requirements: { version: 1, prohibited_topics: ['Adult'] },
           niches: [{ id: 'n1', niche: 'CRYPTO', acceptance: 'MAYBE', notes: 'Editorial review' }],
-          channels: [{ id: 'ch-1', channel_type: 'WEBSITE' }],
+          channels: [
+            {
+              id: 'ch-1',
+              channel_type: 'WEBSITE',
+              domain_authority: 81,
+              domain_authority_checked_at: '2026-12-01T00:00:00.000Z',
+              domain_ranking: 84,
+              domain_ranking_checked_at: '2026-12-01T00:00:00.000Z',
+            },
+          ],
           is_premium_locked: false,
           provider: { id: 'prov-1', name: 'Hidden Partner' },
           provider_id: 'prov-1',
@@ -402,6 +445,8 @@ test('get_publication fetches outlet marketplace products, normalizes prices, pr
           metrics_override_by: 'admin-1',
           metrics_override_at: '2026-11-20T00:00:00.000Z',
           metrics_override_domain: 'gvr.example',
+          metrics_override_notes: 'Internal override',
+          external_ref_id: 'ext-outlet-1',
           reviewed_by: 'reviewer-1',
           review_notes: 'Internal note',
           file_key: 'private/outlet-kit.pdf',
@@ -410,23 +455,23 @@ test('get_publication fetches outlet marketplace products, normalizes prices, pr
           {
             product_id: ids.productId,
             name: 'Sponsored Feature',
+            domain_authority: 81,
+            domain_authority_checked_at: '2026-12-01T00:00:00.000Z',
+            domain_ranking: 84,
+            domain_ranking_checked_at: '2026-12-01T00:00:00.000Z',
             internal_cost: 650,
             reseller_price: 1100,
             provider_id: 'prov-prod',
             prices: [
               {
-                id: 'price-basic',
                 pricing_tier: 'basic',
                 unit_amount: 1500,
-                currency: 'usd',
                 stripe_price_id: 'price_stripe_basic',
                 internal_cost: 650,
               },
               {
-                id: 'price-pro',
                 pricing_tier: 'pro',
                 unit_amount: 1250,
-                currency: 'usd',
                 stripe_price_id: 'price_stripe_pro',
               },
             ],
@@ -438,18 +483,24 @@ test('get_publication fetches outlet marketplace products, normalizes prices, pr
                 },
               },
             },
-            files: [{ id: 'file-1', name: 'Editorial Guidelines.pdf', file_key: 'private/guidelines.pdf' }],
+            files: [
+              {
+                id: 'file-1',
+                resource_type: 'editorial_guidelines',
+                url: 'https://cdn.example.com/guidelines.pdf',
+                mime_type: 'application/pdf',
+                file_key: 'private/guidelines.pdf',
+              },
+            ],
             add_ons: [
               {
-                id: ids.addOnId,
+                product_id: ids.addOnId,
                 name: 'Presscart Writing',
                 vendor_cost: 80,
                 prices: [
                   {
-                    id: 'addon-price-1',
                     pricing_tier: 'basic',
                     unit_amount: 250,
-                    currency: 'usd',
                     stripe_price_id: 'price_stripe_addon',
                   },
                 ],
@@ -465,6 +516,8 @@ test('get_publication fetches outlet marketplace products, normalizes prices, pr
       assert.equal(tool.config.outputSchema, CANONICAL_TOOL_OUTPUT_SCHEMAS.get_publication);
       assert.match(tool.config.description, /outlet_id/);
       assert.match(tool.config.description, /products\[\]/);
+      assert.match(tool.config.description, /prices\[\]\.price in USD/);
+      assert.doesNotMatch(tool.config.description, /listed currency/);
       assert.match(tool.config.description, /do not divide by 100/i);
 
       const schema = toInputSchema(tool.config.inputSchema);
@@ -501,6 +554,8 @@ test('get_publication fetches outlet marketplace products, normalizes prices, pr
         'metrics_override_by',
         'metrics_override_at',
         'metrics_override_domain',
+        'metrics_override_notes',
+        'external_ref_id',
         'reviewed_by',
         'review_notes',
         'file_key',
@@ -517,10 +572,24 @@ test('get_publication fetches outlet marketplace products, normalizes prices, pr
       assert.equal(outlet.median_publish_sample_size, 29);
       assert.equal(outlet.us_search_visits, 1_450_000);
       assert.equal(outlet.ai_crawlers_allowed_count, 9);
+      assert.deepEqual(outlet.ai_crawlers_bots, [
+        { agent: 'OAI-SearchBot', allowed: true },
+        { agent: 'GPTBot', allowed: true },
+      ]);
       assert.equal(outlet.referring_domains, 22_500);
       assert.equal(outlet.spam_score, 1);
       assert.equal(outlet.domain_registered_year, 2009);
       assert.equal(outlet.is_indexed_checked_at, '2026-12-01T00:00:00.000Z');
+      assert.deepEqual(outlet.channels, [
+        {
+          id: 'ch-1',
+          channel_type: 'WEBSITE',
+          domain_authority: 81,
+          domain_authority_checked_at: '2026-12-01T00:00:00.000Z',
+          domain_ranking: 84,
+          domain_ranking_checked_at: '2026-12-01T00:00:00.000Z',
+        },
+      ]);
       assert.deepEqual(outlet.editorial_requirements, {
         version: 1,
         prohibited_topics: ['Adult'],
@@ -529,29 +598,28 @@ test('get_publication fetches outlet marketplace products, normalizes prices, pr
       const products = output.products as Array<Record<string, unknown>>;
       assert.equal(products.length, 1);
       assert.equal(products[0]?.product_id, ids.productId);
+      assert.equal(products[0]?.domain_authority, 81);
+      assert.equal(products[0]?.domain_authority_checked_at, '2026-12-01T00:00:00.000Z');
+      assert.equal(products[0]?.domain_ranking, 84);
+      assert.equal(products[0]?.domain_ranking_checked_at, '2026-12-01T00:00:00.000Z');
       assert.deepEqual(products[0]?.default_price, {
-        id: 'price-pro',
         pricing_tier: 'pro',
         price: 1250,
         display_price: '$1,250.00',
-        currency: 'USD',
         is_default_price: true,
       });
+      assert.equal('currency' in (products[0]?.default_price as Record<string, unknown>), false);
       assert.deepEqual(products[0]?.prices, [
         {
-          id: 'price-pro',
           pricing_tier: 'pro',
           price: 1250,
           display_price: '$1,250.00',
-          currency: 'USD',
           is_default_price: true,
         },
         {
-          id: 'price-basic',
           pricing_tier: 'basic',
           price: 1500,
           display_price: '$1,500.00',
-          currency: 'USD',
           is_default_price: false,
         },
       ]);
@@ -563,26 +631,29 @@ test('get_publication fetches outlet marketplace products, normalizes prices, pr
           },
         },
       });
-      assert.deepEqual(products[0]?.files, [{ id: 'file-1', name: 'Editorial Guidelines.pdf' }]);
+      assert.deepEqual(products[0]?.files, [
+        {
+          id: 'file-1',
+          resource_type: 'editorial_guidelines',
+          url: 'https://cdn.example.com/guidelines.pdf',
+          mime_type: 'application/pdf',
+        },
+      ]);
       assert.deepEqual(products[0]?.add_ons, [
         {
-          id: ids.addOnId,
+          product_id: ids.addOnId,
           name: 'Presscart Writing',
           default_price: {
-            id: 'addon-price-1',
             pricing_tier: 'basic',
             price: 250,
             display_price: '$250.00',
-            currency: 'USD',
             is_default_price: true,
           },
           prices: [
             {
-              id: 'addon-price-1',
               pricing_tier: 'basic',
               price: 250,
               display_price: '$250.00',
-              currency: 'USD',
               is_default_price: true,
             },
           ],
@@ -598,11 +669,27 @@ test('get_publication passes through is_premium_locked redacted responses cleanl
       jsonResponse({
         outlet: {
           outlet_id: ids.outletId,
-          name: 'Premium Tier Publication',
+          name: null,
+          website_url: null,
+          logo: null,
+          description: null,
+          requirements: null,
+          editorial_requirements: null,
           is_premium_locked: true,
           provider_id: 'prov-hidden',
         },
-        products: [],
+        products: [
+          {
+            product_id: ids.productId,
+            name: null,
+            description: null,
+            requirements: null,
+            submission_requirements: null,
+            prices: [],
+            files: [],
+            add_ons: [],
+          },
+        ],
       }),
     async calls => {
       const tool = getProductTool('get_publication');
@@ -620,24 +707,33 @@ test('get_publication passes through is_premium_locked redacted responses cleanl
       assert.deepEqual(output, {
         outlet: {
           outlet_id: ids.outletId,
-          name: 'Premium Tier Publication',
+          name: null,
+          website_url: null,
+          logo: null,
+          description: null,
+          requirements: null,
+          editorial_requirements: null,
           is_premium_locked: true,
         },
-        products: [],
+        products: [
+          {
+            product_id: ids.productId,
+            name: null,
+            description: null,
+            requirements: null,
+            submission_requirements: null,
+            prices: [],
+            files: [],
+            add_ons: [],
+          },
+        ],
       });
     }
   );
 });
 
 test('buyer-only MCP server exposes list_publications and get_publication with strict filter JSON Schema and surfaces backend 403 permission denials cleanly', async () => {
-  const conn = await connectInMemoryClient(
-    createPresscartMcpServer({
-      hasPublisherTeam: false,
-      getSessionAuthInfo: () => oauthExtra().authInfo,
-    })
-  );
-
-  try {
+  await withBuyerClient(async conn => {
     const { tools } = await conn.client.listTools();
     assert.equal(tools.length, 63);
     const listPubs = tools.find(t => t.name === 'list_publications');
@@ -672,20 +768,11 @@ test('buyer-only MCP server exposes list_publications and get_publication with s
         assert.equal(calls.length, 2);
       }
     );
-  } finally {
-    await conn.close();
-  }
+  });
 });
 
 test('list_publications and get_publication reject unknown top-level keys locally with 0 API calls', async () => {
-  const conn = await connectInMemoryClient(
-    createPresscartMcpServer({
-      hasPublisherTeam: false,
-      getSessionAuthInfo: () => oauthExtra().authInfo,
-    })
-  );
-
-  try {
+  await withBuyerClient(async conn => {
     const { tools } = await conn.client.listTools();
     const listPubs = tools.find(t => t.name === 'list_publications');
     const getPub = tools.find(t => t.name === 'get_publication');
@@ -729,9 +816,7 @@ test('list_publications and get_publication reject unknown top-level keys locall
         assert.equal(calls.length, 0);
       }
     );
-  } finally {
-    await conn.close();
-  }
+  });
 });
 
 test('list_publications rejects over-limit filter arrays locally with 0 API calls and accepts exact boundary lengths', async () => {
@@ -776,14 +861,7 @@ test('list_publications rejects over-limit filter arrays locally with 0 API call
   ];
   const allLlmAeo = ['YES', 'NO', 'MAYBE', 'DISCRETE'];
 
-  const conn = await connectInMemoryClient(
-    createPresscartMcpServer({
-      hasPublisherTeam: false,
-      getSessionAuthInfo: () => oauthExtra().authInfo,
-    })
-  );
-
-  try {
+  await withBuyerClient(async conn => {
     await withStubbedFetch(
       () => jsonResponse({ records: [], total_records: 0 }),
       async calls => {
@@ -830,20 +908,11 @@ test('list_publications rejects over-limit filter arrays locally with 0 API call
         assert.equal(calls.length, boundaryCases.length);
       }
     );
-  } finally {
-    await conn.close();
-  }
+  });
 });
 
 test('list_publications accepts page=10000 and rejects page=10001 locally with 0 API calls', async () => {
-  const conn = await connectInMemoryClient(
-    createPresscartMcpServer({
-      hasPublisherTeam: false,
-      getSessionAuthInfo: () => oauthExtra().authInfo,
-    })
-  );
-
-  try {
+  await withBuyerClient(async conn => {
     await withStubbedFetch(
       () => jsonResponse({ records: [], total_records: 0 }),
       async calls => {
@@ -863,7 +932,51 @@ test('list_publications accepts page=10000 and rejects page=10001 locally with 0
         assert.equal(calls[0]?.url.searchParams.get('page'), '10000');
       }
     );
-  } finally {
-    await conn.close();
-  }
+  });
+});
+
+test('list_publications rejects fractional DA/DR and out-of-range int4 TAT filters locally with 0 API calls', async () => {
+  await withBuyerClient(async conn => {
+    await withStubbedFetch(
+      () => jsonResponse({ records: [], total_records: 0 }),
+      async calls => {
+        for (const badFilters of [
+          { min_da: 50.5 },
+          { max_da: 80.5 },
+          { min_dr: 40.2 },
+          { max_dr: 80.2 },
+          { min_tat: 2_147_483_648 },
+          { max_tat: 2_147_483_648 },
+        ]) {
+          const res = await conn.client.callTool({
+            name: 'list_publications',
+            arguments: { team_slug: 'acme-media', filters: badFilters },
+          });
+          assert.equal(
+            res.isError,
+            true,
+            `expected ${JSON.stringify(badFilters)} to be rejected locally`
+          );
+        }
+        assert.equal(calls.length, 0);
+
+        const valid = await conn.client.callTool({
+          name: 'list_publications',
+          arguments: {
+            team_slug: 'acme-media',
+            filters: {
+              min_da: 50,
+              max_da: 80,
+              min_dr: 40,
+              max_dr: 80,
+              min_tat: 0,
+              max_tat: 2_147_483_647,
+            },
+          },
+        });
+        assert.equal(Boolean(valid.isError), false);
+        assert.equal(calls.length, 1);
+      }
+    );
+  });
 });

@@ -2,7 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { normalizePriceFields } from '../utils/price-fields.js';
-import { appendQueryFilters, type QueryParams } from '../utils/query-filters.js';
+import { appendQueryFilters } from '../utils/query-filters.js';
 import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import {
   createPresscartApiClient,
@@ -34,8 +34,8 @@ const nullableBooleanSchema = z.boolean().nullable();
 const plainTextSchema = z.string().trim().min(1).max(2000);
 const plainTextListSchema = z.array(plainTextSchema).max(50);
 
-function isOrderedRange(minimum: number | null, maximum: number | null) {
-  return minimum === null || maximum === null || minimum <= maximum;
+function isOrderedRange(minimum: number | null | undefined, maximum: number | null | undefined) {
+  return minimum == null || maximum == null || minimum <= maximum;
 }
 
 const submissionLifespanSchema = z
@@ -127,6 +127,15 @@ const marketplacePlacementTypeSchema = z.enum([
   'BROADCAST_TV',
   'DIGITAL_TV',
 ]);
+
+const llmAeoSchema = z.enum(['YES', 'NO', 'MAYBE', 'DISCRETE']);
+
+const PUBLICATIONS_RANGE_PAIRS = [
+  ['min_price', 'max_price'],
+  ['min_da', 'max_da'],
+  ['min_dr', 'max_dr'],
+  ['min_tat', 'max_tat'],
+] as const;
 
 const publicationsLimitSchema = z
   .number()
@@ -233,24 +242,28 @@ const publicationsFiltersSchema = z
       .describe('Maximum placement price in USD dollars (do not divide by 100).'),
     min_da: z
       .number()
+      .int()
       .min(0)
       .max(100)
       .optional()
       .describe('Minimum Moz Domain Authority (DA) score.'),
     max_da: z
       .number()
+      .int()
       .min(0)
       .max(100)
       .optional()
       .describe('Maximum Moz Domain Authority (DA) score.'),
     min_dr: z
       .number()
+      .int()
       .min(0)
       .max(100)
       .optional()
       .describe('Minimum Ahrefs Domain Rating (DR) score.'),
     max_dr: z
       .number()
+      .int()
       .min(0)
       .max(100)
       .optional()
@@ -266,12 +279,14 @@ const publicationsFiltersSchema = z
       .number()
       .int()
       .nonnegative()
+      .max(2_147_483_647)
       .optional()
       .describe('Minimum turnaround/delivery time in days.'),
     max_tat: z
       .number()
       .int()
       .nonnegative()
+      .max(2_147_483_647)
       .optional()
       .describe('Maximum turnaround/delivery time in days.'),
     tags: z
@@ -298,9 +313,9 @@ const publicationsFiltersSchema = z
     is_do_follow: z.boolean().optional(),
     is_indexed: z.boolean().optional(),
     llm_aeo: z
-      .array(z.enum(['YES', 'NO', 'MAYBE', 'DISCRETE']))
+      .array(llmAeoSchema)
       .min(1)
-      .max(4)
+      .max(llmAeoSchema.options.length)
       .optional()
       .describe('Filter by citable in AI search status.'),
     most_popular: z.boolean().optional(),
@@ -319,56 +334,20 @@ const publicationsFiltersSchema = z
       .describe('Filter to up to 50 specific publication (outlet) UUIDs.'),
   })
   .superRefine((filters, ctx) => {
-    if (
-      filters.min_price !== undefined &&
-      filters.max_price !== undefined &&
-      filters.min_price > filters.max_price
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        message: 'min_price cannot exceed max_price',
-        path: ['max_price'],
-      });
-    }
-    if (
-      filters.min_da !== undefined &&
-      filters.max_da !== undefined &&
-      filters.min_da > filters.max_da
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        message: 'min_da cannot exceed max_da',
-        path: ['max_da'],
-      });
-    }
-    if (
-      filters.min_dr !== undefined &&
-      filters.max_dr !== undefined &&
-      filters.min_dr > filters.max_dr
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        message: 'min_dr cannot exceed max_dr',
-        path: ['max_dr'],
-      });
-    }
-    if (
-      filters.min_tat !== undefined &&
-      filters.max_tat !== undefined &&
-      filters.min_tat > filters.max_tat
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        message: 'min_tat cannot exceed max_tat',
-        path: ['max_tat'],
-      });
+    for (const [minKey, maxKey] of PUBLICATIONS_RANGE_PAIRS) {
+      if (!isOrderedRange(filters[minKey], filters[maxKey])) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `${minKey} cannot exceed ${maxKey}`,
+          path: [maxKey],
+        });
+      }
     }
   })
   .optional();
 
 const listPublicationsInputSchema = z.strictObject({
   team_slug: teamSlugSchema,
-  ...paginationSchema,
   limit: publicationsLimitSchema,
   page: z.number().int().positive().max(10_000).optional(),
   sort_by: z
@@ -385,7 +364,7 @@ const listPublicationsInputSchema = z.strictObject({
     .describe(
       'Field to sort publications by (defaults to domain_authority desc, or relevance first when search is set).'
     ),
-  order_by: z.enum(['asc', 'desc']).optional(),
+  order_by: sortSchema.order_by,
   filters: publicationsFiltersSchema,
 });
 
@@ -479,7 +458,7 @@ const updateProductInputSchema = z.object({
       'Slowest turnaround in days (0 or more). When setting a numeric value, provide min_delivery_days together (or pass min_delivery_days=null for an open lower bound) so the saved delivery range cannot become inverted. Omit both to keep unchanged, or pass null to clear.'
     ),
   is_featured: z.boolean().optional(),
-  llm_aeo: z.enum(['YES', 'NO', 'MAYBE', 'DISCRETE']).nullable().optional(),
+  llm_aeo: llmAeoSchema.nullable().optional(),
   internal_cost: z
     .number()
     .finite()
@@ -537,10 +516,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
       requirePermission(extra, options, 'products.lists');
       const api = createPresscartApiClient(extra, options);
       const { team_slug, filters, ...params } = input;
-      const query = appendQueryFilters(
-        { ...(params as QueryParams), limit: input.limit ?? 25 },
-        filters
-      );
+      const query = appendQueryFilters({ ...params, limit: input.limit ?? 25 }, filters);
       const response = await api.get(teamRoute(team_slug, '/outlets/marketplace'), query);
       return jsonResult(sanitizeSensitiveFields(response, { stripMarketplacePrivateFields: true }));
     }
@@ -626,7 +602,7 @@ export function registerProductTools(server: McpServer, options: ServerOptions) 
     {
       title: 'Get Publication',
       description:
-        'Fetch one buyer marketplace publication by outlet_id UUID along with all its purchasable placements (products[]). Returns full publication metrics (domain_authority, domain_ranking, monthly_visits, ai_citations_*, median_publish_days, median_publish_sample_size, us_search_visits, ai_crawlers_*, referring_domains, spam_score, domain_registered_year, is_indexed and *_checked_at timestamps), editorial_requirements, niches, channels, and per-placement product_id, prices, submission_requirements, files, and add_ons. Use this for shortlisted outlet_ids from list_publications, especially before final recommendations or create_order; do not call this for every search result. Price fields are returned as prices[].price in the listed currency, with prices[].display_price formatted for display. These are Presscart currency amounts in USD dollars, not Stripe unit_amount cent values; do not divide by 100 or round as cents. Use default_price, or the prices[] item with is_default_price=true, unless the user explicitly asks for a specific tier such as basic.',
+        'Fetch one buyer marketplace publication by outlet_id UUID along with all its purchasable placements (products[]). Returns full publication metrics (domain_authority, domain_ranking, monthly_visits, ai_citations_*, median_publish_days, median_publish_sample_size, us_search_visits, ai_crawlers_*, referring_domains, spam_score, domain_registered_year, is_indexed and *_checked_at timestamps), editorial_requirements, niches, channels, and per-placement product_id, prices, submission_requirements, files, and add_ons. Use this for shortlisted outlet_ids from list_publications, especially before final recommendations or create_order; do not call this for every search result. Price fields are returned as prices[].price in USD, with prices[].display_price formatted for display. These are Presscart currency amounts in USD dollars, not Stripe unit_amount cent values; do not divide by 100 or round as cents. Use default_price, or the prices[] item with is_default_price=true, unless the user explicitly asks for a specific tier such as basic.',
       inputSchema: getPublicationInputSchema,
       outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_publication,
       annotations: readOnlyTool,
