@@ -135,13 +135,13 @@ export async function sendMcp(
   return { status: response.status, headers: response.headers, body: await readMcpBody(response) };
 }
 
-export function initializeRequest(id = 1) {
+export function initializeRequest(id = 1, protocolVersion: string = LATEST_PROTOCOL_VERSION) {
   return {
     jsonrpc: '2.0',
     id,
     method: 'initialize',
     params: {
-      protocolVersion: LATEST_PROTOCOL_VERSION,
+      protocolVersion,
       capabilities: {},
       clientInfo: { name: 'presscart-http-test', version: '1.0.0' },
     },
@@ -192,18 +192,24 @@ export async function sendModernMcp(
   });
 }
 
-export function legacyProtocolHeaders(extra: Record<string, string> = {}) {
-  return { 'mcp-protocol-version': LATEST_PROTOCOL_VERSION, ...extra };
+export function legacyProtocolHeaders(
+  extra: Record<string, string> = {},
+  protocolVersion: string | null = LATEST_PROTOCOL_VERSION,
+) {
+  return protocolVersion === null
+    ? { ...extra }
+    : { 'mcp-protocol-version': protocolVersion, ...extra };
 }
 
 export async function listToolNames(
   base: string,
   path: string,
   headers: Record<string, string> = {},
+  protocolVersion: string | null = LATEST_PROTOCOL_VERSION,
 ) {
   const response = await sendMcp(base, path, {
     body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
-    headers: legacyProtocolHeaders(headers),
+    headers: legacyProtocolHeaders(headers, protocolVersion),
   });
   if (response.status !== 200) {
     throw new Error(`tools/list on ${path} failed with ${response.status}: ${JSON.stringify(response.body)}`);
