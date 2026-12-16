@@ -3,8 +3,10 @@ import { request } from 'node:http';
 import { afterEach, test } from 'node:test';
 
 import {
+  LATEST_PROTOCOL_VERSION,
   OAuthError,
   OAuthErrorCode,
+  PROTOCOL_VERSION_META_KEY,
   type AuthInfo,
   type OAuthTokenVerifier,
 } from '@modelcontextprotocol/server';
@@ -15,10 +17,11 @@ process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 
 const { createPostHogMcpClient } = await import('./analytics.js');
 const { createAnalyticsFlushBarrier, createHttpApp } = await import('./http-app.js');
-const { LEGACY_TOOL_COUNT } = await import('./legacy-tools.fixtures.js');
+const { LEGACY_TOOL_COUNT, LEGACY_TOOL_NAMES } = await import('./legacy-tools.fixtures.js');
 const { startPostHogCaptureServer } = await import('./posthog.fixtures.js');
 const { MODERN_PROTOCOL_VERSION, SERVER_CARD_WELL_KNOWN_PATH } = await import('./server-card.js');
 const { pruneAndEvictCache, setBoundedTtlEntry } = await import('./utils/bounded-cache.js');
+const { isRecord } = await import('./utils/is-record.js');
 const {
   apiJson,
   initializeRequest,
@@ -26,6 +29,7 @@ const {
   listToolNames,
   listenOnLoopback,
   readResult,
+  readResultObject,
   sendMcp,
   sendModernMcp,
   stubPresscartApi,
@@ -245,6 +249,227 @@ test('MCP 2026-07-28 serves server/discover, role-filtered tools/list (63 vs 86)
   const teamsCall = api.calls.find(entry => entry.url.pathname === '/teams');
   assert.ok(teamsCall);
   assert.equal(teamsCall.headers.get('x-presscart-oauth-grant-id'), 'grant-1');
+});
+
+type LegacyProtocolRevisionCase = {
+  label: string;
+  protocolVersion: string;
+  headerVersion: string | null;
+};
+
+const OLDER_LEGACY_PROTOCOL_REVISIONS: ReadonlyArray<LegacyProtocolRevisionCase> = [
+  {
+    label: '2025-03-26 without mcp-protocol-version header',
+    protocolVersion: '2025-03-26',
+    headerVersion: null,
+  },
+  {
+    label: '2025-06-18 with mcp-protocol-version header',
+    protocolVersion: '2025-06-18',
+    headerVersion: '2025-06-18',
+  },
+];
+
+function readErrorObject(
+  body: unknown,
+  label: string,
+  expectedId?: number | string | null,
+): Record<string, unknown> & { message: string } {
+  assert.ok(
+    isRecord(body) && isRecord(body.error),
+    `${label}: expected JSON-RPC error object, got ${JSON.stringify(body)}`,
+  );
+  assert.equal(body.jsonrpc, '2.0', `${label}: expected jsonrpc "2.0", got ${JSON.stringify(body)}`);
+  if (expectedId !== undefined) {
+    assert.equal(
+      body.id,
+      expectedId,
+      `${label}: expected JSON-RPC id ${JSON.stringify(expectedId)}, got ${JSON.stringify(body)}`,
+    );
+  }
+  const error = body.error;
+  const message = error.message;
+  assert.ok(
+    typeof message === 'string',
+    `${label}: expected string error.message, got ${JSON.stringify(error)}`,
+  );
+  return { ...error, message };
+}
+
+test('stateless /mcp serves legacy 2025-03-26, 2025-06-18, and 2025-11-25 handshakes, notifications/initialized, tools/list, and dual-format tools/call', async () => {
+  const api = stubApi();
+  const { base } = await start(baseConfig());
+  const tokenHeader = { 'x-presscart-api-token': API_TOKEN };
+
+  const matrix: ReadonlyArray<LegacyProtocolRevisionCase> = [
+    ...OLDER_LEGACY_PROTOCOL_REVISIONS,
+    {
+      label: '2025-03-26 with explicit mcp-protocol-version header',
+      protocolVersion: '2025-03-26',
+      headerVersion: '2025-03-26',
+    },
+    {
+      label: '2025-11-25 with mcp-protocol-version header',
+      protocolVersion: '2025-11-25',
+      headerVersion: '2025-11-25',
+    },
+  ];
+
+  for (const { label, protocolVersion, headerVersion } of matrix) {
+    const followUpHeaders = legacyProtocolHeaders(tokenHeader, headerVersion);
+
+    // 1. initialize echoes back the exact requested legacy protocol revision.
+    const init = await sendMcp(base, '/mcp', {
+      body: initializeRequest(1, protocolVersion),
+      headers: tokenHeader,
+    });
+    assert.equal(init.status, 200, `${label}: initialize status`);
+    assert.equal(
+      readResultObject(init.body, 1).protocolVersion,
+      protocolVersion,
+      `${label}: initialize echoed protocolVersion`,
+    );
+
+    // 2. notifications/initialized returns 202 with an empty body (without header for 2025-03-26, with header for >=2025-06-18).
+    const initialized = await sendMcp(base, '/mcp', {
+      body: { jsonrpc: '2.0', method: 'notifications/initialized' },
+      headers: followUpHeaders,
+    });
+    assert.equal(initialized.status, 202, `${label}: notifications/initialized status`);
+    assert.equal(initialized.body, null, `${label}: notifications/initialized empty body`);
+
+    // 3. tools/list returns 200 with all legacy tools in registration order.
+    const toolNames = await listToolNames(base, '/mcp', tokenHeader, headerVersion);
+    assert.deepEqual(toolNames, [...LEGACY_TOOL_NAMES], `${label}: tools/list names`);
+
+    // 4. tools/call forwards auth to /teams and returns both a text content block and structuredContent.
+    const teamsCallsBefore = api.calls.filter(entry => entry.url.pathname === '/teams').length;
+    const call = await sendMcp(base, '/mcp', {
+      body: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_teams', arguments: {} } },
+      headers: followUpHeaders,
+    });
+    assert.equal(call.status, 200, `${label}: tools/call status`);
+
+    const teamsCalls = api.calls.filter(entry => entry.url.pathname === '/teams');
+    assert.equal(teamsCalls.length, teamsCallsBefore + 1, `${label}: /teams call count`);
+    const latestTeamsCall = teamsCalls[teamsCalls.length - 1];
+    assert.ok(latestTeamsCall, `${label}: expected /teams backend call`);
+    assert.equal(
+      latestTeamsCall.headers.get('authorization'),
+      `Bearer ${API_TOKEN}`,
+      `${label}: /teams authorization header`,
+    );
+
+    const callResult = readResultObject(call.body, 3);
+    assert.notEqual(callResult.isError, true, `${label}: tools/call should not error`);
+    assert.ok(Array.isArray(callResult.content), `${label}: expected content array`);
+    const textBlock = callResult.content.find(
+      (block): block is { type: 'text'; text: string } =>
+        isRecord(block) && block.type === 'text' && typeof block.text === 'string',
+    );
+    assert.ok(textBlock, `${label}: expected a type="text" content block for 2025-03-26 compatibility`);
+    assert.deepEqual(
+      JSON.parse(textBlock.text),
+      { records: [], total_records: 0 },
+      `${label}: text content payload`,
+    );
+    assert.deepEqual(
+      callResult.structuredContent,
+      { records: [], total_records: 0 },
+      `${label}: structuredContent payload`,
+    );
+  }
+});
+
+test('OAuth role-filtered tools/list works across older legacy revisions (2025-03-26 without header and 2025-06-18 with header)', async () => {
+  stubApi();
+  const { base } = await start(
+    baseConfig({
+      oauth: oauthConfig({
+        'buyer-only': { has_publisher_team: false },
+        'publisher-user': { has_publisher_team: true },
+      }),
+    }),
+  );
+
+  for (const { label, protocolVersion, headerVersion } of OLDER_LEGACY_PROTOCOL_REVISIONS) {
+    const init = await sendMcp(base, '/mcp', {
+      body: initializeRequest(1, protocolVersion),
+      headers: { authorization: 'Bearer buyer-only' },
+    });
+    assert.equal(init.status, 200, `${label}: initialize status`);
+    assert.equal(readResultObject(init.body, 1).protocolVersion, protocolVersion, `${label}: initialize version`);
+
+    const buyerTools = await listToolNames(
+      base,
+      '/mcp',
+      { authorization: 'Bearer buyer-only' },
+      headerVersion,
+    );
+    assert.equal(buyerTools.length, CLIENT_ONLY_TOOL_COUNT, `${label}: buyer-only tool count`);
+    assert.equal(buyerTools.includes('list_outlets'), false, `${label}: buyer-only hides list_outlets`);
+
+    const publisherTools = await listToolNames(
+      base,
+      '/mcp',
+      { authorization: 'Bearer publisher-user' },
+      headerVersion,
+    );
+    assert.deepEqual(publisherTools, [...LEGACY_TOOL_NAMES], `${label}: publisher-user tool names`);
+    assert.equal(
+      publisherTools.includes('list_outlets'),
+      true,
+      `${label}: publisher-user includes list_outlets`,
+    );
+  }
+});
+
+test('MCP protocol version negotiation falls back on unsupported initialize version and rejects unsupported mcp-protocol-version header with 400', async () => {
+  stubApi();
+  const { base } = await start(baseConfig());
+  const tokenHeader = { 'x-presscart-api-token': API_TOKEN };
+
+  // Unknown/unsupported older initialize protocolVersion gracefully falls back to LATEST_PROTOCOL_VERSION.
+  assert.equal(LATEST_PROTOCOL_VERSION, '2025-11-25');
+  const fallbackInit = await sendMcp(base, '/mcp', {
+    body: initializeRequest(1, '2024-01-01'),
+    headers: tokenHeader,
+  });
+  assert.equal(fallbackInit.status, 200);
+  assert.equal(readResultObject(fallbackInit.body, 1).protocolVersion, LATEST_PROTOCOL_VERSION);
+
+  // Unknown legacy mcp-protocol-version header is rejected with HTTP 400 and Unsupported protocol version error.
+  const unsupportedLegacy = await sendMcp(base, '/mcp', {
+    body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    headers: legacyProtocolHeaders(tokenHeader, '2024-01-01'),
+  });
+  assert.equal(unsupportedLegacy.status, 400);
+  const legacyError = readErrorObject(unsupportedLegacy.body, '2024-01-01');
+  assert.match(legacyError.message, /Unsupported protocol version/);
+
+  // Unsupported modern protocol version with a valid modern envelope is rejected with HTTP 400 and code -32022.
+  const unsupportedModern = await sendModernMcp(
+    base,
+    '/mcp',
+    'tools/list',
+    { _meta: { [PROTOCOL_VERSION_META_KEY]: '2099-01-01' } },
+    { ...tokenHeader, 'mcp-protocol-version': '2099-01-01' },
+    2,
+  );
+  assert.equal(unsupportedModern.status, 400);
+  const modernError = readErrorObject(unsupportedModern.body, '2099-01-01', 2);
+  assert.equal(modernError.code, -32022);
+  assert.match(modernError.message, /Unsupported protocol version/);
+  assert.ok(
+    isRecord(modernError.data),
+    `2099-01-01: expected error.data object, got ${JSON.stringify(modernError.data)}`,
+  );
+  assert.equal(modernError.data.requested, '2099-01-01');
+  assert.ok(
+    Array.isArray(modernError.data.supported) &&
+      modernError.data.supported.includes(MODERN_PROTOCOL_VERSION),
+    `2099-01-01: expected error.data.supported to include ${MODERN_PROTOCOL_VERSION}, got ${JSON.stringify(modernError.data.supported)}`,
+  );
 });
 
 test('canonical /mcp keeps its request validation errors and health/404 responses', async () => {
