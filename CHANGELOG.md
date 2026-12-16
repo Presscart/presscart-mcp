@@ -1,3 +1,10 @@
+# [1.6.0](https://github.com/Presscart/presscart-mcp/compare/v1.5.1...v1.6.0) (2026-12-15)
+
+
+### Features
+
+* **release:** ship staging (publication marketplace tools & media-list 403 guidance) to main ([#50](https://github.com/Presscart/presscart-mcp/issues/50)) ([c5eb510](https://github.com/Presscart/presscart-mcp/commit/c5eb51031d93078dd1f32a873533d61be11c367d)), closes [#28](https://github.com/Presscart/presscart-mcp/issues/28) [#29](https://github.com/Presscart/presscart-mcp/issues/29) [#30](https://github.com/Presscart/presscart-mcp/issues/30) [#31](https://github.com/Presscart/presscart-mcp/issues/31) [presscart-mcp#26](https://github.com/presscart-mcp/issues/26) [#32](https://github.com/Presscart/presscart-mcp/issues/32) [#33](https://github.com/Presscart/presscart-mcp/issues/33) [#35](https://github.com/Presscart/presscart-mcp/issues/35) [#36](https://github.com/Presscart/presscart-mcp/issues/36) [#37](https://github.com/Presscart/presscart-mcp/issues/37) [#38](https://github.com/Presscart/presscart-mcp/issues/38) [#39](https://github.com/Presscart/presscart-mcp/issues/39) [#34](https://github.com/Presscart/presscart-mcp/issues/34)
+
 ## [1.5.1](https://github.com/Presscart/presscart-mcp/compare/v1.5.0...v1.5.1) (2026-12-14)
 
 
