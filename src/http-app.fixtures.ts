@@ -11,6 +11,7 @@ import type { Hono } from 'hono';
 
 import type { HttpApp } from './http-app.js';
 import { MODERN_PROTOCOL_VERSION } from './server-card.js';
+import { isRecord } from './utils/is-record.js';
 
 export const TEST_API_ORIGIN = 'https://api.presscart.test';
 
@@ -214,23 +215,45 @@ export async function listToolNames(
   if (response.status !== 200) {
     throw new Error(`tools/list on ${path} failed with ${response.status}: ${JSON.stringify(response.body)}`);
   }
-  return readResult(response.body, 'tools').map(tool => {
-    if (typeof tool === 'object' && tool !== null && 'name' in tool && typeof tool.name === 'string') {
+  return readResult(response.body, 'tools', 2).map(tool => {
+    if (isRecord(tool) && typeof tool.name === 'string') {
       return tool.name;
     }
     throw new Error('tools/list returned a tool without a name');
   });
 }
 
-export function readResult(body: unknown, key: string): unknown[] {
-  if (typeof body !== 'object' || body === null || !('result' in body)) {
-    throw new Error(`expected a JSON-RPC result, got ${JSON.stringify(body)}`);
+export function readResultObject(
+  body: unknown,
+  expectedId?: number | string,
+): Record<string, unknown> {
+  if (!isRecord(body)) {
+    throw new Error(`expected a JSON-RPC response object, got ${JSON.stringify(body)}`);
   }
-  const result = body.result;
-  if (typeof result !== 'object' || result === null || !(key in result)) {
+  if (body.jsonrpc !== '2.0') {
+    throw new Error(`expected jsonrpc "2.0", got ${JSON.stringify(body)}`);
+  }
+  if (expectedId !== undefined && body.id !== expectedId) {
+    throw new Error(
+      `expected JSON-RPC id ${JSON.stringify(expectedId)}, got ${JSON.stringify(body)}`,
+    );
+  }
+  if (!('result' in body) || !isRecord(body.result)) {
+    throw new Error(`expected a JSON-RPC result object, got ${JSON.stringify(body)}`);
+  }
+  return body.result;
+}
+
+export function readResult(
+  body: unknown,
+  key: string,
+  expectedId?: number | string,
+): unknown[] {
+  const result = readResultObject(body, expectedId);
+  if (!(key in result)) {
     throw new Error(`expected result.${key}, got ${JSON.stringify(result)}`);
   }
-  const value: unknown = (result as Record<string, unknown>)[key];
+  const value: unknown = result[key];
   if (!Array.isArray(value)) throw new Error(`expected result.${key} to be an array`);
   return value;
 }

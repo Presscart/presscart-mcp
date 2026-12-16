@@ -29,6 +29,7 @@ const {
   listToolNames,
   listenOnLoopback,
   readResult,
+  readResultObject,
   sendMcp,
   sendModernMcp,
   stubPresscartApi,
@@ -250,19 +251,49 @@ test('MCP 2026-07-28 serves server/discover, role-filtered tools/list (63 vs 86)
   assert.equal(teamsCall.headers.get('x-presscart-oauth-grant-id'), 'grant-1');
 });
 
-function readResultObject(body: unknown, expectedId: number | string): Record<string, unknown> {
-  assert.ok(isRecord(body), `expected a JSON-RPC response object, got ${JSON.stringify(body)}`);
-  assert.equal(body.jsonrpc, '2.0', `expected jsonrpc "2.0", got ${JSON.stringify(body)}`);
-  assert.equal(
-    body.id,
-    expectedId,
-    `expected JSON-RPC id ${JSON.stringify(expectedId)}, got ${JSON.stringify(body)}`,
-  );
+type LegacyProtocolRevisionCase = {
+  label: string;
+  protocolVersion: string;
+  headerVersion: string | null;
+};
+
+const OLDER_LEGACY_PROTOCOL_REVISIONS: ReadonlyArray<LegacyProtocolRevisionCase> = [
+  {
+    label: '2025-03-26 without mcp-protocol-version header',
+    protocolVersion: '2025-03-26',
+    headerVersion: null,
+  },
+  {
+    label: '2025-06-18 with mcp-protocol-version header',
+    protocolVersion: '2025-06-18',
+    headerVersion: '2025-06-18',
+  },
+];
+
+function readErrorObject(
+  body: unknown,
+  label: string,
+  expectedId?: number | string | null,
+): Record<string, unknown> & { message: string } {
   assert.ok(
-    'result' in body && isRecord(body.result),
-    `expected result object, got ${JSON.stringify(body)}`,
+    isRecord(body) && isRecord(body.error),
+    `${label}: expected JSON-RPC error object, got ${JSON.stringify(body)}`,
   );
-  return body.result;
+  assert.equal(body.jsonrpc, '2.0', `${label}: expected jsonrpc "2.0", got ${JSON.stringify(body)}`);
+  if (expectedId !== undefined) {
+    assert.equal(
+      body.id,
+      expectedId,
+      `${label}: expected JSON-RPC id ${JSON.stringify(expectedId)}, got ${JSON.stringify(body)}`,
+    );
+  }
+  const error = body.error;
+  const message = error.message;
+  assert.ok(
+    typeof message === 'string',
+    `${label}: expected string error.message, got ${JSON.stringify(error)}`,
+  );
+  return { ...error, message };
 }
 
 test('stateless /mcp serves legacy 2025-03-26, 2025-06-18, and 2025-11-25 handshakes, notifications/initialized, tools/list, and dual-format tools/call', async () => {
@@ -270,25 +301,12 @@ test('stateless /mcp serves legacy 2025-03-26, 2025-06-18, and 2025-11-25 handsh
   const { base } = await start(baseConfig());
   const tokenHeader = { 'x-presscart-api-token': API_TOKEN };
 
-  const matrix: ReadonlyArray<{
-    label: string;
-    protocolVersion: string;
-    headerVersion: string | null;
-  }> = [
-    {
-      label: '2025-03-26 without mcp-protocol-version header',
-      protocolVersion: '2025-03-26',
-      headerVersion: null,
-    },
+  const matrix: ReadonlyArray<LegacyProtocolRevisionCase> = [
+    ...OLDER_LEGACY_PROTOCOL_REVISIONS,
     {
       label: '2025-03-26 with explicit mcp-protocol-version header',
       protocolVersion: '2025-03-26',
       headerVersion: '2025-03-26',
-    },
-    {
-      label: '2025-06-18 with mcp-protocol-version header',
-      protocolVersion: '2025-06-18',
-      headerVersion: '2025-06-18',
     },
     {
       label: '2025-11-25 with mcp-protocol-version header',
@@ -321,17 +339,7 @@ test('stateless /mcp serves legacy 2025-03-26, 2025-06-18, and 2025-11-25 handsh
     assert.equal(initialized.body, null, `${label}: notifications/initialized empty body`);
 
     // 3. tools/list returns 200 with all legacy tools in registration order.
-    const toolsResp = await sendMcp(base, '/mcp', {
-      body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
-      headers: followUpHeaders,
-    });
-    assert.equal(toolsResp.status, 200, `${label}: tools/list status`);
-    const toolsResult = readResultObject(toolsResp.body, 2);
-    assert.ok(Array.isArray(toolsResult.tools), `${label}: expected tools array`);
-    const toolNames = toolsResult.tools.map(tool => {
-      assert.ok(isRecord(tool) && typeof tool.name === 'string', `${label}: expected tool with string name`);
-      return tool.name;
-    });
+    const toolNames = await listToolNames(base, '/mcp', tokenHeader, headerVersion);
     assert.deepEqual(toolNames, [...LEGACY_TOOL_NAMES], `${label}: tools/list names`);
 
     // 4. tools/call forwards auth to /teams and returns both a text content block and structuredContent.
@@ -384,24 +392,7 @@ test('OAuth role-filtered tools/list works across older legacy revisions (2025-0
     }),
   );
 
-  const revisions: ReadonlyArray<{
-    label: string;
-    protocolVersion: string;
-    headerVersion: string | null;
-  }> = [
-    {
-      label: '2025-03-26 without mcp-protocol-version header',
-      protocolVersion: '2025-03-26',
-      headerVersion: null,
-    },
-    {
-      label: '2025-06-18 with mcp-protocol-version header',
-      protocolVersion: '2025-06-18',
-      headerVersion: '2025-06-18',
-    },
-  ];
-
-  for (const { label, protocolVersion, headerVersion } of revisions) {
+  for (const { label, protocolVersion, headerVersion } of OLDER_LEGACY_PROTOCOL_REVISIONS) {
     const init = await sendMcp(base, '/mcp', {
       body: initializeRequest(1, protocolVersion),
       headers: { authorization: 'Bearer buyer-only' },
@@ -453,16 +444,8 @@ test('MCP protocol version negotiation falls back on unsupported initialize vers
     headers: legacyProtocolHeaders(tokenHeader, '2024-01-01'),
   });
   assert.equal(unsupportedLegacy.status, 400);
-  assert.ok(
-    isRecord(unsupportedLegacy.body) && isRecord(unsupportedLegacy.body.error),
-    `2024-01-01: expected JSON-RPC error object, got ${JSON.stringify(unsupportedLegacy.body)}`,
-  );
-  assert.equal(unsupportedLegacy.body.jsonrpc, '2.0');
-  assert.ok(
-    typeof unsupportedLegacy.body.error.message === 'string',
-    `2024-01-01: expected string error.message, got ${JSON.stringify(unsupportedLegacy.body.error)}`,
-  );
-  assert.match(unsupportedLegacy.body.error.message, /Unsupported protocol version/);
+  const legacyError = readErrorObject(unsupportedLegacy.body, '2024-01-01');
+  assert.match(legacyError.message, /Unsupported protocol version/);
 
   // Unsupported modern protocol version with a valid modern envelope is rejected with HTTP 400 and code -32022.
   const unsupportedModern = await sendModernMcp(
@@ -474,27 +457,18 @@ test('MCP protocol version negotiation falls back on unsupported initialize vers
     2,
   );
   assert.equal(unsupportedModern.status, 400);
+  const modernError = readErrorObject(unsupportedModern.body, '2099-01-01', 2);
+  assert.equal(modernError.code, -32022);
+  assert.match(modernError.message, /Unsupported protocol version/);
   assert.ok(
-    isRecord(unsupportedModern.body) && isRecord(unsupportedModern.body.error),
-    `2099-01-01: expected JSON-RPC error object, got ${JSON.stringify(unsupportedModern.body)}`,
+    isRecord(modernError.data),
+    `2099-01-01: expected error.data object, got ${JSON.stringify(modernError.data)}`,
   );
-  assert.equal(unsupportedModern.body.jsonrpc, '2.0');
-  assert.equal(unsupportedModern.body.id, 2);
-  assert.equal(unsupportedModern.body.error.code, -32022);
+  assert.equal(modernError.data.requested, '2099-01-01');
   assert.ok(
-    typeof unsupportedModern.body.error.message === 'string',
-    `2099-01-01: expected string error.message, got ${JSON.stringify(unsupportedModern.body.error)}`,
-  );
-  assert.match(unsupportedModern.body.error.message, /Unsupported protocol version/);
-  assert.ok(
-    isRecord(unsupportedModern.body.error.data),
-    `2099-01-01: expected error.data object, got ${JSON.stringify(unsupportedModern.body.error.data)}`,
-  );
-  assert.equal(unsupportedModern.body.error.data.requested, '2099-01-01');
-  assert.ok(
-    Array.isArray(unsupportedModern.body.error.data.supported) &&
-      unsupportedModern.body.error.data.supported.includes(MODERN_PROTOCOL_VERSION),
-    `2099-01-01: expected error.data.supported to include ${MODERN_PROTOCOL_VERSION}, got ${JSON.stringify(unsupportedModern.body.error.data.supported)}`,
+    Array.isArray(modernError.data.supported) &&
+      modernError.data.supported.includes(MODERN_PROTOCOL_VERSION),
+    `2099-01-01: expected error.data.supported to include ${MODERN_PROTOCOL_VERSION}, got ${JSON.stringify(modernError.data.supported)}`,
   );
 });
 
