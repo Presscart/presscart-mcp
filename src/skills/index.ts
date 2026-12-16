@@ -44,20 +44,21 @@ Guide buyers through discovering paid article placements in Presscart and creati
 
 | Tool | Purpose |
 | --- | --- |
-| \`list_teams\`, \`list_profiles\` | Establish \`team_slug\`, \`team_id\`, and \`profile_id\` |
+| \`list_teams\`, \`list_profiles\`, \`complete_onboarding\`, \`create_profile\` | Establish \`team_slug\`, \`team_id\`, and \`profile_id\`, finish new-team onboarding, or add a brand profile |
 | \`list_tags\`, \`list_disclaimers\` | Look up active topic/audience tags (\`category=TOPIC\` / \`AUDIENCE\`) and active disclaimer UUIDs for filtering |
 | \`list_countries\`, \`list_states\`, \`list_cities\` | Look up marketplace locations with visible publications |
 | \`list_publications\` | Search buyer marketplace publications (\`limit=25\` default; structured filters + optional AI semantic \`search\`) |
 | \`get_publication\` | Inspect one shortlisted publication (\`outlet_id\`) with full metrics, niches, and purchasable \`products[]\` |
 | \`list_add_ons\` | Look up Presscart internal writing add-ons |
 | \`get_team_credits\`, \`get_team_funding\` | Inspect available Team Credits and read-only funding options |
-| \`create_order\` | Create checkout order (confirm with user first) |
+| \`quote_order\` | Preview authoritative order totals, processing fee, credits applied, and approval requirements before checkout |
+| \`create_order\` | Create checkout order (call \`quote_order\` and confirm with user first) |
 | \`get_order_approval\` | Poll status of orders held with \`pending_approval\` |
 | \`get_order\`, \`list_profile_orders\`, \`list_pending_swaps\` | Verify orders, unpaid checkout links, and pending swap payments |
 
 ## Marketplace discovery
 
-1. Call \`list_teams\` first to select \`team_slug\` and \`profile_id\` (use \`list_profiles\` only if profiles are ambiguous). Do not call order or campaign tools solely to recommend publications.
+1. Call \`list_teams\` first to select \`team_slug\` and \`profile_id\` (use \`list_profiles\` only if profiles are ambiguous). For a brand-new workspace that has not completed onboarding, call \`complete_onboarding\` and adopt the returned \`team_slug\` and \`profile_id\` for all subsequent calls (onboarding can rename the team and regenerate its slug). When the user explicitly asks to add another brand or person profile, call \`create_profile\`. Do not call order or campaign tools solely to recommend publications.
 2. When filtering by topic, audience, disclaimer, or geography, call \`list_tags\` (\`category=TOPIC\` for \`tags\`, \`category=AUDIENCE\` for \`audience_tags\`), \`list_disclaimers\` (for \`disclaimer_ids\`), and \`list_countries\` / \`list_states\` / \`list_cities\` first so filter values match the live catalog.
 3. Call \`list_publications\` starting with the default \`limit=25\` (paginate or refine filters rather than over-fetching) using \`sort_by\` (\`monthly_visits\`, \`domain_authority\`, \`domain_ranking\`, \`price\`, \`order_count\`, \`created_at\`, \`name\`) and structured \`filters\`: \`search\`, \`tags\`, \`audience_tags\`, \`niches\`, \`include_conditional_niches\`, \`channel_types\`, \`placement_types\`, \`min_price\`/\`max_price\`, \`min_da\`/\`max_da\`, \`min_dr\`/\`max_dr\`, \`min_monthly_visits\`, \`min_tat\`/\`max_tat\`, \`disclaimer_ids\`, \`country\`, \`state\`, \`city\`, \`is_do_follow\`, \`is_indexed\`, \`llm_aeo\`, \`most_popular\`, \`new_last_60_days\`, \`product_ids\`, \`outlet_ids\`.
    - **Search cost discipline:** Prefer structured filters without \`search\` when browsing by criteria. When using \`search\` (3+ chars triggers AI semantic ranking with \`match_probability\` and \`search_constraints\`), make one concise query rather than looping variations.
@@ -68,7 +69,7 @@ Guide buyers through discovering paid article placements in Presscart and creati
 ## Pre-order checks and user confirmation
 
 1. Call \`get_team_credits\` to check available Team Credits (and \`get_team_funding\` if the user asks about adding credit packs; funding purchases happen in the Presscart web app).
-2. Before calling \`create_order\`, refer to summed item prices strictly as an **estimated item subtotal**, never as the final order total.
+2. Call \`quote_order\` first with the exact \`profile_id\`, \`apply_credits\`, and \`line_items\` you plan to submit to \`create_order\`. Share the returned quote breakdown (\`subtotal\`, \`discount\`, \`credits_applied\`, \`processing_fee\`, \`total\`, \`requires_approval\`, and \`payment_status\`) and note that quotes are point-in-time estimates (\`is_estimate: true\`) until \`create_order\` runs. If you sum item prices before calling \`quote_order\`, refer to them strictly as an **estimated item subtotal**, never as the final order total.
 3. **Always confirm explicitly with the user before calling \`create_order\`**, summarizing:
    - Selected profile, publications, quantities, any \`outlet_niche_id\` (base placements only; never on add-ons), and writing add-ons (or self-submitted option).
    - **Team Credit auto-pay vs. 3% card fee:** \`apply_credits\` defaults to \`true\` (and a spend grant can force credit-only payment). An order covered by Team Credits can be paid immediately at creation with $0 processing fee and no checkout step; card payments add a 3% processing fee (for example, a $100 item totals $103 with a $3 processing fee). Note that \`credits_applied: 0\` does not mean the team has zero credits.
@@ -275,6 +276,7 @@ Manage a publisher team's onboarding, outlets, ownership verification, distribut
 | Tool | Purpose |
 | --- | --- |
 | \`list_teams\` | Confirm publisher \`team_slug\` / \`team_id\` (\`is_publisher=true\`) |
+| \`become_publisher\` | Enable publisher mode on a team workspace (owner role required; user must re-authenticate OAuth when \`requires_reauth_for_publisher_tools\` is true) |
 | \`get_publisher_onboarding_status\`, \`get_publisher_agreement_status\` | Check publisher approval, agreement acceptance, and outlet onboarding state |
 | \`list_tags\`, \`list_disclaimers\`, \`list_product_types\` | Look up active-only tag UUIDs, active disclaimer UUIDs, and product type UUIDs |
 | \`list_outlets\`, \`get_outlet\`, \`create_outlet\`, \`update_outlet\` | Manage publisher-owned outlets and submit for review |
@@ -287,8 +289,9 @@ Manage a publisher team's onboarding, outlets, ownership verification, distribut
 ## Onboarding and publisher agreement (strictly in-app)
 
 1. Start with \`list_teams\`, then call \`get_publisher_onboarding_status\` (and \`get_publisher_agreement_status\` when checking agreement state directly).
-2. **Hard invariant:** Publisher agreement signing is strictly in-app at \`agreement_page_url\`. Never claim an agent can sign it for the publisher.
-3. When \`signature_check\` is \`incomplete\` (\`status: "unknown"\`), do **not** tell the publisher the agreement is unsigned — ask them to verify at \`agreement_page_url\` or retry.
+2. If the team is not a publisher yet (\`is_publisher=false\`), a team owner can enable publisher mode with \`become_publisher\`. When \`become_publisher\` returns \`requires_reauth_for_publisher_tools: true\`, tell the user clearly that publisher mode is enabled on the team and they must complete fresh OAuth consent and reconnect Presscart MCP to unlock publisher catalog tools (a token refresh alone is not enough).
+3. **Hard invariant:** Publisher agreement signing is strictly in-app at \`agreement_page_url\`. Never claim an agent can sign it for the publisher.
+4. When \`signature_check\` is \`incomplete\` (\`status: "unknown"\`), do **not** tell the publisher the agreement is unsigned: ask them to verify at \`agreement_page_url\` or retry.
 
 ## Active-only catalog lookups
 

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 /**
- * Reusable Zod v4 `z.looseObject(...)` output schemas for all 86 canonical `/mcp` tools.
+ * Reusable Zod v4 `z.looseObject(...)` output schemas for all 90 canonical `/mcp` tools.
  *
  * Upstream-passthrough schemas keep non-structural fields optional/nullish inside loose objects
  * while requiring known envelope and union-discriminator fields (`records`, `users`, `id`,
@@ -65,6 +65,34 @@ export const getTeamOutputSchema = z.looseObject({
     ),
 });
 
+export const becomePublisherOutputSchema = z.looseObject({
+  team: z.looseObject({}).nullish(),
+  redirect_url: z.string().nullish(),
+  requires_reauth_for_publisher_tools: z.boolean().nullish(),
+  next_step: z.string().nullish(),
+});
+
+export const completeOnboardingOutputSchema = z.looseObject({
+  team_slug: z.string().nullish(),
+  profile_id: z.string().nullish(),
+  message: z.string().nullish(),
+});
+
+export const createProfileOutputSchema = z.looseObject({
+  id: z.string().nullish(),
+  team_id: z.string().nullish(),
+  name: z.string().nullish(),
+  website_url: z.string().nullish(),
+  overview: z.string().nullish(),
+  products_and_services: z.string().nullish(),
+  key_achievements: z.array(z.string()).nullish(),
+  unique_value_propositions: z.array(z.string()).nullish(),
+  industry: z.array(z.string()).nullish(),
+  target_audience: z.array(z.string()).nullish(),
+  created_at: z.string().nullish(),
+  updated_at: z.string().nullish(),
+});
+
 export const countriesListOutputSchema = z.looseObject({
   countries: z.array(z.string()).nullish(),
 });
@@ -104,6 +132,19 @@ export const orderCheckoutOutputSchema = z.union([
   orderCheckoutResultOutputSchema,
   orderPendingApprovalOutputSchema,
 ]);
+
+export const quoteOrderOutputSchema = z.looseObject({
+  line_items: z.array(z.unknown()).nullish(),
+  subtotal: numericAmountSchema.nullish(),
+  discount: numericAmountSchema.nullish(),
+  credits_applied: numericAmountSchema.nullish(),
+  processing_fee: numericAmountSchema.nullish(),
+  total: numericAmountSchema.nullish(),
+  requires_approval: z.boolean().nullish(),
+  payment_status: z.string().nullish(),
+  quoted_at: z.string().nullish(),
+  is_estimate: z.boolean().nullish(),
+});
 
 export const getOrderOutputSchema = z.looseObject({
   id: z.string().nullish(),
@@ -313,11 +354,14 @@ export const CANONICAL_TOOL_OUTPUT_SCHEMAS = Object.freeze({
   // Auth (1)
   get_user: getUserOutputSchema,
 
-  // Teams (5)
+  // Teams (8)
   list_teams: paginatedListOutputSchema,
   get_team: getTeamOutputSchema,
+  become_publisher: becomePublisherOutputSchema,
+  complete_onboarding: completeOnboardingOutputSchema,
   list_profiles: paginatedListOutputSchema,
   get_profile: entityOutputSchema,
+  create_profile: createProfileOutputSchema,
   update_profile: mutationResultOutputSchema,
 
   // Folders (4)
@@ -369,7 +413,8 @@ export const CANONICAL_TOOL_OUTPUT_SCHEMAS = Object.freeze({
   update_product: mutationResultOutputSchema,
   set_product_active: mutationResultOutputSchema,
 
-  // Orders (10)
+  // Orders (11)
+  quote_order: quoteOrderOutputSchema,
   create_order: orderCheckoutOutputSchema,
   get_order: getOrderOutputSchema,
   list_order_items: paginatedListOutputSchema,
