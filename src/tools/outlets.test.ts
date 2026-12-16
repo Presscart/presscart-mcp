@@ -473,12 +473,88 @@ test('get_publisher_scoreboard hits GET /teams/{slug}/overview/scoreboard with O
   );
 });
 
-test('create_outlet and update_outlet descriptions instruct callers to use list_tags for active tag_id UUIDs', () => {
+test('create_outlet and update_outlet descriptions instruct callers to use list_tags and note optional is_indexed', () => {
   const createDescription = getTool('create_outlet').config.description;
   const updateDescription = getTool('update_outlet').config.description;
 
   assert.match(createDescription, /list_tags/);
   assert.match(createDescription, /tag_id/);
+  assert.match(createDescription, /is_indexed.*optional/i);
+  assert.match(createDescription, /Google indexing automatically/i);
   assert.match(updateDescription, /list_tags/);
   assert.match(updateDescription, /tag_id/);
+  assert.match(updateDescription, /is_indexed.*optional/i);
+  assert.match(updateDescription, /Google indexing automatically/i);
+});
+
+test('create_outlet and update_outlet accept payloads omitting is_indexed and still accept boolean is_indexed', async () => {
+  const createTool = getTool('create_outlet');
+  const updateTool = getTool('update_outlet');
+  const createSchema = toInputSchema(createTool.config.inputSchema);
+  const updateSchema = toInputSchema(updateTool.config.inputSchema);
+  const outletId = '33333333-3333-4333-8333-333333333333';
+
+  const basePayload = {
+    team_slug: 'acme-media',
+    name: 'Acme Daily',
+    description: 'Independent tech publication',
+    logo: null,
+    website_url: 'https://acmedaily.example',
+    country: 'US',
+    state: 'NY',
+    city: 'New York',
+    has_author: true,
+    has_date: true,
+    tags: [{ tag_id: ids.activeTagId }],
+  };
+
+  assert.equal(createSchema.safeParse(basePayload).success, true);
+  assert.equal(createSchema.safeParse({ ...basePayload, is_indexed: true }).success, true);
+  assert.equal(createSchema.safeParse({ ...basePayload, is_indexed: false }).success, true);
+  assert.equal(createSchema.safeParse({ ...basePayload, is_indexed: 'true' }).success, false);
+  assert.equal(createSchema.safeParse({ ...basePayload, is_indexed: null }).success, false);
+
+  const updateBasePayload = { ...basePayload, outlet_id: outletId };
+  assert.equal(updateSchema.safeParse(updateBasePayload).success, true);
+  assert.equal(updateSchema.safeParse({ ...updateBasePayload, is_indexed: true }).success, true);
+  assert.equal(updateSchema.safeParse({ ...updateBasePayload, is_indexed: false }).success, true);
+  assert.equal(updateSchema.safeParse({ ...updateBasePayload, is_indexed: 'false' }).success, false);
+  assert.equal(updateSchema.safeParse({ ...updateBasePayload, is_indexed: null }).success, false);
+
+  await withStubbedFetch(
+    () => jsonResponse({ id: outletId, name: 'Acme Daily' }),
+    async calls => {
+      await createTool.handler(createSchema.parse(basePayload) as Record<string, unknown>, oauthExtra());
+      await createTool.handler(
+        createSchema.parse({ ...basePayload, is_indexed: true }) as Record<string, unknown>,
+        oauthExtra()
+      );
+      await updateTool.handler(
+        updateSchema.parse(updateBasePayload) as Record<string, unknown>,
+        oauthExtra()
+      );
+      await updateTool.handler(
+        updateSchema.parse({ ...updateBasePayload, is_indexed: false }) as Record<string, unknown>,
+        oauthExtra()
+      );
+
+      assert.equal(calls.length, 4);
+
+      const createWithoutIndexed = JSON.parse(String(calls[0]?.body)) as Record<string, unknown>;
+      assert.equal(calls[0]?.method, 'POST');
+      assert.equal(calls[0]?.url.pathname, '/teams/acme-media/outlets');
+      assert.equal(Object.hasOwn(createWithoutIndexed, 'is_indexed'), false);
+
+      const createWithIndexed = JSON.parse(String(calls[1]?.body)) as Record<string, unknown>;
+      assert.equal(createWithIndexed.is_indexed, true);
+
+      const updateWithoutIndexed = JSON.parse(String(calls[2]?.body)) as Record<string, unknown>;
+      assert.equal(calls[2]?.method, 'PUT');
+      assert.equal(calls[2]?.url.pathname, `/teams/acme-media/outlets/${outletId}`);
+      assert.equal(Object.hasOwn(updateWithoutIndexed, 'is_indexed'), false);
+
+      const updateWithIndexed = JSON.parse(String(calls[3]?.body)) as Record<string, unknown>;
+      assert.equal(updateWithIndexed.is_indexed, false);
+    }
+  );
 });

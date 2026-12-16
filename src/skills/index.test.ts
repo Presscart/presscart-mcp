@@ -127,6 +127,18 @@ test('all-mode MCP server exposes all 6 skills via skills/list and verified reso
     assert.match(campaignSkill, /request_compliance_check_review/);
     assert.match(campaignSkill, /claims\[\]\.id/);
     assert.match(campaignSkill, /submit_article/);
+    assert.match(campaignSkill, /advisory and do not block/i);
+    assert.match(campaignSkill, /409 COMPLIANCE_CHECK_RUNNING/);
+    assert.match(campaignSkill, /409 NO_DRAFT_DOCUMENT/);
+    assert.match(campaignSkill, /403.*Presscart-written draft/i);
+    assert.match(campaignSkill, /next_allowed_at.*get_article_compliance_check/i);
+    assert.doesNotMatch(campaignSkill, /COMPLIANCE_CHECK_NOT_CLIENT_DOCUMENT/);
+    assert.doesNotMatch(
+      campaignSkill,
+      /COMPLIANCE_CHECK_REQUIRED|COMPLIANCE_CHECK_FAILED|COMPLIANCE_CHECK_NEEDS_FIXES|PRESS_RELEASE_RECHECK_REQUIRED/
+    );
+    assert.doesNotMatch(campaignSkill, /blocking compliance issues/i);
+    assert.doesNotMatch(campaignSkill, /Until the current client-written draft passes/i);
 
     const checkOrderSkill = contentByName.get('check-order-status') ?? '';
     assert.match(checkOrderSkill, /list_pending_swaps/);
@@ -146,7 +158,12 @@ test('all-mode MCP server exposes all 6 skills via skills/list and verified reso
     assert.match(publisherCatalogSkill, /get_publisher_agreement_status/);
     assert.match(publisherCatalogSkill, /strictly in-app/);
     assert.match(publisherCatalogSkill, /OTHER/);
-    assert.match(publisherCatalogSkill, /LISTICLE/);
+    assert.match(publisherCatalogSkill, /BROADCAST_TV/);
+    assert.match(publisherCatalogSkill, /DIGITAL_TV/);
+    assert.doesNotMatch(publisherCatalogSkill, /LISTICLE/);
+    assert.doesNotMatch(publisherCatalogSkill, /Use `placement_type: null` for non-website channels/);
+    assert.match(publisherCatalogSkill, /is_indexed.*optional/i);
+    assert.match(publisherCatalogSkill, /Google indexing automatically/i);
     assert.match(publisherCatalogSkill, /update_outlet_niche/);
     assert.match(publisherCatalogSkill, /\{ acceptance, notes \}/);
 

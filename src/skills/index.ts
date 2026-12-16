@@ -145,16 +145,16 @@ Guide buyers from paid, unassigned placements through campaign setup, questionna
 ## Compliance checks and manual review
 
 1. Call \`start_article_compliance_check\` on a titled client-written draft. A running check for the same draft is reused automatically.
-   - Handle expected errors clearly: \`400\` (missing title -> \`rename_article\`), \`403\` (Presscart-written draft or missing access), \`409 NO_DRAFT_DOCUMENT\` (upload draft first), \`429\` (rate-limited -> inspect \`next_allowed_at\` via \`get_article_compliance_check\`).
+   - Handle expected errors clearly: \`400\` (missing title -> \`rename_article\`), \`403\` (Presscart-written draft or insufficient access), \`409 NO_DRAFT_DOCUMENT\` (upload draft first), \`429\` (rate-limited -> inspect \`next_allowed_at\` via \`get_article_compliance_check\`).
 2. Poll \`get_article_compliance_check\` at modest intervals while \`state\` is \`queued\` or \`checking\`; do not call \`start_article_compliance_check\` repeatedly while running.
-3. Explain outcomes clearly: claims findings are advisory and carry no points, while blocking compliance issues must be resolved or manually reviewed before publishing.
+3. Explain outcomes clearly: compliance findings (including claims and other findings) are advisory and do not block \`submit_article\` (\`pending-publishing\`). Users may optionally revise the draft (\`replace_article_file\` + \`start_article_compliance_check\`), request manual Presscart review, or proceed to publishing once confirmed.
 4. If the user asks Presscart to manually review findings, **confirm first** because \`request_compliance_check_review\` posts a public article comment attributed to the signed-in user and notifies the review team. For claim findings, pass \`claims[].id\` in \`issue_ids\` — **never** \`claims[].issue_id\` (which returns \`422 UNKNOWN_PRESS_RELEASE_ISSUES\`).
 
 ## Submitting articles
 
 1. **Always confirm explicitly with the user before calling \`submit_article\`.**
-2. Use \`action="draft-ready-for-review"\` to submit a draft for review (for client-written drafts, this starts compliance scanning and advances after it passes).
-3. Use \`action="pending-publishing"\` only after the user approves the draft for publishing. Until the current client-written draft passes compliance, \`submit_article\` returns \`409\` (\`COMPLIANCE_CHECK_REQUIRED\`, \`COMPLIANCE_CHECK_RUNNING\`, \`COMPLIANCE_CHECK_FAILED\`, \`COMPLIANCE_CHECK_NEEDS_FIXES\`, or \`PRESS_RELEASE_RECHECK_REQUIRED\`).
+2. Use \`action="draft-ready-for-review"\` to submit a draft for review (for client-written drafts, this starts a background compliance check when applicable; handle \`400\` missing draft or title, \`403\` for Presscart-written drafts or insufficient access, and \`429\` rate limits by inspecting \`next_allowed_at\` via \`get_article_compliance_check\`).
+3. Use \`action="pending-publishing"\` only after the user approves the draft for publishing. Compliance findings are advisory and do not block \`pending-publishing\`; \`submit_article\` returns \`409 COMPLIANCE_CHECK_RUNNING\` only while a compliance scan is actively \`queued\` or \`checking\`.
 
 ## Rules
 
@@ -263,7 +263,7 @@ Summarize the user's Presscart campaigns, article progress, comments, and publis
 
 const MANAGE_PUBLISHER_CATALOG_SKILL = `---
 name: manage-publisher-catalog
-description: "Guide publisher teams through Presscart onboarding, in-app publisher agreement checks, outlet creation and domain or letter verification, distribution channels (including OTHER and LISTICLE), product catalog management, and informational-only niche restrictions."
+description: "Guide publisher teams through Presscart onboarding, in-app publisher agreement checks, outlet creation and domain or letter verification, distribution channels (including OTHER, BROADCAST_TV, and DIGITAL_TV), product catalog management, and informational-only niche restrictions."
 ---
 
 # Manage publisher catalog
@@ -280,7 +280,7 @@ Manage a publisher team's onboarding, outlets, ownership verification, distribut
 | \`list_outlets\`, \`get_outlet\`, \`create_outlet\`, \`update_outlet\` | Manage publisher-owned outlets and submit for review |
 | \`start_outlet_domain_verification\`, \`verify_outlet_domain\` | Run DNS TXT, meta tag, or HTML file domain ownership verification |
 | \`get_outlet_authorization\`, \`submit_outlet_authorization\` | Check or submit signed authorization letters when domain verification isn't possible |
-| \`list_outlet_channels\`, \`create_outlet_channel\`, \`update_outlet_channel\`, \`delete_outlet_channel\` | Manage distribution channels (supports \`OTHER\` and \`LISTICLE\`) |
+| \`list_outlet_channels\`, \`create_outlet_channel\`, \`update_outlet_channel\`, \`delete_outlet_channel\` | Manage distribution channels (supports \`OTHER\`, \`BROADCAST_TV\`, and \`DIGITAL_TV\`) |
 | \`list_products\`, \`get_product\`, \`create_product\`, \`update_product\`, \`set_product_active\` | Manage publisher products and activation state |
 | \`update_outlet_niche\` | Set informational-only niche topic restrictions (\`{ acceptance, notes }\`) |
 
@@ -296,8 +296,8 @@ Manage a publisher team's onboarding, outlets, ownership verification, distribut
 
 ## Outlets and ownership verification
 
-1. Create draft outlets with \`create_outlet\` (\`status="DRAFT"\` to save without submitting).
-2. **\`update_outlet\` uses PUT:** Always call \`get_outlet\` first and send the full outlet payload including existing \`tags\` so tags are not wiped. Omit \`editorial_requirements\` to leave existing rules unchanged, or pass \`null\` to clear.
+1. Create draft outlets with \`create_outlet\` (\`status="DRAFT"\` to save without submitting; \`is_indexed\` is optional because Presscart verifies Google indexing automatically).
+2. **\`update_outlet\` uses PUT:** Always call \`get_outlet\` first and send the full outlet payload including existing \`tags\` so tags are not wiped (\`is_indexed\` is optional because Presscart verifies Google indexing automatically). Omit \`editorial_requirements\` to leave existing rules unchanged, or pass \`null\` to clear.
 3. Set \`status="ACTIVE"\` in \`update_outlet\` only when the publisher explicitly asks to submit for review **and** \`get_publisher_agreement_status\` confirms acceptance. Report the returned status accurately: submission returns \`PENDING_REVIEW\` (never say an outlet is live until Presscart approves it). Remind the publisher that approval activates linked products, so use \`set_product_active\` for any product that should remain off.
 4. **Domain verification:** Call \`start_outlet_domain_verification\`, share one verification method's exact values (meta tag, DNS TXT, or HTML file), wait for the publisher to confirm installation, then call \`verify_outlet_domain\` (relay \`last_error\` if DNS has not propagated).
 5. **Authorization fallback:** Call \`get_outlet_authorization\`; if unsubmitted, collect a signed PDF/DOC/DOCX (<= ~70 KB over MCP; direct larger files to the Presscart dashboard) and the authorizer's exact name, work email, and role verbatim from the publisher, then call \`submit_outlet_authorization\`. Never guess or infer authorizer details.
@@ -305,7 +305,7 @@ Manage a publisher team's onboarding, outlets, ownership verification, distribut
 ## Distribution channels
 
 - Call \`list_outlet_channels\` before updating or linking products.
-- Use \`create_outlet_channel\` and \`update_outlet_channel\` across all supported channel types (including \`OTHER\`) and placement types (including \`LISTICLE\`). Use \`placement_type: null\` for non-website channels and active \`disclaimer_id\` UUIDs from \`list_disclaimers\`. Presscart measures DR and DA automatically; never try to set them.
+- Use \`create_outlet_channel\` and \`update_outlet_channel\` across all supported channel types (including \`OTHER\`) and placement types (\`FULL_FEATURE\`, \`PRESS_RELEASE\`, \`MENTION\`, \`QUOTE\`, \`BROADCAST_TV\`, and \`DIGITAL_TV\`). Use \`placement_type: null\` when no placement type applies (\`OTHER\` channels can use \`BROADCAST_TV\` or \`DIGITAL_TV\`), and use active \`disclaimer_id\` UUIDs from \`list_disclaimers\`. Presscart measures DR and DA automatically; never try to set them.
 - Always confirm explicitly with the user before calling \`delete_outlet_channel\`.
 
 ## Products
