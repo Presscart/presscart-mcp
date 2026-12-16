@@ -7,15 +7,20 @@ import {
   requireTeamId,
   type ServerOptions,
 } from '../utils/tool-context.js';
+import { isRecord } from '../utils/is-record.js';
 import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { toTeamDetailsResponse } from '../utils/team-details.js';
 import { teamBySlugRoute, teamRoute } from '../utils/team-routes.js';
-import { readOnlyTool, updateTool } from './metadata.js';
+import { additiveWriteTool, readOnlyTool, updateTool } from './metadata.js';
 import { CANONICAL_TOOL_OUTPUT_SCHEMAS } from './output-schemas.js';
 import { paginationSchema, sortSchema, teamSlugSchema, uuidSchema } from './schemas.js';
 
 const profileListFieldSchema = z.array(z.string().trim().min(1));
+const onboardingTeamTypeSchema = z.enum(['individual', 'business', 'agency']);
+
+const PUBLISHER_REAUTH_NEXT_STEP =
+  'Publisher mode is now enabled on this team. Ask the user to complete fresh OAuth consent and reconnect Presscart MCP to unlock publisher catalog tools (a token refresh alone is not enough). Publisher agreement acceptance remains strictly human-only in the Presscart web app.';
 
 export function registerTeamTools(server: McpServer, options: ServerOptions) {
   server.registerTool(
@@ -67,6 +72,125 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
   );
 
   server.registerTool(
+    'become_publisher',
+    {
+      title: 'Become Publisher',
+      description:
+        'Enable publisher mode on a Presscart team workspace (team owner role required). Optionally updates team name, website_url (HTTP or HTTPS), or team_type_id with the publisher application. Publisher agreement acceptance remains strictly human-only in the Presscart web app: an agent cannot accept the publisher agreement on the user behalf. When the response returns requires_reauth_for_publisher_tools: true, publisher mode is enabled on the team, and you must instruct the user to complete fresh OAuth consent and reconnect Presscart MCP to unlock publisher catalog tools (a token refresh alone is not enough). Call list_teams first if team_slug is unknown.',
+      inputSchema: z.object({
+        team_slug: teamSlugSchema,
+        name: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('Optional team name update submitted with the publisher application.'),
+        website_url: z
+          .string()
+          .trim()
+          .url()
+          .refine(value => /^https?:\/\//i.test(value), {
+            message: 'website_url must use http:// or https://.',
+          })
+          .optional()
+          .describe('Optional team website URL using http:// or https://.'),
+        team_type_id: uuidSchema.optional().describe('Optional team type UUID.'),
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.become_publisher,
+      annotations: updateTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'teams.update');
+      const { team_slug, ...applicationValues } = input;
+      const body = Object.fromEntries(
+        Object.entries(applicationValues).filter(([, value]) => value !== undefined)
+      );
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.post(teamRoute(team_slug, '/publisher-application'), body);
+      const sanitized = sanitizeSensitiveFields(response);
+      if (
+        isRecord(sanitized) &&
+        sanitized.requires_reauth_for_publisher_tools === true &&
+        (typeof sanitized.next_step !== 'string' || sanitized.next_step.trim().length === 0)
+      ) {
+        return jsonResult({
+          ...sanitized,
+          next_step: PUBLISHER_REAUTH_NEXT_STEP,
+        });
+      }
+      return jsonResult(sanitized);
+    }
+  );
+
+  server.registerTool(
+    'complete_onboarding',
+    {
+      title: 'Complete Onboarding',
+      description:
+        'Complete onboarding for a new Presscart team workspace and create its initial brand or person profile. Requires team_slug, team_name (at least 2 characters), and either team_type ("individual", "business", or "agency") or team_type_id. Onboarding can rename the team and regenerate its slug, so always adopt the returned team_slug and profile_id for all subsequent tool calls instead of reusing the pre-onboarding team_slug. Call list_teams first if team_slug is unknown.',
+      inputSchema: z
+        .object({
+          team_slug: teamSlugSchema,
+          team_name: z
+            .string()
+            .trim()
+            .min(2)
+            .describe('Display name for the team workspace (at least 2 characters).'),
+          team_type: onboardingTeamTypeSchema
+            .optional()
+            .describe(
+              'Team type preset: individual, business, or agency. Provide either team_type or team_type_id.'
+            ),
+          team_type_id: z
+            .string()
+            .trim()
+            .min(1)
+            .optional()
+            .describe('Team type ID. Provide either team_type or team_type_id.'),
+          website_url: z
+            .string()
+            .trim()
+            .min(1)
+            .optional()
+            .describe('Optional website URL for the team and initial profile.'),
+          primary_goals: profileListFieldSchema
+            .optional()
+            .describe('Optional list of primary goals for the workspace.'),
+          target_audience_ids: profileListFieldSchema
+            .optional()
+            .describe('Optional list of target audience tag IDs.'),
+          industry_tags: profileListFieldSchema
+            .optional()
+            .describe('Optional list of industry topic tag IDs or labels.'),
+          timezone: z
+            .string()
+            .trim()
+            .min(1)
+            .optional()
+            .describe('Optional IANA timezone string (e.g., America/New_York).'),
+        })
+        .refine(data => data.team_type !== undefined || data.team_type_id !== undefined, {
+          message: 'Provide either team_type or team_type_id.',
+          path: ['team_type'],
+        }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.complete_onboarding,
+      annotations: updateTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'teams.update');
+      if (input.team_type === undefined && input.team_type_id === undefined) {
+        throw new Error('Provide either team_type or team_type_id.');
+      }
+      const body = Object.fromEntries(
+        Object.entries(input).filter(([, value]) => value !== undefined)
+      );
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.post('/onboarding/complete', body);
+      return jsonResult(sanitizeSensitiveFields(response));
+    }
+  );
+
+  server.registerTool(
     'list_profiles',
     {
       title: 'List Profiles',
@@ -113,6 +237,51 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
       requirePermission(extra, options, 'profiles.read');
       const api = createPresscartApiClient(extra, options);
       const response = await api.get(teamRoute(input.team_slug, `/profiles/${input.profile_id}`));
+      return jsonResult(sanitizeSensitiveFields(response));
+    }
+  );
+
+  server.registerTool(
+    'create_profile',
+    {
+      title: 'Create Profile',
+      description:
+        'Create a new brand or person profile in a Presscart team workspace. Use only when the user explicitly asks to add a new profile (use update_profile to edit an existing profile). Call list_teams first if team_slug is unknown, and call list_profiles first to avoid creating duplicate profiles.',
+      inputSchema: z.object({
+        team_slug: teamSlugSchema,
+        name: z.string().trim().min(1).describe('Brand or person profile name.'),
+        website_url: z
+          .string()
+          .trim()
+          .min(1)
+          .describe('Profile website URL (e.g., https://acme.com).'),
+        overview: z.string().trim().min(1).describe('Concise overview of the brand or person.'),
+        products_and_services: z
+          .string()
+          .trim()
+          .min(1)
+          .describe('Summary of products, services, or offerings.'),
+        key_achievements: profileListFieldSchema
+          .min(1)
+          .describe('Non-empty list of notable achievements or milestones.'),
+        unique_value_propositions: profileListFieldSchema
+          .min(1)
+          .describe('Non-empty list of differentiators or unique value propositions.'),
+        industry: profileListFieldSchema
+          .min(1)
+          .describe('Non-empty list of industry labels (e.g., ["Fintech", "B2B SaaS"]).'),
+        target_audience: profileListFieldSchema
+          .min(1)
+          .describe('Non-empty list of target audience descriptions.'),
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.create_profile,
+      annotations: additiveWriteTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'profiles.create');
+      const { team_slug, ...profileValues } = input;
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.post(teamRoute(team_slug, '/profiles'), profileValues);
       return jsonResult(sanitizeSensitiveFields(response));
     }
   );

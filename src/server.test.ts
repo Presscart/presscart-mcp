@@ -500,13 +500,13 @@ async function startEdgePostHogFixture() {
   };
 }
 
-test('all 93 canonical tools and 10 directory tools declare object outputSchema and canonical server advertises instructions', async () => {
+test('all 97 canonical tools and 10 directory tools declare object outputSchema and canonical server advertises instructions', async () => {
   const canonical = await connectInMemoryClient(createPresscartMcpServer({}));
   try {
     assert.equal(canonical.client.getInstructions(), CANONICAL_SERVER_INSTRUCTIONS);
     const { tools } = await canonical.client.listTools();
     assert.equal(tools.length, LEGACY_TOOL_COUNT);
-    assert.equal(tools.length, 93);
+    assert.equal(tools.length, 97);
     for (const tool of tools) {
       assert.ok(tool.outputSchema, `${tool.name} must advertise an outputSchema`);
       assert.equal(tool.outputSchema.type, 'object', `${tool.name} outputSchema must be type object`);
@@ -546,7 +546,7 @@ test('role-filtered tools/list omits the exact 25 publisher-only tools for hasPu
   const expectedClientToolNames = LEGACY_TOOL_NAMES.filter(
     name => !PUBLISHER_ONLY_TOOL_NAMES.has(name),
   );
-  assert.equal(expectedClientToolNames.length, 68);
+  assert.equal(expectedClientToolNames.length, 72);
 
   const clientServer = createPresscartMcpServer({ hasPublisherTeam: false });
   const publisherServer = createPresscartMcpServer({ hasPublisherTeam: true });
@@ -566,36 +566,40 @@ test('role-filtered tools/list omits the exact 25 publisher-only tools for hasPu
     const publisherList = await publisherConn.client.listTools();
     const defaultList = await defaultConn.client.listTools();
 
-    assert.equal(clientList.tools.length, 68);
+    assert.equal(clientList.tools.length, 72);
     assert.deepEqual(
       clientList.tools.map(t => t.name),
       expectedClientToolNames,
     );
     // Cursor fallback path must also omit publisher-only tools in client mode.
     const clientCursorList = await clientConn.client.listTools({ cursor: 'page-2' });
-    assert.equal(clientCursorList.tools.length, 68);
+    assert.equal(clientCursorList.tools.length, 72);
     assert.deepEqual(
       clientCursorList.tools.map(t => t.name),
       expectedClientToolNames,
     );
-    assert.equal(publisherList.tools.length, 93);
+    assert.equal(publisherList.tools.length, 97);
     assert.deepEqual(
       publisherList.tools.map(t => t.name),
       LEGACY_TOOL_NAMES,
     );
-    assert.equal(defaultList.tools.length, 93);
+    assert.equal(defaultList.tools.length, 97);
     assert.deepEqual(
       defaultList.tools.map(t => t.name),
       LEGACY_TOOL_NAMES,
     );
 
-    // 4 shared/crossover tools MUST remain visible in buyer-only ('client') mode.
+    // Shared/crossover and lifecycle onboarding/quote tools MUST remain visible in buyer-only ('client') mode.
     const clientToolSet = new Set(clientList.tools.map(t => t.name));
     for (const sharedTool of [
       'list_tags',
       'list_disclaimers',
       'list_product_types',
       'get_publisher_onboarding_status',
+      'become_publisher',
+      'complete_onboarding',
+      'create_profile',
+      'quote_order',
     ]) {
       assert.equal(clientToolSet.has(sharedTool), true, `${sharedTool} must stay in client mode`);
     }
@@ -643,8 +647,8 @@ test('role-filtered tools/list omits the exact 25 publisher-only tools for hasPu
       createPresscartMcpServer({ hasPublisherTeam: true }),
     );
     try {
-      assert.equal((await secondClientConn.client.listTools()).tools.length, 68);
-      assert.equal((await secondAllConn.client.listTools()).tools.length, 93);
+      assert.equal((await secondClientConn.client.listTools()).tools.length, 72);
+      assert.equal((await secondAllConn.client.listTools()).tools.length, 97);
     } finally {
       await secondClientConn.close();
       await secondAllConn.close();
@@ -1647,6 +1651,56 @@ test('canonical output schemas align with backend API contracts and tighten reco
       dates_off: ['12/25/2026'],
     }).success,
     false,
+  );
+
+  // 8. New onboarding, publisher application, profile creation, and quote_order schemas parse cleanly and convert to Draft 2020-12 JSON Schema.
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.become_publisher.safeParse({
+      team: { id: 'team-1', slug: 'acme', is_publisher: true },
+      redirect_url: '/publisher/settings',
+      requires_reauth_for_publisher_tools: true,
+    }).success,
+    true,
+  );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.complete_onboarding.safeParse({
+      team_slug: 'acme-corp',
+      profile_id: 'prof-1',
+      message: 'Onboarding completed successfully',
+    }).success,
+    true,
+  );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.create_profile.safeParse({
+      id: 'prof-1',
+      team_id: 'team-1',
+      name: 'Acme Corp',
+      website_url: 'https://acme.com',
+      overview: 'Overview',
+      products_and_services: 'Services',
+      key_achievements: ['Milestone'],
+      unique_value_propositions: ['UVP'],
+      industry: ['Fintech'],
+      target_audience: ['CFOs'],
+      created_at: '2026-12-16T22:00:00.000Z',
+      updated_at: '2026-12-16T22:00:00.000Z',
+    }).success,
+    true,
+  );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.quote_order.safeParse({
+      line_items: [{ product_id: 'prod-1', quantity: 1, is_add_on: false }],
+      subtotal: 100,
+      discount: 0,
+      credits_applied: 0,
+      processing_fee: 3,
+      total: 103,
+      requires_approval: false,
+      payment_status: 'NOT_STARTED',
+      quoted_at: '2026-12-16T22:00:00.000Z',
+      is_estimate: true,
+    }).success,
+    true,
   );
 });
 

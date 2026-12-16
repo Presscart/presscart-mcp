@@ -426,3 +426,281 @@ test('update_profile evaluates founded_year upper bound at runtime across Dec 31
     /cannot be in the future/i
   );
 });
+
+test('become_publisher calls POST /teams/{slug}/publisher-application, strips sensitive fields, and adds OAuth re-auth next_step when required', async () => {
+  const teamTypeId = '11111111-2222-4333-8444-555555555555';
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        team: {
+          id: ids.teamId,
+          slug: 'raintech',
+          name: 'Raintech Media',
+          is_publisher: true,
+          billing_email: 'billing@raintech.example',
+          contact_email: 'contact@raintech.example',
+          stripe_customer_id: 'cus_secret_123',
+        },
+        redirect_url: '/publisher/settings',
+        requires_reauth_for_publisher_tools: true,
+      }),
+    async calls => {
+      const tool = getTool('become_publisher');
+      assert.equal(tool.config.annotations.readOnlyHint, false);
+      assert.equal(tool.config.annotations.destructiveHint, false);
+      assert.equal(tool.config.annotations.idempotentHint, false);
+      assert.match(tool.config.description, /fresh OAuth consent/i);
+      assert.match(tool.config.description, /token refresh alone is not enough/i);
+      assert.match(tool.config.description, /human-only/i);
+
+      // Rejects non-HTTP(S) website_url before calling fetch
+      assert.equal(
+        tool.config.inputSchema.safeParse({
+          team_slug: 'raintech',
+          website_url: 'javascript:alert(1)',
+        }).success,
+        false
+      );
+      assert.equal(
+        tool.config.inputSchema.safeParse({
+          team_slug: 'raintech',
+          team_type_id: 'not-a-uuid',
+        }).success,
+        false
+      );
+
+      const parsed = tool.config.inputSchema.parse({
+        team_slug: 'raintech',
+        name: 'Raintech Media',
+        website_url: 'https://raintech.example',
+        team_type_id: teamTypeId,
+      });
+      const result = await tool.handler(parsed, apiTokenExtra());
+
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.method, 'POST');
+      assert.equal(calls[0]?.url.pathname, '/teams/raintech/publisher-application');
+      assert.deepEqual(JSON.parse(String(calls[0]?.body ?? '{}')), {
+        name: 'Raintech Media',
+        website_url: 'https://raintech.example',
+        team_type_id: teamTypeId,
+      });
+
+      const output = toolOutput(result);
+      const keys = collectKeys(output);
+      assert.equal(keys.has('billing_email'), false);
+      assert.equal(keys.has('contact_email'), false);
+      assert.equal(keys.has('stripe_customer_id'), false);
+      assert.equal(output.redirect_url, '/publisher/settings');
+      assert.equal(output.requires_reauth_for_publisher_tools, true);
+      assert.match(String(output.next_step), /fresh OAuth consent/i);
+      assert.match(String(output.next_step), /token refresh alone is not enough/i);
+      assert.deepEqual(output.team, {
+        id: ids.teamId,
+        slug: 'raintech',
+        name: 'Raintech Media',
+        is_publisher: true,
+      });
+      assert.equal(tool.config.outputSchema?.safeParse(output).success, true);
+    }
+  );
+});
+
+test('become_publisher accepts empty optional application body and preserves response when re-auth is not required', async () => {
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        team: { id: ids.teamId, slug: 'raintech', is_publisher: true },
+        redirect_url: '/publisher/settings',
+        requires_reauth_for_publisher_tools: false,
+      }),
+    async calls => {
+      const tool = getTool('become_publisher');
+      const parsed = tool.config.inputSchema.parse({ team_slug: 'raintech' });
+      const result = await tool.handler(parsed, apiTokenExtra());
+
+      assert.equal(calls.length, 1);
+      assert.deepEqual(JSON.parse(String(calls[0]?.body ?? '{}')), {});
+      const output = toolOutput(result);
+      assert.equal(output.requires_reauth_for_publisher_tools, false);
+      assert.equal('next_step' in output, false);
+      assert.equal(tool.config.outputSchema?.safeParse(output).success, true);
+    }
+  );
+});
+
+test('complete_onboarding requires team_type or team_type_id, posts to /onboarding/complete, and instructs adopting returned slug and profile_id', async () => {
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        team_slug: 'acme-corp',
+        profile_id: ids.profileId,
+        message: 'Onboarding completed successfully',
+        billing_email: 'hidden@acme.example',
+      }),
+    async calls => {
+      const tool = getTool('complete_onboarding');
+      assert.equal(tool.config.annotations.readOnlyHint, false);
+      assert.equal(tool.config.annotations.destructiveHint, false);
+      assert.match(tool.config.description, /adopt the returned team_slug and profile_id/i);
+
+      // Rejects when neither team_type nor team_type_id is provided
+      const missingType = tool.config.inputSchema.safeParse({
+        team_slug: 'new-team',
+        team_name: 'Acme Corp',
+      });
+      assert.equal(missingType.success, false);
+
+      // Rejects invalid team_type enum value
+      const invalidType = tool.config.inputSchema.safeParse({
+        team_slug: 'new-team',
+        team_name: 'Acme Corp',
+        team_type: 'enterprise',
+      });
+      assert.equal(invalidType.success, false);
+
+      // Rejects team_name shorter than 2 characters
+      const shortName = tool.config.inputSchema.safeParse({
+        team_slug: 'new-team',
+        team_name: 'A',
+        team_type: 'business',
+      });
+      assert.equal(shortName.success, false);
+
+      assert.equal(calls.length, 0);
+
+      // Accepts team_type with optional metadata
+      const withType = tool.config.inputSchema.parse({
+        team_slug: 'new-team',
+        team_name: 'Acme Corp',
+        team_type: 'agency',
+        website_url: 'acme.com',
+        primary_goals: ['brand_awareness'],
+        target_audience_ids: ['aud-1'],
+        industry_tags: ['fintech'],
+        timezone: 'America/New_York',
+      });
+      const result1 = await tool.handler(withType, apiTokenExtra());
+
+      // Accepts team_type_id without team_type
+      const withTypeId = tool.config.inputSchema.parse({
+        team_slug: 'new-team',
+        team_name: 'Acme Corp',
+        team_type_id: 'type-uuid-1',
+      });
+      await tool.handler(withTypeId, apiTokenExtra());
+
+      assert.equal(calls.length, 2);
+      assert.equal(calls[0]?.method, 'POST');
+      assert.equal(calls[0]?.url.pathname, '/onboarding/complete');
+      assert.deepEqual(JSON.parse(String(calls[0]?.body ?? '{}')), {
+        team_slug: 'new-team',
+        team_name: 'Acme Corp',
+        team_type: 'agency',
+        website_url: 'acme.com',
+        primary_goals: ['brand_awareness'],
+        target_audience_ids: ['aud-1'],
+        industry_tags: ['fintech'],
+        timezone: 'America/New_York',
+      });
+      assert.deepEqual(JSON.parse(String(calls[1]?.body ?? '{}')), {
+        team_slug: 'new-team',
+        team_name: 'Acme Corp',
+        team_type_id: 'type-uuid-1',
+      });
+
+      const output = toolOutput(result1);
+      assert.equal(collectKeys(output).has('billing_email'), false);
+      assert.deepEqual(output, {
+        team_slug: 'acme-corp',
+        profile_id: ids.profileId,
+        message: 'Onboarding completed successfully',
+      });
+      assert.equal(tool.config.outputSchema?.safeParse(output).success, true);
+    }
+  );
+});
+
+test('create_profile posts required profile fields to /teams/{slug}/profiles as additiveWriteTool and strips sensitive fields', async () => {
+  const createdProfile = {
+    id: ids.profileId,
+    team_id: ids.teamId,
+    name: 'Acme Corp',
+    website_url: 'https://acme.com',
+    overview: 'Acme Corp automates finance operations.',
+    products_and_services: 'Invoice automation and reconciliation.',
+    key_achievements: ['Processed over $500M in invoices'],
+    unique_value_propositions: ['Built for mid-market finance teams'],
+    industry: ['Fintech', 'B2B SaaS'],
+    target_audience: ['CFOs', 'Finance operations teams'],
+    created_at: '2026-12-16T20:00:00.000Z',
+    updated_at: '2026-12-16T20:00:00.000Z',
+  };
+
+  await withStubbedFetch(
+    () =>
+      jsonResponse(
+        {
+          ...createdProfile,
+          contact_email: 'founder@acme.com',
+          stripe_customer_id: 'cus_secret',
+        },
+        201
+      ),
+    async calls => {
+      const tool = getTool('create_profile');
+      assert.equal(tool.config.annotations.readOnlyHint, false);
+      assert.equal(tool.config.annotations.destructiveHint, false);
+      assert.equal(tool.config.annotations.idempotentHint, false);
+
+      // Rejects empty required arrays before calling fetch
+      const invalidInput = tool.config.inputSchema.safeParse({
+        team_slug: 'raintech',
+        name: 'Acme Corp',
+        website_url: 'https://acme.com',
+        overview: 'Overview',
+        products_and_services: 'Services',
+        key_achievements: [],
+        unique_value_propositions: ['UVP'],
+        industry: ['Fintech'],
+        target_audience: ['CFOs'],
+      });
+      assert.equal(invalidInput.success, false);
+      assert.equal(calls.length, 0);
+
+      const parsed = tool.config.inputSchema.parse({
+        team_slug: 'raintech',
+        name: createdProfile.name,
+        website_url: createdProfile.website_url,
+        overview: createdProfile.overview,
+        products_and_services: createdProfile.products_and_services,
+        key_achievements: createdProfile.key_achievements,
+        unique_value_propositions: createdProfile.unique_value_propositions,
+        industry: createdProfile.industry,
+        target_audience: createdProfile.target_audience,
+      });
+      const result = await tool.handler(parsed, apiTokenExtra());
+
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.method, 'POST');
+      assert.equal(calls[0]?.url.pathname, '/teams/raintech/profiles');
+      assert.deepEqual(JSON.parse(String(calls[0]?.body ?? '{}')), {
+        name: createdProfile.name,
+        website_url: createdProfile.website_url,
+        overview: createdProfile.overview,
+        products_and_services: createdProfile.products_and_services,
+        key_achievements: createdProfile.key_achievements,
+        unique_value_propositions: createdProfile.unique_value_propositions,
+        industry: createdProfile.industry,
+        target_audience: createdProfile.target_audience,
+      });
+
+      const output = toolOutput(result);
+      const keys = collectKeys(output);
+      assert.equal(keys.has('contact_email'), false);
+      assert.equal(keys.has('stripe_customer_id'), false);
+      assert.deepEqual(output, createdProfile);
+      assert.equal(tool.config.outputSchema?.safeParse(output).success, true);
+    }
+  );
+});
