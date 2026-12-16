@@ -26,7 +26,9 @@ const outletChannelTypeSchema = channelTypeSchema.describe('Distribution channel
 const outletPlacementTypeSchema = placementTypeSchema
   .nullable()
   .optional()
-  .describe('Website placement type. Use null for non-website channels.');
+  .describe(
+    'Placement type for channels that support one (website placements, or BROADCAST_TV / DIGITAL_TV on OTHER channels). Use null when no placement type applies.'
+  );
 
 const channelPayloadSchema = {
   channel_type: outletChannelTypeSchema,
@@ -69,7 +71,7 @@ export function registerOutletChannelTools(server: McpServer, options: ServerOpt
     {
       title: 'Create Outlet Channel',
       description:
-        'Create a distribution channel for an outlet owned by the selected publisher team. Website channels should usually include placement_type, channel_url, do-follow settings, and disclaimer_id (call list_disclaimers first to look up valid active disclaimer_id UUIDs). Non-website channels should use placement_type=null. Presscart measures DR and DA itself, so they cannot be set here.',
+        'Create a distribution channel for an outlet owned by the selected publisher team. Website channels should usually include placement_type, channel_url, do-follow settings, and disclaimer_id (call list_disclaimers first to look up valid active disclaimer_id UUIDs). OTHER channels can use BROADCAST_TV or DIGITAL_TV; channels with no applicable placement type should use placement_type=null. Presscart measures DR and DA itself, so they cannot be set here.',
       inputSchema: z.object({
         team_slug: teamSlugSchema,
         outlet_id: uuidSchema,

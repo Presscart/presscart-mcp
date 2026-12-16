@@ -669,13 +669,13 @@ const baseOutletPayload = {
   tags: [{ tag_id: TAG_ID }],
 };
 
-test('create_outlet_channel and update_outlet_channel accept OTHER channel_type and LISTICLE placement_type', async () => {
+test('create_outlet_channel and update_outlet_channel accept OTHER channel_type with BROADCAST_TV/DIGITAL_TV and reject LISTICLE', async () => {
   const createRes = await callTool('create_outlet_channel', {
     team_slug: TEAM_SLUG,
     outlet_id: OUTLET_ID,
     channel_type: 'OTHER',
-    placement_type: 'LISTICLE',
-    channel_url: 'https://acmedaily.example/top-10',
+    placement_type: 'BROADCAST_TV',
+    channel_url: 'https://acmedaily.example/tv',
   });
 
   assert.notEqual(createRes.result.isError, true);
@@ -683,8 +683,8 @@ test('create_outlet_channel and update_outlet_channel accept OTHER channel_type 
   assert.equal(createRes.calls[0]?.url.pathname, `/teams/${TEAM_SLUG}/outlets/${OUTLET_ID}/channels`);
   assert.deepEqual(getJsonBody(createRes.calls[0]), {
     channel_type: 'OTHER',
-    placement_type: 'LISTICLE',
-    channel_url: 'https://acmedaily.example/top-10',
+    placement_type: 'BROADCAST_TV',
+    channel_url: 'https://acmedaily.example/tv',
   });
 
   const updateRes = await callTool('update_outlet_channel', {
@@ -692,7 +692,7 @@ test('create_outlet_channel and update_outlet_channel accept OTHER channel_type 
     outlet_id: OUTLET_ID,
     channel_id: CHANNEL_ID,
     channel_type: 'OTHER',
-    placement_type: 'LISTICLE',
+    placement_type: 'DIGITAL_TV',
   });
 
   assert.notEqual(updateRes.result.isError, true);
@@ -703,8 +703,26 @@ test('create_outlet_channel and update_outlet_channel accept OTHER channel_type 
   );
   assert.deepEqual(getJsonBody(updateRes.calls[0]), {
     channel_type: 'OTHER',
+    placement_type: 'DIGITAL_TV',
+  });
+
+  const invalidCreateRes = await callTool('create_outlet_channel', {
+    team_slug: TEAM_SLUG,
+    outlet_id: OUTLET_ID,
+    channel_type: 'WEBSITE',
     placement_type: 'LISTICLE',
   });
+  assert.equal(invalidCreateRes.result.isError, true);
+  assert.equal(invalidCreateRes.calls.length, 0);
+
+  const invalidUpdateRes = await callTool('update_outlet_channel', {
+    team_slug: TEAM_SLUG,
+    outlet_id: OUTLET_ID,
+    channel_id: CHANNEL_ID,
+    placement_type: 'LISTICLE',
+  });
+  assert.equal(invalidUpdateRes.result.isError, true);
+  assert.equal(invalidUpdateRes.calls.length, 0);
 });
 
 test('list_outlet_channels reads outlet channels from the publisher route', async () => {
