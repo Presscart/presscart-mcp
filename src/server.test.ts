@@ -1647,7 +1647,7 @@ test('canonical output schemas align with backend API contracts and tighten reco
       processing_fee: 3,
       total: 103,
       requires_approval: false,
-      payment_status: 'NOT_STARTED',
+      payment_status: 'UNPAID',
       quoted_at: '2026-12-16T22:00:00.000Z',
       is_estimate: true,
     }).success,

@@ -440,6 +440,9 @@ test('become_publisher calls POST /teams/{slug}/publisher-application, strips se
           billing_email: 'billing@raintech.example',
           contact_email: 'contact@raintech.example',
           stripe_customer_id: 'cus_secret_123',
+          internal_cost: 999,
+          vendor_cost: 500,
+          payment_url: 'https://checkout.presscart.test/secret',
         },
         redirect_url: '/publisher/settings',
         requires_reauth_for_publisher_tools: true,
@@ -491,6 +494,9 @@ test('become_publisher calls POST /teams/{slug}/publisher-application, strips se
       assert.equal(keys.has('billing_email'), false);
       assert.equal(keys.has('contact_email'), false);
       assert.equal(keys.has('stripe_customer_id'), false);
+      assert.equal(keys.has('internal_cost'), false);
+      assert.equal(keys.has('vendor_cost'), false);
+      assert.equal(keys.has('payment_url'), false);
       assert.equal(output.redirect_url, '/publisher/settings');
       assert.equal(output.requires_reauth_for_publisher_tools, true);
       assert.match(String(output.next_step), /fresh OAuth consent/i);
@@ -566,6 +572,49 @@ test('complete_onboarding requires team_type or team_type_id, posts to /onboardi
         team_type: 'business',
       });
       assert.equal(shortName.success, false);
+
+      // Rejects http:// website_url and overly large tag arrays matching backend limits
+      for (const badUrl of ['http://acme.com', 'http:acme.com', 'ftp://acme.com', 'https://127.0.0.1']) {
+        assert.equal(
+          tool.config.inputSchema.safeParse({
+            team_slug: 'new-team',
+            team_name: 'Acme Corp',
+            team_type: 'business',
+            website_url: badUrl,
+          }).success,
+          false,
+          `website_url ${badUrl} should be rejected`
+        );
+      }
+      assert.equal(
+        tool.config.inputSchema.safeParse({
+          team_slug: 'new-team',
+          team_name: 'Acme Corp',
+          team_type: 'business',
+          industry_tags: ['t1', 't2', 't3', 't4', 't5', 't6'],
+        }).success,
+        false
+      );
+      assert.equal(
+        tool.config.inputSchema.safeParse({
+          team_slug: 'new-team',
+          team_name: 'Acme Corp',
+          team_type: 'business',
+          target_audience_ids: ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8', 'a9'],
+        }).success,
+        false
+      );
+      assert.equal(
+        tool.config.inputSchema.safeParse({
+          team_slug: 'new-team',
+          team_name: 'Acme Corp',
+          team_type: 'business',
+          website_url: 'https://acme.com',
+          industry_tags: ['t1', 't2', 't3', 't4', 't5'],
+          target_audience_ids: ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8'],
+        }).success,
+        true
+      );
 
       assert.equal(calls.length, 0);
 
@@ -644,6 +693,9 @@ test('create_profile posts required profile fields to /teams/{slug}/profiles as 
           ...createdProfile,
           contact_email: 'founder@acme.com',
           stripe_customer_id: 'cus_secret',
+          internal_cost: 250,
+          vendor_cost: 120,
+          payment_url: 'https://checkout.presscart.test/profile-secret',
         },
         201
       ),
@@ -699,6 +751,9 @@ test('create_profile posts required profile fields to /teams/{slug}/profiles as 
       const keys = collectKeys(output);
       assert.equal(keys.has('contact_email'), false);
       assert.equal(keys.has('stripe_customer_id'), false);
+      assert.equal(keys.has('internal_cost'), false);
+      assert.equal(keys.has('vendor_cost'), false);
+      assert.equal(keys.has('payment_url'), false);
       assert.deepEqual(output, createdProfile);
       assert.equal(tool.config.outputSchema?.safeParse(output).success, true);
     }

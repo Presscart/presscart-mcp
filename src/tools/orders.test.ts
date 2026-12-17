@@ -1332,16 +1332,16 @@ test('quote_order calls POST /teams/{slug}/orders/quote as readOnlyTool, forward
             product_id: ids.productId,
             quantity: 1,
             is_add_on: false,
-            unit_price: 500,
-            total_price: 500,
+            price: 500,
+            internal_cost: 250,
+            vendor_cost: 200,
             stripe_price_id: 'price_quote_secret',
           },
           {
             product_id: ids.addOnProductId,
             quantity: 1,
             is_add_on: true,
-            unit_price: 150,
-            total_price: 150,
+            price: 150,
           },
         ],
         subtotal: 650,
@@ -1350,10 +1350,11 @@ test('quote_order calls POST /teams/{slug}/orders/quote as readOnlyTool, forward
         processing_fee: 13.5,
         total: 463.5,
         requires_approval: true,
-        payment_status: 'NOT_STARTED',
+        payment_status: 'PENDING_APPROVAL',
         quoted_at: '2026-12-16T22:00:00.000Z',
         is_estimate: true,
         checkout_link: 'https://app.presscart.test/orders/checkout/SHOULD_STRIP',
+        payment_url: 'https://checkout.presscart.test/SHOULD_STRIP',
         payment_intent_id: 'pi_quote_secret',
         billing_email: 'billing@example.com',
       }),
@@ -1361,6 +1362,8 @@ test('quote_order calls POST /teams/{slug}/orders/quote as readOnlyTool, forward
       const tool = getTool('quote_order');
       assert.equal(tool.config.annotations.readOnlyHint, true);
       assert.equal(tool.config.annotations.destructiveHint, false);
+      assert.match(tool.config.description, /lacks credits\.read/i);
+      assert.match(tool.config.description, /card-only estimate/i);
 
       const createOrderTool = getTool('create_order');
       assert.match(createOrderTool.config.description, /quote_order/);
@@ -1411,9 +1414,12 @@ test('quote_order calls POST /teams/{slug}/orders/quote as readOnlyTool, forward
       const keys = collectKeys(output);
       for (const forbidden of [
         'checkout_link',
+        'payment_url',
         'payment_intent_id',
         'stripe_price_id',
         'billing_email',
+        'internal_cost',
+        'vendor_cost',
       ]) {
         assert.equal(keys.has(forbidden), false, `${forbidden} should be stripped from quote_order`);
       }
@@ -1424,7 +1430,7 @@ test('quote_order calls POST /teams/{slug}/orders/quote as readOnlyTool, forward
       assert.equal(output.processing_fee, 13.5);
       assert.equal(output.total, 463.5);
       assert.equal(output.requires_approval, true);
-      assert.equal(output.payment_status, 'NOT_STARTED');
+      assert.equal(output.payment_status, 'PENDING_APPROVAL');
       assert.equal(output.quoted_at, '2026-12-16T22:00:00.000Z');
       assert.equal(output.is_estimate, true);
       assert.equal(tool.config.outputSchema?.safeParse(output).success, true);
@@ -1443,7 +1449,7 @@ test('quote_order omits apply_credits when undefined and rejects outlet_niche_id
         processing_fee: 3,
         total: 103,
         requires_approval: false,
-        payment_status: 'NOT_STARTED',
+        payment_status: 'UNPAID',
         quoted_at: '2026-12-16T22:00:00.000Z',
         is_estimate: true,
       }),
