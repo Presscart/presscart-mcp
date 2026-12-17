@@ -1322,3 +1322,170 @@ test('list_pending_swaps fetches profile pending swaps over OAuth, allowlists re
     }
   );
 });
+
+test('quote_order calls POST /teams/{slug}/orders/quote as readOnlyTool, forwards apply_credits and outlet_niche_id, and strips sensitive fields', async () => {
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        line_items: [
+          {
+            product_id: ids.productId,
+            quantity: 1,
+            is_add_on: false,
+            price: 500,
+            internal_cost: 250,
+            vendor_cost: 200,
+            stripe_price_id: 'price_quote_secret',
+          },
+          {
+            product_id: ids.addOnProductId,
+            quantity: 1,
+            is_add_on: true,
+            price: 150,
+          },
+        ],
+        subtotal: 650,
+        discount: 0,
+        credits_applied: 200,
+        processing_fee: 13.5,
+        total: 463.5,
+        requires_approval: true,
+        payment_status: 'PENDING_APPROVAL',
+        quoted_at: '2026-12-16T22:00:00.000Z',
+        is_estimate: true,
+        checkout_link: 'https://app.presscart.test/orders/checkout/SHOULD_STRIP',
+        payment_url: 'https://checkout.presscart.test/SHOULD_STRIP',
+        payment_intent_id: 'pi_quote_secret',
+        billing_email: 'billing@example.com',
+      }),
+    async calls => {
+      const tool = getTool('quote_order');
+      assert.equal(tool.config.annotations.readOnlyHint, true);
+      assert.equal(tool.config.annotations.destructiveHint, false);
+      assert.match(tool.config.description, /lacks credits\.read/i);
+      assert.match(tool.config.description, /card-only estimate/i);
+
+      const createOrderTool = getTool('create_order');
+      assert.match(createOrderTool.config.description, /quote_order/);
+
+      const parsedInput = tool.config.inputSchema.parse({
+        team_slug: 'raintech',
+        profile_id: ids.profileId,
+        apply_credits: true,
+        line_items: [
+          {
+            product_id: ids.productId,
+            quantity: 1,
+            is_add_on: false,
+            outlet_niche_id: ids.nicheId,
+          },
+          {
+            product_id: ids.addOnProductId,
+            quantity: 1,
+            is_add_on: true,
+          },
+        ],
+      });
+
+      const result = await tool.handler(parsedInput, apiTokenExtra());
+
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.method, 'POST');
+      assert.equal(calls[0]?.url.pathname, '/teams/raintech/orders/quote');
+      assert.deepEqual(JSON.parse(String(calls[0]?.body ?? '{}')), {
+        profile_id: ids.profileId,
+        apply_credits: true,
+        line_items: [
+          {
+            product_id: ids.productId,
+            quantity: 1,
+            is_add_on: false,
+            outlet_niche_id: ids.nicheId,
+          },
+          {
+            product_id: ids.addOnProductId,
+            quantity: 1,
+            is_add_on: true,
+          },
+        ],
+      });
+
+      const output = toolOutput(result);
+      const keys = collectKeys(output);
+      for (const forbidden of [
+        'checkout_link',
+        'payment_url',
+        'payment_intent_id',
+        'stripe_price_id',
+        'billing_email',
+        'internal_cost',
+        'vendor_cost',
+      ]) {
+        assert.equal(keys.has(forbidden), false, `${forbidden} should be stripped from quote_order`);
+      }
+
+      assert.equal(output.subtotal, 650);
+      assert.equal(output.discount, 0);
+      assert.equal(output.credits_applied, 200);
+      assert.equal(output.processing_fee, 13.5);
+      assert.equal(output.total, 463.5);
+      assert.equal(output.requires_approval, true);
+      assert.equal(output.payment_status, 'PENDING_APPROVAL');
+      assert.equal(output.quoted_at, '2026-12-16T22:00:00.000Z');
+      assert.equal(output.is_estimate, true);
+      assert.equal(tool.config.outputSchema?.safeParse(output).success, true);
+    }
+  );
+});
+
+test('quote_order omits apply_credits when undefined and rejects outlet_niche_id on add-on line items before calling fetch', async () => {
+  await withStubbedFetch(
+    () =>
+      jsonResponse({
+        line_items: [],
+        subtotal: 100,
+        discount: 0,
+        credits_applied: 0,
+        processing_fee: 3,
+        total: 103,
+        requires_approval: false,
+        payment_status: 'UNPAID',
+        quoted_at: '2026-12-16T22:00:00.000Z',
+        is_estimate: true,
+      }),
+    async calls => {
+      const tool = getTool('quote_order');
+
+      const invalidPayload = {
+        team_slug: 'raintech',
+        profile_id: ids.profileId,
+        line_items: [
+          {
+            product_id: ids.addOnProductId,
+            quantity: 1,
+            is_add_on: true,
+            outlet_niche_id: ids.nicheId,
+          },
+        ],
+      };
+      assert.equal(tool.config.inputSchema.safeParse(invalidPayload).success, false);
+      await assert.rejects(
+        () => tool.handler(invalidPayload, apiTokenExtra()),
+        /outlet_niche_id cannot be set on add-on/
+      );
+      assert.equal(calls.length, 0);
+
+      await tool.handler(
+        tool.config.inputSchema.parse({
+          team_slug: 'raintech',
+          profile_id: ids.profileId,
+          line_items: [{ product_id: ids.productId, quantity: 1, is_add_on: false }],
+        }),
+        apiTokenExtra()
+      );
+      assert.equal(calls.length, 1);
+      const sentBody = JSON.parse(String(calls[0]?.body ?? '{}')) as Record<string, unknown>;
+      assert.equal('apply_credits' in sentBody, false);
+    }
+  );
+});

@@ -764,7 +764,7 @@ function assertDeniedTeamLookupGuidance(text: string, label?: string) {
 test('buyer-only MCP server exposes list_publications and get_publication with strict filter JSON Schema and surfaces backend 403 permission denials cleanly', async () => {
   await withBuyerClient(async conn => {
     const { tools } = await conn.client.listTools();
-    assert.equal(tools.length, 63);
+    assert.equal(tools.length, 67);
     const listPubs = tools.find(t => t.name === 'list_publications');
     const getPub = tools.find(t => t.name === 'get_publication');
     assert.ok(listPubs, 'list_publications should be exposed in buyer-only mode');
