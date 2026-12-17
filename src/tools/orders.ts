@@ -92,7 +92,7 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Quote Order',
       description:
-        'Preview an authoritative Presscart order quote without creating an order or charging the team. Returns line_items, subtotal, discount, credits_applied, processing_fee, total, requires_approval, payment_status, quoted_at, and is_estimate. Call this before create_order so you can show the user the expected totals, 3% card processing fee vs. Team Credit coverage, and whether owner approval will be required before asking for confirmation. Uses the same line_items format as create_order: base publication items (is_add_on=false, optional outlet_niche_id) and matching add-on items (is_add_on=true, never with outlet_niche_id). All amounts are in Presscart USD dollars, not Stripe cents. Quotes are point-in-time estimates (is_estimate=true); final totals are locked when create_order runs.',
+        'Preview an authoritative Presscart order quote without creating an order or charging the team. Returns line_items, subtotal, discount, credits_applied, processing_fee, total, requires_approval, payment_status, quoted_at, and is_estimate. Call this before create_order so you can show the user the expected totals, 3% card processing fee vs. Team Credit coverage, and whether owner approval will be required before asking for confirmation. Uses the same line_items format as create_order: base publication items (is_add_on=false, optional outlet_niche_id) and matching add-on items (is_add_on=true, never with outlet_niche_id). All amounts are in Presscart USD dollars, not Stripe cents. When an MCP session lacks credits.read (and has no spend grant), quote_order returns a card-only estimate (credits_applied: 0). Quotes are point-in-time estimates (is_estimate=true); final totals are locked when create_order runs.',
       inputSchema: z.object({
         team_slug: teamSlugSchema,
         profile_id: uuidSchema,
@@ -112,7 +112,12 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
       const api = createPresscartApiClient(extra, options);
       const payload = buildOrderPayload(input);
       const response = await api.post(teamRoute(input.team_slug, '/orders/quote'), payload);
-      return jsonResult(sanitizeSensitiveFields(normalizePriceFields(response)));
+      return jsonResult(
+        sanitizeSensitiveFields(normalizePriceFields(response), {
+          stripPaymentUrl: true,
+          stripMarketplacePrivateFields: true,
+        })
+      );
     }
   );
 

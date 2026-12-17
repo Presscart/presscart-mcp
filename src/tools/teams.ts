@@ -18,6 +18,41 @@ import { paginationSchema, sortSchema, teamSlugSchema, uuidSchema } from './sche
 
 const profileListFieldSchema = z.array(z.string().trim().min(1));
 const onboardingTeamTypeSchema = z.enum(['individual', 'business', 'agency']);
+const HOSTNAME_LABEL_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/i;
+const IPV4_LITERAL_PATTERN =
+  /^(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)){3}$/;
+
+const STRICT_RESPONSE_SANITIZE_OPTIONS = {
+  stripPaymentUrl: true,
+  stripMarketplacePrivateFields: true,
+} as const;
+
+function isValidOnboardingWebsiteUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (
+    (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) && !/^https:\/\//i.test(trimmed)) ||
+    /^http:/i.test(trimmed) ||
+    /^(?:javascript|data|vbscript|file|ftp|mailto):/i.test(trimmed)
+  ) {
+    return false;
+  }
+
+  const candidate = /^https:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (IPV4_LITERAL_PATTERN.test(parsed.hostname)) return false;
+
+    return (
+      parsed.hostname.includes('.') &&
+      parsed.hostname.split('.').every(label => HOSTNAME_LABEL_PATTERN.test(label))
+    );
+  } catch {
+    return false;
+  }
+}
 
 const PUBLISHER_REAUTH_NEXT_STEP =
   'Publisher mode is now enabled on this team. Ask the user to complete fresh OAuth consent and reconnect Presscart MCP to unlock publisher catalog tools (a token refresh alone is not enough). Publisher agreement acceptance remains strictly human-only in the Presscart web app.';
@@ -107,7 +142,7 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
       );
       const api = createPresscartApiClient(extra, options);
       const response = await api.post(teamRoute(team_slug, '/publisher-application'), body);
-      const sanitized = sanitizeSensitiveFields(response);
+      const sanitized = sanitizeSensitiveFields(response, STRICT_RESPONSE_SANITIZE_OPTIONS);
       if (
         isRecord(sanitized) &&
         sanitized.requires_reauth_for_publisher_tools === true &&
@@ -151,17 +186,25 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
             .string()
             .trim()
             .min(1)
+            .refine(isValidOnboardingWebsiteUrl, {
+              message:
+                'website_url must be a valid HTTPS URL or bare domain (e.g., acme.com or https://acme.com); http:// is not allowed.',
+            })
             .optional()
-            .describe('Optional website URL for the team and initial profile.'),
+            .describe(
+              'Optional HTTPS website URL or bare domain (e.g., acme.com or https://acme.com; http:// is rejected).'
+            ),
           primary_goals: profileListFieldSchema
             .optional()
             .describe('Optional list of primary goals for the workspace.'),
           target_audience_ids: profileListFieldSchema
+            .max(8)
             .optional()
-            .describe('Optional list of target audience tag IDs.'),
+            .describe('Optional list of target audience tag IDs (max 8).'),
           industry_tags: profileListFieldSchema
+            .max(5)
             .optional()
-            .describe('Optional list of industry topic tag IDs or labels.'),
+            .describe('Optional list of industry topic tag IDs or labels (max 5).'),
           timezone: z
             .string()
             .trim()
@@ -186,7 +229,7 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
       );
       const api = createPresscartApiClient(extra, options);
       const response = await api.post('/onboarding/complete', body);
-      return jsonResult(sanitizeSensitiveFields(response));
+      return jsonResult(sanitizeSensitiveFields(response, STRICT_RESPONSE_SANITIZE_OPTIONS));
     }
   );
 
@@ -282,7 +325,7 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
       const { team_slug, ...profileValues } = input;
       const api = createPresscartApiClient(extra, options);
       const response = await api.post(teamRoute(team_slug, '/profiles'), profileValues);
-      return jsonResult(sanitizeSensitiveFields(response));
+      return jsonResult(sanitizeSensitiveFields(response, STRICT_RESPONSE_SANITIZE_OPTIONS));
     }
   );
 
