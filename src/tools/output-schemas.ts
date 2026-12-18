@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 /**
- * Reusable Zod v4 `z.looseObject(...)` output schemas for all 86 canonical `/mcp` tools.
+ * Reusable Zod v4 `z.looseObject(...)` output schemas for all 88 canonical `/mcp` tools.
  *
  * Upstream-passthrough schemas keep non-structural fields optional/nullish inside loose objects
  * while requiring known envelope and union-discriminator fields (`records`, `users`, `id`,
@@ -166,6 +166,13 @@ export const publisherScoreboardOutputSchema = z.looseObject({
 export const outletStatisticsOutputSchema = z.looseObject({
   total_records: z.number().nullish(),
   status_counts: z.record(z.string(), numericAmountSchema).nullish(),
+});
+
+export const outletPublishingScheduleOutputSchema = z.looseObject({
+  hold_ability: z.enum(['set_time', 'day_only', 'cannot_hold']).nullable(),
+  time_zone: z.string().nullable(),
+  weekly_days_off: z.array(z.number().int().min(0).max(6)),
+  dates_off: z.array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)),
 });
 
 export const outletAuthorizationOutputSchema = z.looseObject({
@@ -334,12 +341,14 @@ export const CANONICAL_TOOL_OUTPUT_SCHEMAS = Object.freeze({
   move_files: mutationResultOutputSchema,
   delete_attachment: mutationResultOutputSchema,
 
-  // Outlets (12)
+  // Outlets (14)
   list_outlets: paginatedListOutputSchema,
   get_outlet: entityOutputSchema,
   create_outlet: mutationResultOutputSchema,
   update_outlet: mutationResultOutputSchema,
   update_outlet_niche: mutationResultOutputSchema,
+  get_outlet_publishing_schedule: outletPublishingScheduleOutputSchema,
+  update_outlet_publishing_schedule: outletPublishingScheduleOutputSchema,
   get_outlet_statistics: outletStatisticsOutputSchema,
   start_outlet_domain_verification: mutationResultOutputSchema,
   verify_outlet_domain: mutationResultOutputSchema,

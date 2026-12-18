@@ -20,6 +20,7 @@ process.env.MCP_INTERNAL_AUTH_TOKEN = 'internal-token-placeholder';
 const { createPostHogMcpClient } = await import('../analytics.js');
 const { createPresscartMcpServer } = await import('../server.js');
 const { registerOutletTools } = await import('./outlets.js');
+const { CANONICAL_TOOL_OUTPUT_SCHEMAS } = await import('./output-schemas.js');
 
 const getTool = (name: string) => getRegisteredTool<ToolInputSchema>(registerOutletTools, name);
 
@@ -557,4 +558,420 @@ test('create_outlet and update_outlet accept payloads omitting is_indexed and st
       assert.equal(updateWithIndexed.is_indexed, false);
     }
   );
+});
+
+function buildIsoDates(count: number): string[] {
+  const dates: string[] = [];
+  const cursor = new Date(Date.UTC(2028, 0, 1));
+  for (let i = 0; i < count; i += 1) {
+    dates.push(cursor.toISOString().slice(0, 10));
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return dates;
+}
+
+test('get_outlet_publishing_schedule hits GET /teams/{slug}/outlets/{id}/publishing-schedule, validates inputs, and sanitizes sensitive fields', async () => {
+  const tool = getTool('get_outlet_publishing_schedule');
+  assert.equal(tool.config.title, 'Get Outlet Publishing Schedule');
+  assert.equal(tool.config.annotations.readOnlyHint, true);
+  assert.equal(tool.config.annotations.destructiveHint, false);
+  assert.equal(
+    tool.config.outputSchema,
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.get_outlet_publishing_schedule
+  );
+  assert.match(tool.config.description, /update_outlet_publishing_schedule/);
+  assert.match(tool.config.description, /PUT/);
+
+  const schema = toInputSchema(tool.config.inputSchema);
+  const outletId = '44444444-4444-4444-8444-444444444444';
+  assert.equal(schema.safeParse({ team_slug: '../other', outlet_id: outletId }).success, false);
+  assert.equal(schema.safeParse({ team_slug: 'acme\u0000media', outlet_id: outletId }).success, false);
+  assert.equal(schema.safeParse({ team_slug: 'acme-media', outlet_id: 'not-a-uuid' }).success, false);
+
+  const configuredSchedule = {
+    hold_ability: 'set_time',
+    time_zone: 'America/New_York',
+    weekly_days_off: [0, 6],
+    dates_off: ['2026-12-25'],
+  };
+  const unconfiguredSchedule = {
+    hold_ability: null,
+    time_zone: null,
+    weekly_days_off: [],
+    dates_off: [],
+  };
+
+  let callIndex = 0;
+  await withStubbedFetch(
+    () => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return jsonResponse({
+          ...configuredSchedule,
+          metadata: { internal: true },
+          stripe_account_id: 'acct_secret_placeholder',
+        });
+      }
+      return jsonResponse(unconfiguredSchedule);
+    },
+    async calls => {
+      const configuredResult = await tool.handler(
+        schema.parse({ team_slug: 'acme-media', outlet_id: outletId }) as Record<string, unknown>,
+        oauthExtra()
+      );
+      const unconfiguredResult = await tool.handler(
+        schema.parse({ team_slug: 'acme-media', outlet_id: outletId }) as Record<string, unknown>,
+        oauthExtra()
+      );
+
+      assert.equal(calls.length, 2);
+      assert.equal(calls[0]?.method, 'GET');
+      assert.equal(
+        calls[0]?.url.pathname,
+        `/teams/acme-media/outlets/${outletId}/publishing-schedule`
+      );
+      assert.equal(calls[0]?.url.search, '');
+      assert.equal(calls[0]?.headers.get('authorization'), 'Bearer internal-token-placeholder');
+      assert.equal(calls[0]?.headers.get('x-presscart-oauth-grant-id'), 'grant-1');
+
+      const configuredOutput = toolOutput(configuredResult);
+      assert.deepEqual(configuredOutput, configuredSchedule);
+      const keys = collectKeys(configuredOutput);
+      assert.equal(keys.has('metadata'), false);
+      assert.equal(keys.has('stripe_account_id'), false);
+
+      assert.deepEqual(toolOutput(unconfiguredResult), unconfiguredSchedule);
+    }
+  );
+});
+
+test('update_outlet_publishing_schedule hits PUT /teams/{slug}/outlets/{id}/publishing-schedule, deduplicates/sorts arrays, and normalizes cannot_hold time_zone to null', async () => {
+  const tool = getTool('update_outlet_publishing_schedule');
+  assert.equal(tool.config.title, 'Update Outlet Publishing Schedule');
+  assert.equal(tool.config.annotations.readOnlyHint, false);
+  assert.equal(tool.config.annotations.destructiveHint, false);
+  assert.equal(
+    tool.config.outputSchema,
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.update_outlet_publishing_schedule
+  );
+  assert.match(tool.config.description, /PUT/);
+  assert.match(tool.config.description, /get_outlet_publishing_schedule/);
+  assert.match(tool.config.description, /set_time/);
+  assert.match(tool.config.description, /day_only/);
+  assert.match(tool.config.description, /cannot_hold/);
+  assert.match(tool.config.description, /0 = Sunday/i);
+  assert.match(tool.config.description, /6 = Saturday/i);
+  assert.match(tool.config.description, /IANA/);
+
+  const schema = toInputSchema(tool.config.inputSchema);
+  const outletId = '55555555-5555-4555-8555-555555555555';
+
+  await withStubbedFetch(
+    request => {
+      const sent = JSON.parse(String(request.body)) as Record<string, unknown>;
+      return jsonResponse({ ...sent, metadata: { internal: true } });
+    },
+    async calls => {
+      // 1. set_time with unsorted/duplicate weekly_days_off & dates_off + padded IANA tz + leap day
+      const setTimeRes = await tool.handler(
+        schema.parse({
+          team_slug: 'acme-media',
+          outlet_id: outletId,
+          hold_ability: 'set_time',
+          time_zone: '  America/New_York  ',
+          weekly_days_off: [6, 0, 6, 3, 0],
+          dates_off: ['2028-12-25', '2028-02-29', '2028-01-01', '2028-12-25'],
+        }) as Record<string, unknown>,
+        oauthExtra()
+      );
+
+      // 2. day_only with null time_zone
+      await tool.handler(
+        schema.parse({
+          team_slug: 'acme-media',
+          outlet_id: outletId,
+          hold_ability: 'day_only',
+          time_zone: null,
+          weekly_days_off: [0, 6],
+          dates_off: [],
+        }) as Record<string, unknown>,
+        oauthExtra()
+      );
+
+      // 3. cannot_hold normalizes any non-null time_zone (valid or arbitrary) to null
+      await tool.handler(
+        schema.parse({
+          team_slug: 'acme-media',
+          outlet_id: outletId,
+          hold_ability: 'cannot_hold',
+          time_zone: 'Europe/London',
+          weekly_days_off: [],
+          dates_off: [],
+        }) as Record<string, unknown>,
+        oauthExtra()
+      );
+      await tool.handler(
+        schema.parse({
+          team_slug: 'acme-media',
+          outlet_id: outletId,
+          hold_ability: 'cannot_hold',
+          time_zone: 'Mars/Olympus',
+          weekly_days_off: [],
+          dates_off: [],
+        }) as Record<string, unknown>,
+        oauthExtra()
+      );
+
+      // 4. null hold_ability clears configuration (also accepts 366 unique dates + duplicates and deduplicates to 366)
+      const allLeapYearDates = buildIsoDates(366);
+      await tool.handler(
+        schema.parse({
+          team_slug: 'acme-media',
+          outlet_id: outletId,
+          hold_ability: null,
+          time_zone: null,
+          weekly_days_off: [0, 1, 2, 3, 4, 5, 0],
+          dates_off: [...allLeapYearDates, allLeapYearDates[0]!, allLeapYearDates[10]!],
+        }) as Record<string, unknown>,
+        oauthExtra()
+      );
+
+      assert.equal(calls.length, 5);
+      for (const call of calls) {
+        assert.equal(call.method, 'PUT');
+        assert.equal(
+          call.url.pathname,
+          `/teams/acme-media/outlets/${outletId}/publishing-schedule`
+        );
+        assert.equal(call.headers.get('authorization'), 'Bearer internal-token-placeholder');
+        assert.equal(call.headers.get('x-presscart-oauth-grant-id'), 'grant-1');
+      }
+
+      assert.deepEqual(JSON.parse(String(calls[0]?.body)), {
+        hold_ability: 'set_time',
+        time_zone: 'America/New_York',
+        weekly_days_off: [0, 3, 6],
+        dates_off: ['2028-01-01', '2028-02-29', '2028-12-25'],
+      });
+      const setTimeOutput = toolOutput(setTimeRes);
+      assert.deepEqual(setTimeOutput, {
+        hold_ability: 'set_time',
+        time_zone: 'America/New_York',
+        weekly_days_off: [0, 3, 6],
+        dates_off: ['2028-01-01', '2028-02-29', '2028-12-25'],
+      });
+      assert.equal(collectKeys(setTimeOutput).has('metadata'), false);
+
+      assert.deepEqual(JSON.parse(String(calls[1]?.body)), {
+        hold_ability: 'day_only',
+        time_zone: null,
+        weekly_days_off: [0, 6],
+        dates_off: [],
+      });
+
+      assert.deepEqual(JSON.parse(String(calls[2]?.body)), {
+        hold_ability: 'cannot_hold',
+        time_zone: null,
+        weekly_days_off: [],
+        dates_off: [],
+      });
+
+      assert.deepEqual(JSON.parse(String(calls[3]?.body)), {
+        hold_ability: 'cannot_hold',
+        time_zone: null,
+        weekly_days_off: [],
+        dates_off: [],
+      });
+
+      assert.deepEqual(JSON.parse(String(calls[4]?.body)), {
+        hold_ability: null,
+        time_zone: null,
+        weekly_days_off: [0, 1, 2, 3, 4, 5],
+        dates_off: allLeapYearDates,
+      });
+    }
+  );
+});
+
+test('update_outlet_publishing_schedule schema rejects invalid schedules at the MCP input boundary', () => {
+  const tool = getTool('update_outlet_publishing_schedule');
+  const schema = toInputSchema(tool.config.inputSchema);
+  const outletId = '66666666-6666-4666-8666-666666666666';
+
+  const validBase = {
+    team_slug: 'acme-media',
+    outlet_id: outletId,
+    hold_ability: 'day_only',
+    time_zone: 'America/New_York',
+    weekly_days_off: [0, 6],
+    dates_off: ['2026-12-25'],
+  };
+
+  assert.equal(schema.safeParse(validBase).success, true);
+  assert.equal(schema.safeParse({ ...validBase, time_zone: 'UTC' }).success, true);
+  assert.equal(schema.safeParse({ ...validBase, time_zone: '  Europe/London  ' }).success, true);
+  // 366 distinct dates + duplicates are accepted because deduplication happens before enforcing the 366 cap.
+  const dates366 = buildIsoDates(366);
+  assert.equal(
+    schema.safeParse({ ...validBase, dates_off: [...dates366, dates366[0]!] }).success,
+    true
+  );
+  // cannot_hold skips time_zone validation because the handler normalizes time_zone to null.
+  for (const tz of [null, 'Europe/London', 'Mars/Olympus', 'EST', '']) {
+    assert.equal(
+      schema.safeParse({ ...validBase, hold_ability: 'cannot_hold', time_zone: tz }).success,
+      true,
+      `expected valid cannot_hold with time_zone=${String(tz)}`
+    );
+  }
+
+  const rejectedTimeZones = [
+    'EST',
+    'GMT',
+    'US/Eastern',
+    'america/new_york',
+    'America/NEW_YORK',
+    'Invalid/Zone',
+    'Not/A_Zone',
+  ];
+
+  const invalidCases: Array<[string, Record<string, unknown>]> = [
+    ['set_time with null time_zone', { ...validBase, hold_ability: 'set_time', time_zone: null }],
+    ...(['set_time', 'day_only', null] as const).flatMap(holdAbility =>
+      rejectedTimeZones.map(
+        (tz): [string, Record<string, unknown>] => [
+          `${String(holdAbility)} rejects ${tz}`,
+          { ...validBase, hold_ability: holdAbility, time_zone: tz },
+        ]
+      )
+    ),
+    ['numeric UTC offset instead of IANA name', { ...validBase, time_zone: '+05:00' }],
+    ['negative UTC offset instead of IANA name', { ...validBase, time_zone: '-05:00' }],
+    ['empty string time_zone', { ...validBase, time_zone: '' }],
+    ['whitespace time_zone', { ...validBase, time_zone: '   ' }],
+    ['time_zone longer than 100 chars', { ...validBase, time_zone: `America/${'A'.repeat(95)}` }],
+    ['null byte in time_zone', { ...validBase, time_zone: 'America/New_York\u0000' }],
+    ['invalid hold_ability', { ...validBase, hold_ability: 'instant' }],
+    ['all 7 days off', { ...validBase, weekly_days_off: [0, 1, 2, 3, 4, 5, 6] }],
+    ['all 7 days off with duplicates', { ...validBase, weekly_days_off: [0, 1, 2, 3, 4, 5, 6, 0] }],
+    ['negative weekday', { ...validBase, weekly_days_off: [-1] }],
+    ['weekday 7 out of bounds', { ...validBase, weekly_days_off: [7] }],
+    ['non-integer weekday', { ...validBase, weekly_days_off: [1.5] }],
+    ['impossible date 2027-02-31', { ...validBase, dates_off: ['2027-02-31'] }],
+    ['non-leap Feb 29 (2026)', { ...validBase, dates_off: ['2026-02-29'] }],
+    ['impossible April 31', { ...validBase, dates_off: ['2026-04-31'] }],
+    ['year 0050 rejected by Date.UTC calendar validation', { ...validBase, dates_off: ['0050-01-15'] }],
+    ['year 0000 rejected by Date.UTC calendar validation', { ...validBase, dates_off: ['0000-01-01'] }],
+    ['year 0099 rejected by Date.UTC calendar validation', { ...validBase, dates_off: ['0099-12-31'] }],
+    ['month 13', { ...validBase, dates_off: ['2026-13-01'] }],
+    ['day 00', { ...validBase, dates_off: ['2026-01-00'] }],
+    ['non-ISO date format', { ...validBase, dates_off: ['12/25/2026'] }],
+    ['null byte in date', { ...validBase, dates_off: ['2026-12-25\u0000'] }],
+    ['more than 366 distinct dates off', { ...validBase, dates_off: buildIsoDates(367) }],
+    ['invalid outlet_id', { ...validBase, outlet_id: 'not-a-uuid' }],
+    ['null byte in outlet_id', { ...validBase, outlet_id: `${outletId}\u0000` }],
+    ['invalid team_slug', { ...validBase, team_slug: '../escape' }],
+    ['missing weekly_days_off', { team_slug: 'acme-media', outlet_id: outletId, hold_ability: 'day_only', time_zone: null, dates_off: [] }],
+    ['missing dates_off', { team_slug: 'acme-media', outlet_id: outletId, hold_ability: 'day_only', time_zone: null, weekly_days_off: [] }],
+  ];
+
+  for (const [label, payload] of invalidCases) {
+    assert.equal(schema.safeParse(payload).success, false, `expected invalid: ${label}`);
+  }
+});
+
+test('outlet publishing schedule tools work over in-memory McpServer with PostHog analytics enabled', async () => {
+  const analytics = createPostHogMcpClient({
+    apiKey: 'phc_test_schedule_key',
+    host: 'https://posthog.presscart.test',
+  });
+  const server = createPresscartMcpServer(
+    { getSessionAuthInfo: () => oauthExtra().authInfo, hasPublisherTeam: true },
+    analytics
+  );
+  const { client, close } = await connectInMemoryClient(server);
+  const outletId = '77777777-7777-4777-8777-777777777777';
+
+  try {
+    await withStubbedFetch(
+      request => {
+        if (request.url.origin === 'https://posthog.presscart.test') {
+          return jsonResponse({ status: 1, results: {} });
+        }
+        if (request.method === 'GET') {
+          return jsonResponse({
+            hold_ability: null,
+            time_zone: null,
+            weekly_days_off: [],
+            dates_off: [],
+          });
+        }
+        return jsonResponse(JSON.parse(String(request.body)));
+      },
+      async calls => {
+        const getResult = await client.callTool({
+          name: 'get_outlet_publishing_schedule',
+          arguments: {
+            team_slug: 'acme-media',
+            outlet_id: outletId,
+            context: 'Read publishing schedule',
+          },
+        });
+        assert.notEqual(getResult.isError, true);
+        assert.deepEqual(getResult.structuredContent, {
+          hold_ability: null,
+          time_zone: null,
+          weekly_days_off: [],
+          dates_off: [],
+        });
+
+        const invalidUpdate = await client.callTool({
+          name: 'update_outlet_publishing_schedule',
+          arguments: {
+            team_slug: 'acme-media',
+            outlet_id: outletId,
+            hold_ability: 'set_time',
+            time_zone: null,
+            weekly_days_off: [],
+            dates_off: [],
+            context: 'Try invalid schedule',
+          },
+        });
+        assert.equal(invalidUpdate.isError, true);
+
+        const validUpdate = await client.callTool({
+          name: 'update_outlet_publishing_schedule',
+          arguments: {
+            team_slug: 'acme-media',
+            outlet_id: outletId,
+            hold_ability: 'set_time',
+            time_zone: 'America/New_York',
+            weekly_days_off: [6, 0],
+            dates_off: ['2026-12-25', '2026-07-04'],
+            context: 'Configure schedule',
+            llm_model: 'claude-sonnet-4-6',
+            conversation_id: 'ses_sched_1',
+          },
+        });
+        assert.notEqual(validUpdate.isError, true);
+        assert.deepEqual(validUpdate.structuredContent, {
+          hold_ability: 'set_time',
+          time_zone: 'America/New_York',
+          weekly_days_off: [0, 6],
+          dates_off: ['2026-07-04', '2026-12-25'],
+        });
+
+        const presscartCalls = calls.filter(c => c.url.origin === 'https://api.presscart.test');
+        assert.equal(presscartCalls.length, 2);
+      }
+    );
+  } finally {
+    await close();
+    await withStubbedFetch(
+      () => jsonResponse({ status: 1, results: {} }),
+      async () => {
+        await analytics.shutdown();
+      }
+    );
+  }
 });
