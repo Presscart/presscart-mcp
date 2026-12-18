@@ -263,12 +263,12 @@ Summarize the user's Presscart campaigns, article progress, comments, and publis
 
 const MANAGE_PUBLISHER_CATALOG_SKILL = `---
 name: manage-publisher-catalog
-description: "Guide publisher teams through Presscart onboarding, in-app publisher agreement checks, outlet creation and domain or letter verification, distribution channels (including OTHER, BROADCAST_TV, and DIGITAL_TV), product catalog management, and informational-only niche restrictions."
+description: "Guide publisher teams through Presscart onboarding, in-app publisher agreement checks, outlet creation and domain or letter verification, outlet publishing schedules, distribution channels (including OTHER, BROADCAST_TV, and DIGITAL_TV), product catalog management, and informational-only niche restrictions."
 ---
 
 # Manage publisher catalog
 
-Manage a publisher team's onboarding, outlets, ownership verification, distribution channels, products, and editorial niche restrictions in Presscart. Requires a publisher team (\`is_publisher=true\`).
+Manage a publisher team's onboarding, outlets, ownership verification, publishing schedules, distribution channels, products, and editorial niche restrictions in Presscart. Requires a publisher team (\`is_publisher=true\`).
 
 ## Tools
 
@@ -278,6 +278,7 @@ Manage a publisher team's onboarding, outlets, ownership verification, distribut
 | \`get_publisher_onboarding_status\`, \`get_publisher_agreement_status\` | Check publisher approval, agreement acceptance, and outlet onboarding state |
 | \`list_tags\`, \`list_disclaimers\`, \`list_product_types\` | Look up active-only tag UUIDs, active disclaimer UUIDs, and product type UUIDs |
 | \`list_outlets\`, \`get_outlet\`, \`create_outlet\`, \`update_outlet\` | Manage publisher-owned outlets and submit for review |
+| \`get_outlet_publishing_schedule\`, \`update_outlet_publishing_schedule\` | Read or replace an outlet's publishing schedule (hold ability, IANA time zone, weekly days off, and blackout dates) |
 | \`start_outlet_domain_verification\`, \`verify_outlet_domain\` | Run DNS TXT, meta tag, or HTML file domain ownership verification |
 | \`get_outlet_authorization\`, \`submit_outlet_authorization\` | Check or submit signed authorization letters when domain verification isn't possible |
 | \`list_outlet_channels\`, \`create_outlet_channel\`, \`update_outlet_channel\`, \`delete_outlet_channel\` | Manage distribution channels (supports \`OTHER\`, \`BROADCAST_TV\`, and \`DIGITAL_TV\`) |
@@ -319,6 +320,12 @@ Manage a publisher team's onboarding, outlets, ownership verification, distribut
 
 - \`update_outlet_niche\` accepts **only** \`{ acceptance, notes }\` (\`YES\`, \`MAYBE\`, \`NO\`, or \`null\`; notes 1-2000 chars or \`null\`). Publishers cannot set \`offered\` or paid niche pricing via MCP.
 - Warn before setting \`acceptance\` to \`NO\` or \`null\`: doing so automatically withdraws any existing Presscart-configured paid add-on for that niche and queues repricing for unpaid orders.
+
+## Outlet publishing schedules
+
+- **\`update_outlet_publishing_schedule\` uses PUT (full replace):** Always call \`get_outlet_publishing_schedule\` first and include every existing setting you want to keep (\`hold_ability\`, \`time_zone\`, \`weekly_days_off\`, and \`dates_off\`).
+- \`hold_ability\` values: \`set_time\` (can hold a specific date and time; **requires** a valid non-null IANA \`time_zone\` such as \`America/New_York\` or \`UTC\`), \`day_only\` (can hold a specific day; \`time_zone\` may be a valid IANA zone or \`null\`), \`cannot_hold\` (cannot hold publication dates; \`time_zone\` is normalized to \`null\`), or \`null\` (not configured).
+- \`weekly_days_off\` takes weekday integers \`0\` (Sunday) through \`6\` (Saturday); at least one day of the week must remain available (all 7 days cannot be off). \`dates_off\` takes up to 366 real ISO calendar dates (\`YYYY-MM-DD\`). Both arrays are deduplicated and sorted before saving.
 `;
 
 const TRACK_PUBLISHER_FULFILLMENT_AND_EARNINGS_SKILL = `---
