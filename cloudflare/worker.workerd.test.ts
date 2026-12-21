@@ -1065,7 +1065,7 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
       const publisherToolsRes = await postModern('/mcp', 'tools/list', publisherToken, {}, 3);
       assert.equal(publisherToolsRes.status, 200);
       const publisherTools = publisherToolsRes.body.result?.tools as Array<{ name: string }>;
-      assert.equal(publisherTools.length, 86);
+      assert.equal(publisherTools.length, 88);
 
       const openaiToolsRes = await postModern('/mcp/openai', 'tools/list', openaiToken, {}, 4);
       assert.equal(openaiToolsRes.status, 200);

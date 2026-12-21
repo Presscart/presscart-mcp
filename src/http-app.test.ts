@@ -42,7 +42,7 @@ const API_TOKEN = 'api-token-placeholder';
 const TEAM_ID = '0b6b1a52-7c0e-4a39-9d55-1f6a3c0f0a01';
 const MCP_SERVER_URL = new URL('https://mcp.presscart.test/mcp');
 const ALLOWED_ORIGIN = 'https://mcp.presscart.test';
-const CLIENT_ONLY_TOOL_COUNT = LEGACY_TOOL_COUNT - 23;
+const CLIENT_ONLY_TOOL_COUNT = LEGACY_TOOL_COUNT - 25;
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
@@ -166,7 +166,7 @@ test(`stateless /mcp serves 2025-11-25 initialize, lists ${LEGACY_TOOL_COUNT} to
   assert.equal(del.status, 405);
 });
 
-test('MCP 2026-07-28 serves server/discover, role-filtered tools/list (63 vs 86), Skills over MCP, and cacheHints', async () => {
+test('MCP 2026-07-28 serves server/discover, role-filtered tools/list (63 vs 88), Skills over MCP, and cacheHints', async () => {
   const api = stubApi();
   const { base } = await start(
     baseConfig({
@@ -203,7 +203,7 @@ test('MCP 2026-07-28 serves server/discover, role-filtered tools/list (63 vs 86)
   assert.equal(buyerToolsResult.ttlMs, 60_000);
   assert.equal(buyerToolsResult.cacheScope, 'private');
 
-  // Publisher user and claimless token see all 86 tools
+  // Publisher user and claimless token see all 88 tools
   for (const token of ['publisher-user', 'legacy-claimless']) {
     const allToolsResp = await sendModernMcp(base, '/mcp', 'tools/list', {}, {
       authorization: `Bearer ${token}`,
@@ -690,7 +690,7 @@ test('OAuth discovery regression: anonymous /mcp is challenged with the path-spe
     resource_name: 'Presscart MCP',
   });
 
-  // 4. Authenticated callers enumerate tools: 63 for a buyer-only account, all 86 for a publisher.
+  // 4. Authenticated callers enumerate tools: 63 for a buyer-only account, all 88 for a publisher.
   const buyerTools = await listToolNames(base, '/mcp', { authorization: 'Bearer buyer-only' });
   assert.equal(buyerTools.length, CLIENT_ONLY_TOOL_COUNT);
   assert.equal(CLIENT_ONLY_TOOL_COUNT, 63);
@@ -701,7 +701,7 @@ test('OAuth discovery regression: anonymous /mcp is challenged with the path-spe
 
   const publisherTools = await listToolNames(base, '/mcp', { authorization: 'Bearer publisher-user' });
   assert.equal(publisherTools.length, LEGACY_TOOL_COUNT);
-  assert.equal(LEGACY_TOOL_COUNT, 86);
+  assert.equal(LEGACY_TOOL_COUNT, 88);
   assert.ok(publisherTools.includes('list_outlets'));
 
   const modernBuyerTools = await sendModernMcp(base, '/mcp', 'tools/list', {}, {

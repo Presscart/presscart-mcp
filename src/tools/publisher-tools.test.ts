@@ -1733,3 +1733,280 @@ test('get_publisher_onboarding_status does not mark onboarding complete when an 
   assert.match(nextStep, /remaining draft or pending outlets/i);
   assert.doesNotMatch(nextStep, /onboarding is complete/i);
 });
+
+test('get_outlet_publishing_schedule reads configured and unconfigured schedules from the publisher route', async () => {
+  const configured = {
+    hold_ability: 'set_time',
+    time_zone: 'America/New_York',
+    weekly_days_off: [0, 6],
+    dates_off: ['2026-12-25'],
+  };
+  const { result, calls } = await callTool(
+    'get_outlet_publishing_schedule',
+    { team_slug: TEAM_SLUG, outlet_id: OUTLET_ID },
+    () => jsonResponse({ ...configured, stripe_account_id: 'acct_secret_123' })
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.method, 'GET');
+  assert.equal(
+    calls[0]?.url.pathname,
+    `/teams/${TEAM_SLUG}/outlets/${OUTLET_ID}/publishing-schedule`
+  );
+  assert.deepEqual(result.structuredContent, configured);
+  assert.doesNotMatch(readTextContent(result), /acct_secret_123/);
+
+  const unconfigured = {
+    hold_ability: null,
+    time_zone: null,
+    weekly_days_off: [],
+    dates_off: [],
+  };
+  const emptyRes = await callTool(
+    'get_outlet_publishing_schedule',
+    { team_slug: TEAM_SLUG, outlet_id: OUTLET_ID },
+    () => jsonResponse(unconfigured)
+  );
+  assert.notEqual(emptyRes.result.isError, true);
+  assert.deepEqual(emptyRes.result.structuredContent, unconfigured);
+});
+
+test('update_outlet_publishing_schedule sends PUT with deduplicated/sorted fields and normalizes cannot_hold time_zone to null', async () => {
+  const { result, calls } = await callTool(
+    'update_outlet_publishing_schedule',
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      hold_ability: 'set_time',
+      time_zone: 'America/New_York',
+      weekly_days_off: [6, 0, 6],
+      dates_off: ['2026-12-25', '2026-07-04', '2026-12-25'],
+    },
+    call => jsonResponse(getJsonBody(call))
+  );
+
+  assert.notEqual(result.isError, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.method, 'PUT');
+  assert.equal(
+    calls[0]?.url.pathname,
+    `/teams/${TEAM_SLUG}/outlets/${OUTLET_ID}/publishing-schedule`
+  );
+  assert.deepEqual(getJsonBody(calls[0]), {
+    hold_ability: 'set_time',
+    time_zone: 'America/New_York',
+    weekly_days_off: [0, 6],
+    dates_off: ['2026-07-04', '2026-12-25'],
+  });
+  assert.deepEqual(result.structuredContent, {
+    hold_ability: 'set_time',
+    time_zone: 'America/New_York',
+    weekly_days_off: [0, 6],
+    dates_off: ['2026-07-04', '2026-12-25'],
+  });
+
+  const cannotHold = await callTool(
+    'update_outlet_publishing_schedule',
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      hold_ability: 'cannot_hold',
+      time_zone: 'America/New_York',
+      weekly_days_off: [0],
+      dates_off: [],
+    },
+    call => jsonResponse(getJsonBody(call))
+  );
+  assert.notEqual(cannotHold.result.isError, true);
+  assert.deepEqual(getJsonBody(cannotHold.calls[0]), {
+    hold_ability: 'cannot_hold',
+    time_zone: null,
+    weekly_days_off: [0],
+    dates_off: [],
+  });
+
+  const cannotHoldArbitraryTz = await callTool(
+    'update_outlet_publishing_schedule',
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      hold_ability: 'cannot_hold',
+      time_zone: 'EST',
+      weekly_days_off: [],
+      dates_off: [],
+    },
+    call => jsonResponse(getJsonBody(call))
+  );
+  assert.notEqual(cannotHoldArbitraryTz.result.isError, true);
+  assert.deepEqual(getJsonBody(cannotHoldArbitraryTz.calls[0]), {
+    hold_ability: 'cannot_hold',
+    time_zone: null,
+    weekly_days_off: [],
+    dates_off: [],
+  });
+
+  // 366 distinct dates + a duplicate (367 total items) deduplicate to 366 on the wire.
+  const distinct366: string[] = [];
+  const cursor = new Date(Date.UTC(2028, 0, 1));
+  for (let i = 0; i < 366; i += 1) {
+    distinct366.push(cursor.toISOString().slice(0, 10));
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  const deduplicatedMax = await callTool(
+    'update_outlet_publishing_schedule',
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      hold_ability: 'day_only',
+      time_zone: 'UTC',
+      weekly_days_off: [],
+      dates_off: [...distinct366, distinct366[0]!],
+    },
+    call => jsonResponse(getJsonBody(call))
+  );
+  assert.notEqual(deduplicatedMax.result.isError, true);
+  assert.deepEqual(getJsonBody(deduplicatedMax.calls[0]), {
+    hold_ability: 'day_only',
+    time_zone: 'UTC',
+    weekly_days_off: [],
+    dates_off: distinct366,
+  });
+});
+
+test('update_outlet_publishing_schedule rejects invalid schedules before calling API', async () => {
+  const tooManyDates: string[] = [];
+  const d = new Date(Date.UTC(2028, 0, 1));
+  for (let i = 0; i < 367; i += 1) {
+    tooManyDates.push(d.toISOString().slice(0, 10));
+    d.setUTCDate(d.getUTCDate() + 1);
+  }
+
+  const invalidPayloads: Array<Record<string, unknown>> = [
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      hold_ability: 'set_time',
+      time_zone: null,
+      weekly_days_off: [],
+      dates_off: [],
+    },
+    ...(['EST', 'GMT', 'US/Eastern', 'america/new_york', 'Invalid/Zone'] as const).map(
+      time_zone => ({
+        team_slug: TEAM_SLUG,
+        outlet_id: OUTLET_ID,
+        hold_ability: 'day_only',
+        time_zone,
+        weekly_days_off: [],
+        dates_off: [],
+      })
+    ),
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      hold_ability: 'set_time',
+      time_zone: 'EST',
+      weekly_days_off: [],
+      dates_off: [],
+    },
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      hold_ability: null,
+      time_zone: 'US/Eastern',
+      weekly_days_off: [],
+      dates_off: [],
+    },
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      hold_ability: 'day_only',
+      time_zone: null,
+      weekly_days_off: [0, 1, 2, 3, 4, 5, 6],
+      dates_off: [],
+    },
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      hold_ability: 'day_only',
+      time_zone: null,
+      weekly_days_off: [-1],
+      dates_off: [],
+    },
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      hold_ability: 'day_only',
+      time_zone: null,
+      weekly_days_off: [7],
+      dates_off: [],
+    },
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      hold_ability: 'day_only',
+      time_zone: null,
+      weekly_days_off: [],
+      dates_off: ['2027-02-31'],
+    },
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      hold_ability: 'day_only',
+      time_zone: null,
+      weekly_days_off: [],
+      dates_off: ['0050-01-15'],
+    },
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      hold_ability: 'day_only',
+      time_zone: null,
+      weekly_days_off: [],
+      dates_off: tooManyDates,
+    },
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: 'not-a-uuid',
+      hold_ability: 'day_only',
+      time_zone: null,
+      weekly_days_off: [],
+      dates_off: [],
+    },
+    {
+      team_slug: TEAM_SLUG,
+      outlet_id: OUTLET_ID,
+      hold_ability: 'day_only',
+      time_zone: 'America/New_York\u0000',
+      weekly_days_off: [],
+      dates_off: [],
+    },
+  ];
+
+  for (const args of invalidPayloads) {
+    const { result, calls } = await callTool('update_outlet_publishing_schedule', args);
+    assert.equal(result.isError, true, JSON.stringify(args).slice(0, 120));
+    assert.match(readTextContent(result), /Input validation error/, JSON.stringify(args).slice(0, 120));
+    assert.equal(calls.length, 0, JSON.stringify(args).slice(0, 120));
+  }
+});
+
+test('buyer-only mode (hasPublisherTeam=false) omits both outlet publishing schedule tools while publisher mode exposes them', async () => {
+  const buyerConn = await connectInMemoryClient(createPresscartMcpServer({ hasPublisherTeam: false }));
+  const publisherConn = await connectInMemoryClient(createPresscartMcpServer({ hasPublisherTeam: true }));
+  try {
+    const buyerNames = new Set((await buyerConn.client.listTools()).tools.map(t => t.name));
+    const publisherNames = new Set((await publisherConn.client.listTools()).tools.map(t => t.name));
+
+    for (const toolName of [
+      'get_outlet_publishing_schedule',
+      'update_outlet_publishing_schedule',
+    ]) {
+      assert.equal(buyerNames.has(toolName), false, `buyer mode must omit ${toolName}`);
+      assert.equal(publisherNames.has(toolName), true, `publisher mode must include ${toolName}`);
+    }
+  } finally {
+    await buyerConn.close();
+    await publisherConn.close();
+  }
+});

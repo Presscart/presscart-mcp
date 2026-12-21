@@ -41,6 +41,7 @@ const {
   campaignArticleStatusOutputSchema,
   commentMentionSuggestionsOutputSchema,
   complianceCheckOutputSchema,
+  outletPublishingScheduleOutputSchema,
   publisherScoreboardOutputSchema,
   recordsArrayOutputSchema,
   teamFundingOutputSchema,
@@ -499,13 +500,13 @@ async function startEdgePostHogFixture() {
   };
 }
 
-test('all 86 canonical tools and 10 directory tools declare object outputSchema and canonical server advertises instructions', async () => {
+test('all 88 canonical tools and 10 directory tools declare object outputSchema and canonical server advertises instructions', async () => {
   const canonical = await connectInMemoryClient(createPresscartMcpServer({}));
   try {
     assert.equal(canonical.client.getInstructions(), CANONICAL_SERVER_INSTRUCTIONS);
     const { tools } = await canonical.client.listTools();
     assert.equal(tools.length, LEGACY_TOOL_COUNT);
-    assert.equal(tools.length, 86);
+    assert.equal(tools.length, 88);
     for (const tool of tools) {
       assert.ok(tool.outputSchema, `${tool.name} must advertise an outputSchema`);
       assert.equal(tool.outputSchema.type, 'object', `${tool.name} outputSchema must be type object`);
@@ -529,8 +530,8 @@ test('all 86 canonical tools and 10 directory tools declare object outputSchema 
   }
 });
 
-test('role-filtered tools/list omits the exact 23 publisher-only tools for hasPublisherTeam=false without poisoning full catalogs', async () => {
-  assert.equal(PUBLISHER_ONLY_TOOL_NAMES.size, 23);
+test('role-filtered tools/list omits the exact 25 publisher-only tools for hasPublisherTeam=false without poisoning full catalogs', async () => {
+  assert.equal(PUBLISHER_ONLY_TOOL_NAMES.size, 25);
   for (const name of PUBLISHER_ONLY_TOOL_NAMES) {
     assert.equal(
       (LEGACY_TOOL_NAMES as readonly string[]).includes(name),
@@ -577,12 +578,12 @@ test('role-filtered tools/list omits the exact 23 publisher-only tools for hasPu
       clientCursorList.tools.map(t => t.name),
       expectedClientToolNames,
     );
-    assert.equal(publisherList.tools.length, 86);
+    assert.equal(publisherList.tools.length, 88);
     assert.deepEqual(
       publisherList.tools.map(t => t.name),
       LEGACY_TOOL_NAMES,
     );
-    assert.equal(defaultList.tools.length, 86);
+    assert.equal(defaultList.tools.length, 88);
     assert.deepEqual(
       defaultList.tools.map(t => t.name),
       LEGACY_TOOL_NAMES,
@@ -643,7 +644,7 @@ test('role-filtered tools/list omits the exact 23 publisher-only tools for hasPu
     );
     try {
       assert.equal((await secondClientConn.client.listTools()).tools.length, 63);
-      assert.equal((await secondAllConn.client.listTools()).tools.length, 86);
+      assert.equal((await secondAllConn.client.listTools()).tools.length, 88);
     } finally {
       await secondClientConn.close();
       await secondAllConn.close();
@@ -1598,6 +1599,54 @@ test('canonical output schemas align with backend API contracts and tighten reco
       credits_applied: 100,
     }).success,
     true,
+  );
+
+  // 7. outletPublishingScheduleOutputSchema matches configured, unconfigured, and additive responses and rejects invalid envelopes.
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.get_outlet_publishing_schedule,
+    outletPublishingScheduleOutputSchema,
+  );
+  assert.equal(
+    CANONICAL_TOOL_OUTPUT_SCHEMAS.update_outlet_publishing_schedule,
+    outletPublishingScheduleOutputSchema,
+  );
+  assert.equal(
+    outletPublishingScheduleOutputSchema.safeParse({
+      hold_ability: 'set_time',
+      time_zone: 'America/New_York',
+      weekly_days_off: [0, 6],
+      dates_off: ['2026-12-25'],
+      updated_at: '2026-12-18T00:00:00.000Z',
+    }).success,
+    true,
+  );
+  assert.equal(
+    outletPublishingScheduleOutputSchema.safeParse({
+      hold_ability: null,
+      time_zone: null,
+      weekly_days_off: [],
+      dates_off: [],
+    }).success,
+    true,
+  );
+  assert.equal(outletPublishingScheduleOutputSchema.safeParse({}).success, false);
+  assert.equal(
+    outletPublishingScheduleOutputSchema.safeParse({
+      hold_ability: 'invalid',
+      time_zone: null,
+      weekly_days_off: [],
+      dates_off: [],
+    }).success,
+    false,
+  );
+  assert.equal(
+    outletPublishingScheduleOutputSchema.safeParse({
+      hold_ability: 'day_only',
+      time_zone: 'UTC',
+      weekly_days_off: [],
+      dates_off: ['12/25/2026'],
+    }).success,
+    false,
   );
 });
 

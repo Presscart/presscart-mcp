@@ -22,6 +22,8 @@ export const LEGACY_TOOL_NAMES = [
   'create_outlet',
   'update_outlet',
   'update_outlet_niche',
+  'get_outlet_publishing_schedule',
+  'update_outlet_publishing_schedule',
   'get_outlet_statistics',
   'start_outlet_domain_verification',
   'verify_outlet_domain',
