@@ -14,6 +14,7 @@ import { registerOutletTools } from './outlets.js';
 import { registerProductTools } from './products.js';
 import { registerQuestionnaireTools } from './questionnaires.js';
 import { registerTeamTools } from './teams.js';
+import { registerVisibilityTools } from './visibility.js';
 
 export type ToolCatalogMode = 'all' | 'client';
 
@@ -72,4 +73,5 @@ export function registerPresscartTools(server: McpServer, options: ServerOptions
   registerQuestionnaireTools(server, options);
   registerArticleTools(server, options);
   registerAgreementTools(server, options);
+  registerVisibilityTools(server, options);
 }
