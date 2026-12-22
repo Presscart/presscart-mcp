@@ -499,13 +499,13 @@ async function startEdgePostHogFixture() {
   };
 }
 
-test('all 86 canonical tools and 10 directory tools declare object outputSchema and canonical server advertises instructions', async () => {
+test('all 91 canonical tools and 10 directory tools declare object outputSchema and canonical server advertises instructions', async () => {
   const canonical = await connectInMemoryClient(createPresscartMcpServer({}));
   try {
     assert.equal(canonical.client.getInstructions(), CANONICAL_SERVER_INSTRUCTIONS);
     const { tools } = await canonical.client.listTools();
     assert.equal(tools.length, LEGACY_TOOL_COUNT);
-    assert.equal(tools.length, 86);
+    assert.equal(tools.length, 91);
     for (const tool of tools) {
       assert.ok(tool.outputSchema, `${tool.name} must advertise an outputSchema`);
       assert.equal(tool.outputSchema.type, 'object', `${tool.name} outputSchema must be type object`);
@@ -545,7 +545,7 @@ test('role-filtered tools/list omits the exact 23 publisher-only tools for hasPu
   const expectedClientToolNames = LEGACY_TOOL_NAMES.filter(
     name => !PUBLISHER_ONLY_TOOL_NAMES.has(name),
   );
-  assert.equal(expectedClientToolNames.length, 63);
+  assert.equal(expectedClientToolNames.length, 68);
 
   const clientServer = createPresscartMcpServer({ hasPublisherTeam: false });
   const publisherServer = createPresscartMcpServer({ hasPublisherTeam: true });
@@ -565,24 +565,24 @@ test('role-filtered tools/list omits the exact 23 publisher-only tools for hasPu
     const publisherList = await publisherConn.client.listTools();
     const defaultList = await defaultConn.client.listTools();
 
-    assert.equal(clientList.tools.length, 63);
+    assert.equal(clientList.tools.length, 68);
     assert.deepEqual(
       clientList.tools.map(t => t.name),
       expectedClientToolNames,
     );
     // Cursor fallback path must also omit publisher-only tools in client mode.
     const clientCursorList = await clientConn.client.listTools({ cursor: 'page-2' });
-    assert.equal(clientCursorList.tools.length, 63);
+    assert.equal(clientCursorList.tools.length, 68);
     assert.deepEqual(
       clientCursorList.tools.map(t => t.name),
       expectedClientToolNames,
     );
-    assert.equal(publisherList.tools.length, 86);
+    assert.equal(publisherList.tools.length, 91);
     assert.deepEqual(
       publisherList.tools.map(t => t.name),
       LEGACY_TOOL_NAMES,
     );
-    assert.equal(defaultList.tools.length, 86);
+    assert.equal(defaultList.tools.length, 91);
     assert.deepEqual(
       defaultList.tools.map(t => t.name),
       LEGACY_TOOL_NAMES,
@@ -642,8 +642,8 @@ test('role-filtered tools/list omits the exact 23 publisher-only tools for hasPu
       createPresscartMcpServer({ hasPublisherTeam: true }),
     );
     try {
-      assert.equal((await secondClientConn.client.listTools()).tools.length, 63);
-      assert.equal((await secondAllConn.client.listTools()).tools.length, 86);
+      assert.equal((await secondClientConn.client.listTools()).tools.length, 68);
+      assert.equal((await secondAllConn.client.listTools()).tools.length, 91);
     } finally {
       await secondClientConn.close();
       await secondAllConn.close();

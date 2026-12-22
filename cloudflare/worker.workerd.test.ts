@@ -1060,12 +1060,12 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
       const buyerToolsRes = await postModern('/mcp', 'tools/list', buyerToken, {}, 2);
       assert.equal(buyerToolsRes.status, 200);
       const buyerTools = buyerToolsRes.body.result?.tools as Array<{ name: string }>;
-      assert.equal(buyerTools.length, 63);
+      assert.equal(buyerTools.length, 68);
 
       const publisherToolsRes = await postModern('/mcp', 'tools/list', publisherToken, {}, 3);
       assert.equal(publisherToolsRes.status, 200);
       const publisherTools = publisherToolsRes.body.result?.tools as Array<{ name: string }>;
-      assert.equal(publisherTools.length, 86);
+      assert.equal(publisherTools.length, 91);
 
       const openaiToolsRes = await postModern('/mcp/openai', 'tools/list', openaiToken, {}, 4);
       assert.equal(openaiToolsRes.status, 200);
@@ -1199,7 +1199,7 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
       const legacyListBody = (await readMcpResponseBody(legacyListRes)) as {
         result?: { tools?: unknown[] };
       };
-      assert.equal(legacyListBody.result?.tools?.length, 63);
+      assert.equal(legacyListBody.result?.tools?.length, 68);
     });
 
     await t.test('6. PostHog telemetry inside workerd: delayed tool call, deterministic HTTP/SSE client disconnects, and deterministic concurrent overlap', async () => {

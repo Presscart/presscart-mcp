@@ -9,9 +9,9 @@ Built as a standalone stateless MCP 2.0 server for the Presscart reseller and pu
 ## Protocol & Capabilities
 
 - **Dual-era stateless Streamable HTTP:** Serves **MCP `2026-07-28`** (`server/discover`, `Mcp-Method`/`Mcp-Name`, `cacheHints`) alongside **`2025-11-25`** (`legacy: 'stateless'`) through `createMcpHandler`.
-- **Role-filtered `tools/list` (`has_publisher_team`):** Uses the OAuth JWT `has_publisher_team` claim as a tool catalog selector on `/mcp` — buyer-only accounts (`has_publisher_team: false`) receive **63 tools** (omitting 23 strictly publisher-only catalog/fulfillment tools), while publisher/dual-role accounts (`true` or unset) receive all **86 canonical tools** with private per-user `cacheHints`. Team-level authorization remains enforced in the Presscart API on every tool call.
+- **Role-filtered `tools/list` (`has_publisher_team`):** Uses the OAuth JWT `has_publisher_team` claim as a tool catalog selector on `/mcp`: buyer-only accounts (`has_publisher_team: false`) receive **68 tools** (omitting 23 strictly publisher-only catalog/fulfillment tools), while publisher/dual-role accounts (`true` or unset) receive all **91 canonical tools** with private per-user `cacheHints`. Team-level authorization remains enforced in the Presscart API on every tool call.
 - **Skills over MCP (SEP-2640):** Canonical `/mcp` exposes in-memory `SKILL.md` workflow playbooks via `@modelcontextprotocol/server/ext/skills` (`skills/list`, `skills/get`, `resources/read`) — **4 client skills** in buyer-only mode (`discover-and-order-placements`, `manage-campaigns-and-articles`, `check-order-status`, `report-campaign-progress`) and **6 skills** in full mode (adding `manage-publisher-catalog` and `track-publisher-fulfillment-and-earnings`). Directory routes (`/mcp/openai`, `/mcp/claude-directory`) never attach Skills.
-- **Structured `outputSchema` coverage:** All **86 canonical tools** declare Zod v4 `z.looseObject(...)` output schemas covering every terminal response branch (including checkout, `202 PENDING_APPROVAL`, `{ records }`, and `{ value }`). All **10 directory tools** declare strict `z.strictObject(...)` output schemas.
+- **Structured `outputSchema` coverage:** All **91 canonical tools** declare Zod v4 `z.looseObject(...)` output schemas covering every terminal response branch (including checkout, `202 PENDING_APPROVAL`, `{ records }`, and `{ value }`). All **10 directory tools** declare strict `z.strictObject(...)` output schemas.
 - **Discovery & OAuth 2.1 hardening:**
   - Public MCP Server Card (`application/mcp-server-card+json`) served at both `/mcp/server-card` (SEP-2127) and `/.well-known/mcp/server-card.json` (Presscart compatibility alias) with strong SHA-256 `ETag`, weak-ETag-aware `If-None-Match` → `304`, and `supportedProtocolVersions` including `2026-07-28`.
   - Route-scoped OAuth CORS on registered OAuth discovery (`/.well-known/oauth-protected-resource*`, `/.well-known/oauth-authorization-server*`, `/.well-known/openid-configuration*`) and translator (`/oauth/register`, `/oauth/token`) endpoints, backed by independent Cloudflare Workers `ratelimits` bindings.
@@ -166,7 +166,7 @@ npm run release:staging:dry-run
 
 ## Directory routes
 
-`/mcp` exposes the canonical role-scoped tool catalog (63 tools for buyer-only tokens with `has_publisher_team: false`; 86 tools for publisher/unknown tokens) plus Skills over MCP. The OpenAI and Claude directory integrations connect to separate exact-path URLs whose tool exposure is locked by server configuration:
+`/mcp` exposes the canonical role-scoped tool catalog (68 tools for buyer-only tokens with `has_publisher_team: false`; 91 tools for publisher/unknown tokens) plus Skills over MCP. The OpenAI and Claude directory integrations connect to separate exact-path URLs whose tool exposure is locked by server configuration:
 
 | Profile | MCP path | Protected-resource metadata |
 |---|---|---|

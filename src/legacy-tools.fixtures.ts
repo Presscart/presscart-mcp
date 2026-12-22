@@ -87,6 +87,11 @@ export const LEGACY_TOOL_NAMES = [
   'request_article_writing',
   'get_publisher_agreement_status',
   'get_publisher_onboarding_status',
+  'get_visibility_panel_state',
+  'get_visibility_overview',
+  'get_visibility_gaps',
+  'get_visibility_citations',
+  'run_visibility_wave',
 ] as const;
 
 export const LEGACY_TOOL_COUNT = LEGACY_TOOL_NAMES.length;
