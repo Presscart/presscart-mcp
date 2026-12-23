@@ -166,6 +166,14 @@ test('all-mode MCP server exposes all 6 skills via skills/list and verified reso
     assert.match(publisherCatalogSkill, /Google indexing automatically/i);
     assert.match(publisherCatalogSkill, /update_outlet_niche/);
     assert.match(publisherCatalogSkill, /\{ acceptance, notes \}/);
+    assert.match(publisherCatalogSkill, /get_outlet_publishing_schedule/);
+    assert.match(publisherCatalogSkill, /update_outlet_publishing_schedule/);
+    assert.match(publisherCatalogSkill, /hold_ability/);
+    assert.match(publisherCatalogSkill, /set_time/);
+    assert.match(publisherCatalogSkill, /day_only/);
+    assert.match(publisherCatalogSkill, /cannot_hold/);
+    assert.match(publisherCatalogSkill, /weekly_days_off/);
+    assert.match(publisherCatalogSkill, /dates_off/);
 
     const publisherFulfillmentSkill =
       contentByName.get('track-publisher-fulfillment-and-earnings') ?? '';

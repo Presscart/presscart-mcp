@@ -42,6 +42,118 @@ const outletNicheNotesSchema = z
   .max(2000)
   .refine(value => !value.includes('\u0000'), 'Notes cannot contain null bytes.');
 
+const outletHoldAbilitySchema = z.enum(['set_time', 'day_only', 'cannot_hold']);
+
+const IANA_TIME_ZONE_PATTERN =
+  /^(?:UTC|(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Etc|Europe|Indian|Pacific)\/[A-Z][A-Za-z0-9_+-]*(?:\/[A-Z][A-Za-z0-9_+-]*)*)$/;
+const ISO_CALENDAR_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function isValidIanaTimeZone(value: string): boolean {
+  if (!value || value.includes('\u0000') || !IANA_TIME_ZONE_PATTERN.test(value)) {
+    return false;
+  }
+  try {
+    const resolved = new Intl.DateTimeFormat('en-US', { timeZone: value }).resolvedOptions()
+      .timeZone;
+    if (resolved.toLowerCase() === value.toLowerCase() && resolved !== value) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isValidIsoCalendarDate(value: string): boolean {
+  const match = ISO_CALENDAR_DATE_PATTERN.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
+
+const isoCalendarDateSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use ISO calendar date format YYYY-MM-DD.')
+  .refine(isValidIsoCalendarDate, 'Use a real calendar date in YYYY-MM-DD format.');
+
+const updateOutletPublishingScheduleInputSchema = z
+  .object({
+    team_slug: teamSlugSchema,
+    outlet_id: uuidSchema,
+    hold_ability: outletHoldAbilitySchema
+      .nullable()
+      .describe(
+        'Publication hold ability: "set_time" (hold for a specific date and time; requires a non-null time_zone), "day_only" (hold for a specific day without a guaranteed time), "cannot_hold" (cannot hold publication dates; time_zone is normalized to null), or null (not configured).'
+      ),
+    time_zone: z
+      .string()
+      .nullable()
+      .describe(
+        'IANA time zone identifier (for example, "America/New_York", "Europe/London", or "UTC") or null. Required (cannot be null) when hold_ability is "set_time". Normalized to null when hold_ability is "cannot_hold".'
+      ),
+    weekly_days_off: z
+      .array(z.number().int().min(0).max(6))
+      .refine(
+        days => new Set(days).size < 7,
+        'Cannot mark all 7 days of the week as off; at least one publishing day must remain available.'
+      )
+      .describe(
+        'Recurring weekly days off as integers 0..6 (0 = Sunday, 1 = Monday, ..., 6 = Saturday). Deduplicated and sorted; cannot include all 7 days.'
+      ),
+    dates_off: z
+      .array(isoCalendarDateSchema)
+      .refine(
+        dates => new Set(dates).size <= 366,
+        'Cannot specify more than 366 distinct dates off.'
+      )
+      .describe(
+        'Specific blackout dates off as real ISO calendar dates (YYYY-MM-DD), up to 366 distinct dates. Deduplicated and sorted.'
+      ),
+  })
+  .superRefine((value, ctx) => {
+    if (value.hold_ability === 'cannot_hold') {
+      return;
+    }
+
+    if (value.hold_ability === 'set_time' && value.time_zone === null) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['time_zone'],
+        message: 'time_zone is required when hold_ability is "set_time".',
+      });
+      return;
+    }
+
+    if (value.time_zone !== null) {
+      if (value.time_zone.includes('\u0000')) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['time_zone'],
+          message: 'Time zone cannot contain null bytes.',
+        });
+        return;
+      }
+
+      const trimmed = value.time_zone.trim();
+      if (trimmed.length < 1 || trimmed.length > 100 || !isValidIanaTimeZone(trimmed)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['time_zone'],
+          message: 'Use a valid IANA time zone identifier (for example, America/New_York or UTC).',
+        });
+      }
+    }
+  });
+
 const outletPayloadSchema = {
   name: z.string().trim().min(1),
   description: z.string().nullable(),
@@ -226,6 +338,57 @@ export function registerOutletTools(server: McpServer, options: ServerOptions) {
           `/outlets/${input.outlet_id}/niches/${encodeURIComponent(input.niche)}`
         ),
         { acceptance: input.acceptance, notes: input.notes }
+      );
+      return jsonResult(sanitizeSensitiveFields(response));
+    }
+  );
+
+  server.registerTool(
+    'get_outlet_publishing_schedule',
+    {
+      title: 'Get Outlet Publishing Schedule',
+      description:
+        'Fetch the publishing schedule configuration (hold ability, IANA time zone, recurring weekly days off, and specific blackout dates off) for an outlet owned by the selected publisher team. Always call this before update_outlet_publishing_schedule so existing settings are preserved when making changes, because update_outlet_publishing_schedule replaces the entire schedule (PUT). Returns { hold_ability: null, time_zone: null, weekly_days_off: [], dates_off: [] } when not yet configured.',
+      inputSchema: z.object({
+        team_slug: teamSlugSchema,
+        outlet_id: uuidSchema,
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_outlet_publishing_schedule,
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'outlets.read');
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.get(
+        teamRoute(input.team_slug, `/outlets/${input.outlet_id}/publishing-schedule`)
+      );
+      return jsonResult(sanitizeSensitiveFields(response));
+    }
+  );
+
+  server.registerTool(
+    'update_outlet_publishing_schedule',
+    {
+      title: 'Update Outlet Publishing Schedule',
+      description:
+        'Replace the full publishing schedule configuration for an outlet owned by the selected publisher team (PUT). Always call get_outlet_publishing_schedule first and send the complete schedule payload — PUT replaces hold_ability, time_zone, weekly_days_off, and dates_off in full. hold_ability values: "set_time" (can hold for a specific date and time; requires a non-null IANA time_zone), "day_only" (can hold for a specific day without a guaranteed time), "cannot_hold" (cannot hold publication dates; time_zone is normalized to null), or null (not configured). weekly_days_off uses weekday integers 0 = Sunday through 6 = Saturday (at least one day of the week must remain available — all 7 days cannot be marked off). dates_off accepts up to 366 real ISO calendar dates (YYYY-MM-DD). Both arrays are deduplicated and sorted before saving.',
+      inputSchema: updateOutletPublishingScheduleInputSchema,
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.update_outlet_publishing_schedule,
+      annotations: updateTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'outlets.update');
+      const api = createPresscartApiClient(extra, options);
+      const weeklyDaysOff = [...new Set(input.weekly_days_off)].sort((a, b) => a - b);
+      const datesOff = [...new Set(input.dates_off)].sort();
+      const response = await api.put(
+        teamRoute(input.team_slug, `/outlets/${input.outlet_id}/publishing-schedule`),
+        {
+          hold_ability: input.hold_ability,
+          time_zone: input.hold_ability === 'cannot_hold' ? null : (input.time_zone?.trim() ?? null),
+          weekly_days_off: weeklyDaysOff,
+          dates_off: datesOff,
+        }
       );
       return jsonResult(sanitizeSensitiveFields(response));
     }

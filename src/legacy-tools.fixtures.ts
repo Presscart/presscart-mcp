@@ -22,6 +22,8 @@ export const LEGACY_TOOL_NAMES = [
   'create_outlet',
   'update_outlet',
   'update_outlet_niche',
+  'get_outlet_publishing_schedule',
+  'update_outlet_publishing_schedule',
   'get_outlet_statistics',
   'start_outlet_domain_verification',
   'verify_outlet_domain',
@@ -87,6 +89,11 @@ export const LEGACY_TOOL_NAMES = [
   'request_article_writing',
   'get_publisher_agreement_status',
   'get_publisher_onboarding_status',
+  'get_visibility_panel_state',
+  'get_visibility_overview',
+  'get_visibility_gaps',
+  'get_visibility_citations',
+  'run_visibility_wave',
 ] as const;
 
 export const LEGACY_TOOL_COUNT = LEGACY_TOOL_NAMES.length;

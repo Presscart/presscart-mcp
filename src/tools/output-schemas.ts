@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 /**
- * Reusable Zod v4 `z.looseObject(...)` output schemas for all 86 canonical `/mcp` tools.
+ * Reusable Zod v4 `z.looseObject(...)` output schemas for all 93 canonical `/mcp` tools.
  *
  * Upstream-passthrough schemas keep non-structural fields optional/nullish inside loose objects
  * while requiring known envelope and union-discriminator fields (`records`, `users`, `id`,
@@ -168,6 +168,13 @@ export const outletStatisticsOutputSchema = z.looseObject({
   status_counts: z.record(z.string(), numericAmountSchema).nullish(),
 });
 
+export const outletPublishingScheduleOutputSchema = z.looseObject({
+  hold_ability: z.enum(['set_time', 'day_only', 'cannot_hold']).nullable(),
+  time_zone: z.string().nullable(),
+  weekly_days_off: z.array(z.number().int().min(0).max(6)),
+  dates_off: z.array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)),
+});
+
 export const outletAuthorizationOutputSchema = z.looseObject({
   submitted: z.boolean().nullish(),
   status: z.string().nullish(),
@@ -309,6 +316,41 @@ export const publicationDetailOutputSchema = z.looseObject({
   products: z.array(z.unknown()).nullish(),
 });
 
+const visibilityCatalogMatchOutputSchema = z.looseObject({
+  outlet_id: z.string().nullish(),
+  outlet_slug: z.string().nullish(),
+  name: z.string().nullish(),
+  starting_price_cents: z.number().nullish(),
+  turnaround_days: z.number().nullish(),
+  discover_url: z.string().nullish(),
+});
+
+const visibilityGapOutputSchema = z.looseObject({
+  registrable_domain: z.string().nullish(),
+  catalog_match: visibilityCatalogMatchOutputSchema.nullish(),
+  action_state: z.string().nullish(),
+});
+
+export const visibilityPanelStateOutputSchema = z.looseObject({
+  panels: z.array(z.unknown()),
+  deck_count: z.number().nullish(),
+});
+
+export const visibilityGapsOutputSchema = z.looseObject({
+  panel_id: z.string().nullish(),
+  wave_id: z.string().nullish(),
+  source: z.string().nullish(),
+  gaps: z.array(visibilityGapOutputSchema),
+});
+
+export const visibilityCitationsOutputSchema = z.looseObject({
+  wave_id: z.string().nullish(),
+  view: z.string().nullish(),
+  domains: z.array(z.unknown()).optional(),
+  urls: z.array(z.unknown()).optional(),
+  gaps: z.array(visibilityGapOutputSchema).nullish(),
+});
+
 export const CANONICAL_TOOL_OUTPUT_SCHEMAS = Object.freeze({
   // Auth (1)
   get_user: getUserOutputSchema,
@@ -334,12 +376,14 @@ export const CANONICAL_TOOL_OUTPUT_SCHEMAS = Object.freeze({
   move_files: mutationResultOutputSchema,
   delete_attachment: mutationResultOutputSchema,
 
-  // Outlets (12)
+  // Outlets (14)
   list_outlets: paginatedListOutputSchema,
   get_outlet: entityOutputSchema,
   create_outlet: mutationResultOutputSchema,
   update_outlet: mutationResultOutputSchema,
   update_outlet_niche: mutationResultOutputSchema,
+  get_outlet_publishing_schedule: outletPublishingScheduleOutputSchema,
+  update_outlet_publishing_schedule: outletPublishingScheduleOutputSchema,
   get_outlet_statistics: outletStatisticsOutputSchema,
   start_outlet_domain_verification: mutationResultOutputSchema,
   verify_outlet_domain: mutationResultOutputSchema,
@@ -421,6 +465,13 @@ export const CANONICAL_TOOL_OUTPUT_SCHEMAS = Object.freeze({
   // Agreements (2)
   get_publisher_agreement_status: publisherAgreementStatusOutputSchema,
   get_publisher_onboarding_status: publisherOnboardingStatusOutputSchema,
+
+  // AI Visibility (5)
+  get_visibility_panel_state: visibilityPanelStateOutputSchema,
+  get_visibility_overview: entityOutputSchema,
+  get_visibility_gaps: visibilityGapsOutputSchema,
+  get_visibility_citations: visibilityCitationsOutputSchema,
+  run_visibility_wave: mutationResultOutputSchema,
 } as const);
 
 export type CanonicalToolName = keyof typeof CANONICAL_TOOL_OUTPUT_SCHEMAS;

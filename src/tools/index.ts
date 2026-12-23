@@ -14,19 +14,22 @@ import { registerOutletTools } from './outlets.js';
 import { registerProductTools } from './products.js';
 import { registerQuestionnaireTools } from './questionnaires.js';
 import { registerTeamTools } from './teams.js';
+import { registerVisibilityTools } from './visibility.js';
 
 export type ToolCatalogMode = 'all' | 'client';
 
-// Exactly the 23 strictly publisher-only tools omitted in buyer-only ('client') mode.
+// Exactly the 25 strictly publisher-only tools omitted in buyer-only ('client') mode.
 // Shared/crossover tools (list_tags, list_disclaimers, list_product_types,
 // get_publisher_onboarding_status) intentionally remain visible in both modes.
 export const PUBLISHER_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
-  // outlets.ts (11)
+  // outlets.ts (13)
   'list_outlets',
   'get_outlet',
   'create_outlet',
   'update_outlet',
   'update_outlet_niche',
+  'get_outlet_publishing_schedule',
+  'update_outlet_publishing_schedule',
   'get_outlet_statistics',
   'start_outlet_domain_verification',
   'verify_outlet_domain',
@@ -70,4 +73,5 @@ export function registerPresscartTools(server: McpServer, options: ServerOptions
   registerQuestionnaireTools(server, options);
   registerArticleTools(server, options);
   registerAgreementTools(server, options);
+  registerVisibilityTools(server, options);
 }
