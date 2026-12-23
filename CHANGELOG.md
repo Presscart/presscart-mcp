@@ -1,3 +1,11 @@
+# [1.8.0](https://github.com/Presscart/presscart-mcp/compare/v1.7.0...v1.8.0) (2026-12-23)
+
+
+### Features
+
+* **mcp:** add AI Visibility overview, gaps, citations and wave tools ([#57](https://github.com/Presscart/presscart-mcp/issues/57)) ([8732466](https://github.com/Presscart/presscart-mcp/commit/873246669235449d4d18ef430163d3dd4d12ec20))
+* **tools:** add publisher outlet publishing schedule MCP tools (PRE-1944) ([#55](https://github.com/Presscart/presscart-mcp/issues/55)) ([fc85bd4](https://github.com/Presscart/presscart-mcp/commit/fc85bd472f16c9ee2eebdc6b4dc3472c57bd4698))
+
 # [1.7.0](https://github.com/Presscart/presscart-mcp/compare/v1.6.0...v1.7.0) (2026-12-16)
 
 
