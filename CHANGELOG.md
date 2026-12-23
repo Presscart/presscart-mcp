@@ -1,3 +1,28 @@
+# [1.7.0](https://github.com/Presscart/presscart-mcp/compare/v1.6.0...v1.7.0) (2026-12-16)
+
+
+### Bug Fixes
+
+* **api:** keep 409 reasons to allowlisted order identifiers ([#33](https://github.com/Presscart/presscart-mcp/issues/33)) ([fba3672](https://github.com/Presscart/presscart-mcp/commit/fba3672f5b5cef7a5931a56054f2bec17847b808))
+* **cloudflare:** route Presscart API via Service Binding and add staging env ([#40](https://github.com/Presscart/presscart-mcp/issues/40)) ([90941cf](https://github.com/Presscart/presscart-mcp/commit/90941cf6a246d302d3a4fafa1d58b065365f80b7))
+* **tools:** align placement types, optional is_indexed, and advisory compliance with API v2.11.5 ([#51](https://github.com/Presscart/presscart-mcp/issues/51)) ([eba281a](https://github.com/Presscart/presscart-mcp/commit/eba281aa938ab7e2fd025821b29abc4d9eb65988))
+* **tools:** correct five publisher and order tool answers found in production ([#30](https://github.com/Presscart/presscart-mcp/issues/30)) ([c5f11a5](https://github.com/Presscart/presscart-mcp/commit/c5f11a58dfbe89103d14d77f270f7005096674c9))
+* **tools:** send add_order_items_to_campaign in the API's groups shape ([#29](https://github.com/Presscart/presscart-mcp/issues/29)) ([767e333](https://github.com/Presscart/presscart-mcp/commit/767e33366a80bd4c911e7c2bee5dd94a917468cb))
+* **tools:** surface 400 reasons and use item-level is_add_on ([#31](https://github.com/Presscart/presscart-mcp/issues/31)) ([93ba24f](https://github.com/Presscart/presscart-mcp/commit/93ba24fad4fe770165ede3cb0cf1ac7841c5d5df)), closes [presscart-mcp#26](https://github.com/presscart-mcp/issues/26)
+* **tools:** warn against retrying paid orders and fix outlet status example ([#32](https://github.com/Presscart/presscart-mcp/issues/32)) ([8dab388](https://github.com/Presscart/presscart-mcp/commit/8dab3886c0b44f1fabe6f4582ea6246e130687d6))
+* translate marketplace filters to backend params and surface media list access ([#47](https://github.com/Presscart/presscart-mcp/issues/47)) ([fc8937c](https://github.com/Presscart/presscart-mcp/commit/fc8937c39e630bf9a9260d237616fdb3025dfba1)), closes [#24](https://github.com/Presscart/presscart-mcp/issues/24) [#44](https://github.com/Presscart/presscart-mcp/issues/44) [#28](https://github.com/Presscart/presscart-mcp/issues/28) [#29](https://github.com/Presscart/presscart-mcp/issues/29) [#30](https://github.com/Presscart/presscart-mcp/issues/30) [#31](https://github.com/Presscart/presscart-mcp/issues/31) [presscart-mcp#26](https://github.com/presscart-mcp/issues/26) [#32](https://github.com/Presscart/presscart-mcp/issues/32) [#33](https://github.com/Presscart/presscart-mcp/issues/33) [#35](https://github.com/Presscart/presscart-mcp/issues/35) [#36](https://github.com/Presscart/presscart-mcp/issues/36) [#37](https://github.com/Presscart/presscart-mcp/issues/37) [#38](https://github.com/Presscart/presscart-mcp/issues/38) [#39](https://github.com/Presscart/presscart-mcp/issues/39) [#34](https://github.com/Presscart/presscart-mcp/issues/34)
+
+
+### Features
+
+* add PostHog MCP analytics, hot-path optimizations, invariant hardening, and PBT suite ([#36](https://github.com/Presscart/presscart-mcp/issues/36)) ([2c46063](https://github.com/Presscart/presscart-mcp/commit/2c46063ecb9a85620577ec9cddb7dc16cbc64636))
+* **discovery:** add Glama, Cline, and Gemini CLI discovery manifests ([#34](https://github.com/Presscart/presscart-mcp/issues/34)) ([40facae](https://github.com/Presscart/presscart-mcp/commit/40facae94e559729ddc36e9bcea20b3306ab0096))
+* migrate to MCP 2.0 stateless core and native Cloudflare Workers (Slice 3) ([#39](https://github.com/Presscart/presscart-mcp/issues/39)) ([2b9629a](https://github.com/Presscart/presscart-mcp/commit/2b9629aef7ce1c9cc44400b90c5d405a0bbdfb40))
+* **tools:** add article compliance check tools ([#35](https://github.com/Presscart/presscart-mcp/issues/35)) ([09a036a](https://github.com/Presscart/presscart-mcp/commit/09a036a9561c3c75372b696cf3fff31d0a31d64a))
+* **tools:** add Slice 1 Client & Publisher tools with strict Google Docs and niche guardrails ([#37](https://github.com/Presscart/presscart-mcp/issues/37)) ([8ed820b](https://github.com/Presscart/presscart-mcp/commit/8ed820b0499380b5791a1eefc0011694c05235c1))
+* **tools:** add Slice 2 catalog, scoreboard, billing, swap, and compliance review tools ([#38](https://github.com/Presscart/presscart-mcp/issues/38)) ([a935f95](https://github.com/Presscart/presscart-mcp/commit/a935f95b4cb8cf912db4b5edaa35c3a3a594e51c))
+* **tools:** replace marketplace listing tools with publications ([#49](https://github.com/Presscart/presscart-mcp/issues/49)) ([c128eb3](https://github.com/Presscart/presscart-mcp/commit/c128eb3c41d2ca7cb728c64e0f8bef5909040a3c))
+
 # [1.6.0](https://github.com/Presscart/presscart-mcp/compare/v1.5.1...v1.6.0) (2026-12-15)
 
 
