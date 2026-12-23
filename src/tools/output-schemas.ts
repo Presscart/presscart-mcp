@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 /**
- * Reusable Zod v4 `z.looseObject(...)` output schemas for all 88 canonical `/mcp` tools.
+ * Reusable Zod v4 `z.looseObject(...)` output schemas for all 93 canonical `/mcp` tools.
  *
  * Upstream-passthrough schemas keep non-structural fields optional/nullish inside loose objects
  * while requiring known envelope and union-discriminator fields (`records`, `users`, `id`,
@@ -316,6 +316,41 @@ export const publicationDetailOutputSchema = z.looseObject({
   products: z.array(z.unknown()).nullish(),
 });
 
+const visibilityCatalogMatchOutputSchema = z.looseObject({
+  outlet_id: z.string().nullish(),
+  outlet_slug: z.string().nullish(),
+  name: z.string().nullish(),
+  starting_price_cents: z.number().nullish(),
+  turnaround_days: z.number().nullish(),
+  discover_url: z.string().nullish(),
+});
+
+const visibilityGapOutputSchema = z.looseObject({
+  registrable_domain: z.string().nullish(),
+  catalog_match: visibilityCatalogMatchOutputSchema.nullish(),
+  action_state: z.string().nullish(),
+});
+
+export const visibilityPanelStateOutputSchema = z.looseObject({
+  panels: z.array(z.unknown()),
+  deck_count: z.number().nullish(),
+});
+
+export const visibilityGapsOutputSchema = z.looseObject({
+  panel_id: z.string().nullish(),
+  wave_id: z.string().nullish(),
+  source: z.string().nullish(),
+  gaps: z.array(visibilityGapOutputSchema),
+});
+
+export const visibilityCitationsOutputSchema = z.looseObject({
+  wave_id: z.string().nullish(),
+  view: z.string().nullish(),
+  domains: z.array(z.unknown()).optional(),
+  urls: z.array(z.unknown()).optional(),
+  gaps: z.array(visibilityGapOutputSchema).nullish(),
+});
+
 export const CANONICAL_TOOL_OUTPUT_SCHEMAS = Object.freeze({
   // Auth (1)
   get_user: getUserOutputSchema,
@@ -430,6 +465,13 @@ export const CANONICAL_TOOL_OUTPUT_SCHEMAS = Object.freeze({
   // Agreements (2)
   get_publisher_agreement_status: publisherAgreementStatusOutputSchema,
   get_publisher_onboarding_status: publisherOnboardingStatusOutputSchema,
+
+  // AI Visibility (5)
+  get_visibility_panel_state: visibilityPanelStateOutputSchema,
+  get_visibility_overview: entityOutputSchema,
+  get_visibility_gaps: visibilityGapsOutputSchema,
+  get_visibility_citations: visibilityCitationsOutputSchema,
+  run_visibility_wave: mutationResultOutputSchema,
 } as const);
 
 export type CanonicalToolName = keyof typeof CANONICAL_TOOL_OUTPUT_SCHEMAS;
