@@ -1,3 +1,10 @@
+# [1.11.0](https://github.com/Presscart/presscart-mcp/compare/v1.10.0...v1.11.0) (2026-12-30)
+
+
+### Features
+
+* **mcp:** enable claude-directory profile in prod and update registry description ([#64](https://github.com/Presscart/presscart-mcp/issues/64)) ([7d10cca](https://github.com/Presscart/presscart-mcp/commit/7d10cca230fc9fa0a45ab2864379d4dab8333714))
+
 # [1.10.0](https://github.com/Presscart/presscart-mcp/compare/v1.9.0...v1.10.0) (2026-12-30)
 
 
