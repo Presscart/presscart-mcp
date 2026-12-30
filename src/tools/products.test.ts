@@ -1147,7 +1147,7 @@ for (const [name, input] of [
       assert.match(error.message, NDA_GUIDANCE, buyerTeam.type_prefix);
       assert.match(
         error.message,
-        new RegExp(`https://app\\.presscart\\.test/${buyerTeam.slug}/marketplace`),
+        /https:\/\/app\.presscart\.test\/marketplace/,
         buyerTeam.type_prefix
       );
     }
