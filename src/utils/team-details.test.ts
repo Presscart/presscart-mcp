@@ -63,7 +63,7 @@ test('tells an unsigned agency to have a human accept the media-list NDA in Pres
   assert.equal(details.has_media_list_access, false);
   assert.equal(
     details.media_list_access_guidance,
-    'This agency team does not currently have Presscart media list access, so marketplace listings are locked for MCP and API access (has_media_list_access is false). This usually means the media-list NDA has not been accepted yet. An agent cannot grant access or accept the NDA. Ask the user to sign in to Presscart (https://app.presscart.test), open the marketplace to accept the media-list NDA (or finish team setup / contact Presscart support if no NDA prompt appears), then retry.'
+    'This agency team does not currently have Presscart media list access, so marketplace listings are locked for MCP and API access (has_media_list_access is false). This usually means the media-list NDA has not been accepted yet. An agent cannot grant access or accept the NDA. Ask the user to sign in to Presscart (https://app.presscart.test), open the marketplace (https://app.presscart.test/marketplace) to accept the media-list NDA (or finish team setup / contact Presscart support if no NDA prompt appears), then retry.'
   );
 });
 
@@ -106,7 +106,7 @@ test('tells unsigned business and individual buyer teams to accept the media-lis
     assert.match(String(details.media_list_access_guidance), /media-list NDA/);
     assert.match(
       String(details.media_list_access_guidance),
-      new RegExp(`https://app\\.presscart\\.test/${team.slug}/marketplace`)
+      /https:\/\/app\.presscart\.test\/marketplace/
     );
   }
 });
