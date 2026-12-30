@@ -1,3 +1,10 @@
+# [1.10.0](https://github.com/Presscart/presscart-mcp/compare/v1.9.0...v1.10.0) (2026-12-30)
+
+
+### Features
+
+* **visibility:** add suggest_visibility_prompts and directory visibility tools ([#62](https://github.com/Presscart/presscart-mcp/issues/62)) ([563ea64](https://github.com/Presscart/presscart-mcp/commit/563ea649ac5b703122cf4bf90cae5acaf5b64329))
+
 # [1.9.0](https://github.com/Presscart/presscart-mcp/compare/v1.8.2...v1.9.0) (2026-12-30)
 
 
