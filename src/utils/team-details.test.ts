@@ -76,10 +76,45 @@ test('falls back to the team type name when type_prefix is missing', () => {
   assert.match(String(details.media_list_access_guidance), /media-list NDA/);
 });
 
-test('does not send a non-agency team to the NDA when it lacks media list access', () => {
+test('tells unsigned business and individual buyer teams to accept the media-list NDA', () => {
+  for (const [team, expectedLabel] of [
+    [
+      {
+        name: 'Biz',
+        slug: 'biz-co',
+        type: 'Business',
+        type_prefix: 'business',
+        has_media_list_access: false,
+      },
+      'business',
+    ],
+    [
+      {
+        name: 'Indie',
+        slug: 'indie-founder',
+        type: 'Individual',
+        type_prefix: 'individual',
+        has_media_list_access: false,
+      },
+      'individual',
+    ],
+  ] as const) {
+    const details = toTeamDetailsResponse(team, APP_URL_CONFIG);
+
+    assert.equal(details.has_media_list_access, false);
+    assert.match(String(details.media_list_access_guidance), new RegExp(`This ${expectedLabel} team`));
+    assert.match(String(details.media_list_access_guidance), /media-list NDA/);
+    assert.match(
+      String(details.media_list_access_guidance),
+      new RegExp(`https://app\\.presscart\\.test/${team.slug}/marketplace`)
+    );
+  }
+});
+
+test('does not send an untyped or publisher team to the buyer NDA when it lacks media list access', () => {
   for (const team of [
     { name: 'Solo', type: null, type_prefix: null, has_media_list_access: false },
-    { name: 'Biz', type: 'Business', type_prefix: 'business', has_media_list_access: false },
+    { name: 'Pub', type: 'Publisher', type_prefix: 'publisher', has_media_list_access: false },
   ]) {
     const details = toTeamDetailsResponse(team, APP_URL_CONFIG);
 
