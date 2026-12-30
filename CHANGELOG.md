@@ -1,3 +1,10 @@
+# [1.9.0](https://github.com/Presscart/presscart-mcp/compare/v1.8.2...v1.9.0) (2026-12-30)
+
+
+### Features
+
+* **mcp:** add onboarding, publisher enrollment, profile creation, and order quoting tools ([#54](https://github.com/Presscart/presscart-mcp/issues/54)) ([753f6f9](https://github.com/Presscart/presscart-mcp/commit/753f6f9c6003e3801716452ef69dc0341c488366))
+
 ## [1.8.2](https://github.com/Presscart/presscart-mcp/compare/v1.8.1...v1.8.2) (2026-12-30)
 
 
