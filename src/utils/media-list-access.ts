@@ -3,9 +3,9 @@ import { getPresscartAppUrl, type AppUrlConfig } from './article-urls.js';
 import { isRecord } from './is-record.js';
 import { teamBySlugRoute } from './team-routes.js';
 
-// Only agency teams unlock the media list by accepting the NDA; see the API's
-// services/agreement/get-has-media-list-access.ts.
-const NDA_TEAM_TYPE = 'agency';
+// All buyer team types unlock the media list by accepting the client NDA; see the API's
+// packages/types/src/media-list-access.ts and services/agreement/get-has-media-list-access.ts.
+const MEDIA_LIST_NDA_TEAM_TYPES = new Set(['agency', 'business', 'individual']);
 
 function isPermanentTeamLookupFailure(error: unknown): boolean {
   return (
@@ -33,18 +33,26 @@ export function readMediaListAccess(team: unknown): boolean | undefined {
  */
 export function buildMediaListAccessGuidance(team: unknown, runtimeEnv?: AppUrlConfig): string {
   const appUrl = getPresscartAppUrl(runtimeEnv);
+  const ndaTeamType = readNdaTeamType(team);
 
-  if (isNdaTeam(team)) {
-    return `This agency team does not currently have Presscart media list access, so marketplace listings are locked for MCP and API access (has_media_list_access is false). This usually means the media-list NDA has not been accepted yet. An agent cannot grant access or accept the NDA. Ask the user to sign in to Presscart (${appUrl}), open the marketplace to accept the media-list NDA (or finish team setup / contact Presscart support if no NDA prompt appears), then retry.`;
+  if (ndaTeamType) {
+    const teamSlug =
+      isRecord(team) && typeof team.slug === 'string' && team.slug.trim() ? team.slug.trim() : null;
+    const marketplaceHint = teamSlug
+      ? `open ${appUrl}/${encodeURIComponent(teamSlug)}/marketplace to accept the media-list NDA`
+      : 'open the marketplace to accept the media-list NDA';
+    return `This ${ndaTeamType} team does not currently have Presscart media list access, so marketplace listings are locked for MCP and API access (has_media_list_access is false). This usually means the media-list NDA has not been accepted yet. An agent cannot grant access or accept the NDA. Ask the user to sign in to Presscart (${appUrl}), ${marketplaceHint} (or finish team setup / contact Presscart support if no NDA prompt appears), then retry.`;
   }
 
   return `This team does not have Presscart media list access, so marketplace listings are locked for MCP and API access (has_media_list_access is false). An agent cannot grant it. Ask the user to finish setting up the team account in Presscart (${appUrl}) or to contact Presscart support, then retry.`;
 }
 
-function isNdaTeam(team: unknown): boolean {
-  if (!isRecord(team)) return false;
-  const typePrefix = typeof team.type_prefix === 'string' ? team.type_prefix : team.type;
-  return typeof typePrefix === 'string' && typePrefix.trim().toLowerCase() === NDA_TEAM_TYPE;
+function readNdaTeamType(team: unknown): string | null {
+  if (!isRecord(team)) return null;
+  const rawType = typeof team.type_prefix === 'string' ? team.type_prefix : team.type;
+  if (typeof rawType !== 'string') return null;
+  const normalized = rawType.trim().toLowerCase();
+  return MEDIA_LIST_NDA_TEAM_TYPES.has(normalized) ? normalized : null;
 }
 
 /**

@@ -1121,7 +1121,39 @@ for (const [name, input] of [
     assert.match(calls[0]?.url.pathname ?? '', /\/outlets\/marketplace/);
   });
 
-  test(`${name} does not blame the NDA for a 403 on a non-agency team without media list access`, async () => {
+  test(`${name} explains a 403 for business and individual buyer teams that have not accepted the media-list NDA`, async () => {
+    for (const buyerTeam of [
+      {
+        name: 'Acme',
+        slug: 'acme',
+        type: 'Business',
+        type_prefix: 'business',
+        has_media_list_access: false,
+      },
+      {
+        name: 'Founder',
+        slug: 'founder',
+        type: 'Individual',
+        type_prefix: 'individual',
+        has_media_list_access: false,
+      },
+    ]) {
+      const { error } = await callTool(request =>
+        marketplaceForbidden(request, jsonResponse(buyerTeam))
+      );
+
+      assert.ok(error instanceof PresscartApiError, buyerTeam.type_prefix);
+      assert.equal(error.status, 403, buyerTeam.type_prefix);
+      assert.match(error.message, NDA_GUIDANCE, buyerTeam.type_prefix);
+      assert.match(
+        error.message,
+        new RegExp(`https://app\\.presscart\\.test/${buyerTeam.slug}/marketplace`),
+        buyerTeam.type_prefix
+      );
+    }
+  });
+
+  test(`${name} does not blame the NDA for a 403 on an untyped team without media list access`, async () => {
     const { error } = await callTool(request =>
       marketplaceForbidden(
         request,
