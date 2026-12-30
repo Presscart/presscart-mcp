@@ -106,6 +106,9 @@ test('all-mode MCP server exposes all 6 skills via skills/list and verified reso
     const orderSkill = contentByName.get('discover-and-order-placements') ?? '';
     assert.match(orderSkill, /list_publications/);
     assert.match(orderSkill, /get_publication/);
+    assert.match(orderSkill, /complete_onboarding/);
+    assert.match(orderSkill, /create_profile/);
+    assert.match(orderSkill, /quote_order/);
     assert.doesNotMatch(orderSkill, /list_product_listings/);
     assert.doesNotMatch(orderSkill, /get_product_listing/);
     assert.match(orderSkill, /audience_tags/);
@@ -154,6 +157,9 @@ test('all-mode MCP server exposes all 6 skills via skills/list and verified reso
     assert.ok(reportSkill.includes(NO_GUARANTEE_SENTENCE));
 
     const publisherCatalogSkill = contentByName.get('manage-publisher-catalog') ?? '';
+    assert.match(publisherCatalogSkill, /become_publisher/);
+    assert.match(publisherCatalogSkill, /requires_reauth_for_publisher_tools/);
+    assert.match(publisherCatalogSkill, /fresh OAuth consent/i);
     assert.match(publisherCatalogSkill, /get_publisher_onboarding_status/);
     assert.match(publisherCatalogSkill, /get_publisher_agreement_status/);
     assert.match(publisherCatalogSkill, /strictly in-app/);

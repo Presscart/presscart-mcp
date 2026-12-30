@@ -37,13 +37,96 @@ const orderLineItemSchema = z
     path: ['outlet_niche_id'],
   });
 
+type OrderLineItemInput = z.infer<typeof orderLineItemSchema>;
+
+function normalizeOrderLineItems(items: ReadonlyArray<OrderLineItemInput>) {
+  return items.map(item => {
+    if (item.is_add_on && item.outlet_niche_id !== undefined) {
+      throw new Error('outlet_niche_id cannot be set on add-on line items (is_add_on=true).');
+    }
+    const normalizedItem: {
+      product_id: string;
+      quantity: number;
+      is_add_on: boolean;
+      linked_order_line_item_id?: string;
+      outlet_niche_id?: string;
+    } = {
+      product_id: item.product_id,
+      quantity: item.quantity,
+      is_add_on: item.is_add_on,
+    };
+    if (item.linked_order_line_item_id !== undefined) {
+      normalizedItem.linked_order_line_item_id = item.linked_order_line_item_id;
+    }
+    if (item.outlet_niche_id !== undefined) {
+      normalizedItem.outlet_niche_id = item.outlet_niche_id;
+    }
+    return normalizedItem;
+  });
+}
+
+function buildOrderPayload(input: {
+  profile_id: string;
+  apply_credits?: boolean;
+  line_items: ReadonlyArray<OrderLineItemInput>;
+}) {
+  const profileId = resolveProfileId(input.profile_id);
+  const lineItems = normalizeOrderLineItems(input.line_items);
+  const payload: {
+    profile_id: string;
+    line_items: typeof lineItems;
+    apply_credits?: boolean;
+  } = {
+    profile_id: profileId,
+    line_items: lineItems,
+  };
+  if (input.apply_credits !== undefined) {
+    payload.apply_credits = input.apply_credits;
+  }
+  return payload;
+}
+
 export function registerOrderTools(server: McpServer, options: ServerOptions) {
+  server.registerTool(
+    'quote_order',
+    {
+      title: 'Quote Order',
+      description:
+        'Preview an authoritative Presscart order quote without creating an order or charging the team. Returns line_items, subtotal, discount, credits_applied, processing_fee, total, requires_approval, payment_status, quoted_at, and is_estimate. Call this before create_order so you can show the user the expected totals, 3% card processing fee vs. Team Credit coverage, and whether owner approval will be required before asking for confirmation. Uses the same line_items format as create_order: base publication items (is_add_on=false, optional outlet_niche_id) and matching add-on items (is_add_on=true, never with outlet_niche_id). All amounts are in Presscart USD dollars, not Stripe cents. When an MCP session lacks credits.read (and has no spend grant), quote_order returns a card-only estimate (credits_applied: 0). Quotes are point-in-time estimates (is_estimate=true); final totals are locked when create_order runs.',
+      inputSchema: z.object({
+        team_slug: teamSlugSchema,
+        profile_id: uuidSchema,
+        apply_credits: z
+          .boolean()
+          .optional()
+          .describe(
+            'Whether to preview applying available Team Credits to this order. Defaults to true when omitted; ignored when a team spend grant forces credit-only payment.'
+          ),
+        line_items: z.array(orderLineItemSchema).min(1),
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.quote_order,
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'orders.read');
+      const api = createPresscartApiClient(extra, options);
+      const payload = buildOrderPayload(input);
+      const response = await api.post(teamRoute(input.team_slug, '/orders/quote'), payload);
+      return jsonResult(
+        sanitizeSensitiveFields(normalizePriceFields(response), {
+          stripPaymentUrl: true,
+          stripMarketplacePrivateFields: true,
+        })
+      );
+    }
+  );
+
   server.registerTool(
     'create_order',
     {
       title: 'Create Order',
       description:
-        'Create a Presscart checkout order for a profile and one or more line items. If profile_id is unknown, call list_teams first, choose the team_id, then call list_profiles with that team_id. Call get_team_credits first if the user wants to check available Team Credits before purchasing. If the user wants Presscart internal writers to write the article, call list_add_ons first and recommend a writing add-on. If the user does not want internal writers, explain the self-submitted story option: $0 add-on cost, but the user writes the story and must follow Presscart editorial guidelines plus the selected publisher/publication requirements. For a new checkout with an add-on, include the base publication line item and then the add-on line item with is_add_on=true and the same quantity; linked_order_line_item_id is only for attaching add-ons to existing order line items, and outlet_niche_id is only valid on base placement items (never on add-ons). Pass apply_credits to control whether Team Credits apply (defaults to true when omitted; ignored when a spend grant forces credit-only payment) and idempotency_key to safely deduplicate retries. Before checkout is created, refer to any summed item prices only as an estimated item subtotal, not the order total. After checkout is created, use the returned subtotal, discount, processing_fee, credits_applied, and total fields as the authoritative order amounts. A 3% processing fee is added when an order is paid by card (a $100 item returns total 103 and processing_fee 3); an order paid in full from the team credit balance has no fee. Whether team credit is applied depends on the team settings for this API key or MCP connection: an order the balance covers can be paid at creation with no checkout step, so confirm the purchase with the user before calling this tool, and credits_applied: 0 does not mean the team has no credits. If the response has status "pending_approval", the order was held for team owner approval: inform the user that a team owner must approve it in the Presscart web app, and poll get_order_approval with the returned approval_id to check its status and resulting order_reference. Read credits_applied, processing_fee, total and payment_status from the response to tell the user what was paid and what is still due. If payment is still due, give the user the returned checkout_link so they can pay (you can also retrieve it later with get_order while payment is due; list_profile_orders does not return it). If payment_status is PAID, for example when Team Credits paid the order, do not share checkout_link as a way to pay. Never retry the same purchase as a new order without the same idempotency_key. A 409 with code DUPLICATE_CREDIT_ORDER means the order was already placed and paid: use the order_id and reference_number in the error meta and do not order again. If a call times out, check the existing order with get_order or list_profile_orders before trying again.',
+        'Create a Presscart checkout order for a profile and one or more line items. If profile_id is unknown, call list_teams first, choose the team_id, then call list_profiles with that team_id. Call get_team_credits first if the user wants to check available Team Credits before purchasing, and call quote_order first to preview totals, processing_fee, credits_applied, and approval requirements before creating an order. If the user wants Presscart internal writers to write the article, call list_add_ons first and recommend a writing add-on. If the user does not want internal writers, explain the self-submitted story option: $0 add-on cost, but the user writes the story and must follow Presscart editorial guidelines plus the selected publisher/publication requirements. For a new checkout with an add-on, include the base publication line item and then the add-on line item with is_add_on=true and the same quantity; linked_order_line_item_id is only for attaching add-ons to existing order line items, and outlet_niche_id is only valid on base placement items (never on add-ons). Pass apply_credits to control whether Team Credits apply (defaults to true when omitted; ignored when a spend grant forces credit-only payment) and idempotency_key to safely deduplicate retries. Before checkout is created, refer to any summed item prices only as an estimated item subtotal, not the order total. After checkout is created, use the returned subtotal, discount, processing_fee, credits_applied, and total fields as the authoritative order amounts. A 3% processing fee is added when an order is paid by card (a $100 item returns total 103 and processing_fee 3); an order paid in full from the team credit balance has no fee. Whether team credit is applied depends on the team settings for this API key or MCP connection: an order the balance covers can be paid at creation with no checkout step, so confirm the purchase with the user before calling this tool, and credits_applied: 0 does not mean the team has no credits. If the response has status "pending_approval", the order was held for team owner approval: inform the user that a team owner must approve it in the Presscart web app, and poll get_order_approval with the returned approval_id to check its status and resulting order_reference. Read credits_applied, processing_fee, total and payment_status from the response to tell the user what was paid and what is still due. If payment is still due, give the user the returned checkout_link so they can pay (you can also retrieve it later with get_order while payment is due; list_profile_orders does not return it). If payment_status is PAID, for example when Team Credits paid the order, do not share checkout_link as a way to pay. Never retry the same purchase as a new order without the same idempotency_key. A 409 with code DUPLICATE_CREDIT_ORDER means the order was already placed and paid: use the order_id and reference_number in the error meta and do not order again. If a call times out, check the existing order with get_order or list_profile_orders before trying again.',
       inputSchema: z.object({
         team_slug: teamSlugSchema,
         profile_id: uuidSchema,
@@ -71,42 +154,7 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
     async (input, extra) => {
       requirePermission(extra, options, 'orders.create');
       const api = createPresscartApiClient(extra, options);
-      const profileId = resolveProfileId(input.profile_id);
-      const lineItems = input.line_items.map(item => {
-        if (item.is_add_on && item.outlet_niche_id !== undefined) {
-          throw new Error('outlet_niche_id cannot be set on add-on line items (is_add_on=true).');
-        }
-        const normalizedItem: {
-          product_id: string;
-          quantity: number;
-          is_add_on: boolean;
-          linked_order_line_item_id?: string;
-          outlet_niche_id?: string;
-        } = {
-          product_id: item.product_id,
-          quantity: item.quantity,
-          is_add_on: item.is_add_on,
-        };
-        if (item.linked_order_line_item_id !== undefined) {
-          normalizedItem.linked_order_line_item_id = item.linked_order_line_item_id;
-        }
-        if (item.outlet_niche_id !== undefined) {
-          normalizedItem.outlet_niche_id = item.outlet_niche_id;
-        }
-        return normalizedItem;
-      });
-
-      const payload: {
-        profile_id: string;
-        line_items: typeof lineItems;
-        apply_credits?: boolean;
-      } = {
-        profile_id: profileId,
-        line_items: lineItems,
-      };
-      if (input.apply_credits !== undefined) {
-        payload.apply_credits = input.apply_credits;
-      }
+      const payload = buildOrderPayload(input);
 
       const response = await api.post(
         teamRoute(input.team_slug, '/orders/checkout'),

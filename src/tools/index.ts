@@ -19,8 +19,9 @@ import { registerVisibilityTools } from './visibility.js';
 export type ToolCatalogMode = 'all' | 'client';
 
 // Exactly the 25 strictly publisher-only tools omitted in buyer-only ('client') mode.
-// Shared/crossover tools (list_tags, list_disclaimers, list_product_types,
-// get_publisher_onboarding_status) intentionally remain visible in both modes.
+// Shared/crossover and onboarding tools (list_tags, list_disclaimers, list_product_types,
+// get_publisher_onboarding_status, become_publisher, complete_onboarding, create_profile,
+// quote_order) intentionally remain visible in both modes.
 export const PUBLISHER_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   // outlets.ts (13)
   'list_outlets',

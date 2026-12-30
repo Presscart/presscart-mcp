@@ -166,7 +166,7 @@ test(`stateless /mcp serves 2025-11-25 initialize, lists ${LEGACY_TOOL_COUNT} to
   assert.equal(del.status, 405);
 });
 
-test('MCP 2026-07-28 serves server/discover, role-filtered tools/list (68 vs 93), Skills over MCP, and cacheHints', async () => {
+test('MCP 2026-07-28 serves server/discover, role-filtered tools/list (72 vs 97), Skills over MCP, and cacheHints', async () => {
   const api = stubApi();
   const { base } = await start(
     baseConfig({
@@ -190,7 +190,7 @@ test('MCP 2026-07-28 serves server/discover, role-filtered tools/list (68 vs 93)
   assert.equal(discoverResult.ttlMs, 300_000);
   assert.equal(discoverResult.cacheScope, 'public');
 
-  // Buyer-only user sees 68 tools with private cacheHints
+  // Buyer-only user sees 72 tools with private cacheHints
   const buyerToolsResp = await sendModernMcp(base, '/mcp', 'tools/list', {}, {
     authorization: 'Bearer buyer-only',
   });
@@ -199,11 +199,14 @@ test('MCP 2026-07-28 serves server/discover, role-filtered tools/list (68 vs 93)
   assert.equal(buyerTools.length, CLIENT_ONLY_TOOL_COUNT);
   assert.equal(buyerTools.some(t => t.name === 'list_outlets'), false);
   assert.equal(buyerTools.some(t => t.name === 'list_tags'), true);
+  for (const name of ['become_publisher', 'complete_onboarding', 'create_profile', 'quote_order']) {
+    assert.equal(buyerTools.some(t => t.name === name), true, `buyer tools should include ${name}`);
+  }
   const buyerToolsResult = (buyerToolsResp.body as { result: { ttlMs?: number; cacheScope?: string } }).result;
   assert.equal(buyerToolsResult.ttlMs, 60_000);
   assert.equal(buyerToolsResult.cacheScope, 'private');
 
-  // Publisher user and claimless token see all 93 tools
+  // Publisher user and claimless token see all 97 tools
   for (const token of ['publisher-user', 'legacy-claimless']) {
     const allToolsResp = await sendModernMcp(base, '/mcp', 'tools/list', {}, {
       authorization: `Bearer ${token}`,
@@ -690,18 +693,27 @@ test('OAuth discovery regression: anonymous /mcp is challenged with the path-spe
     resource_name: 'Presscart MCP',
   });
 
-  // 4. Authenticated callers enumerate tools: 68 for a buyer-only account, all 93 for a publisher.
+  // 4. Authenticated callers enumerate tools: 72 for a buyer-only account, all 97 for a publisher.
   const buyerTools = await listToolNames(base, '/mcp', { authorization: 'Bearer buyer-only' });
   assert.equal(buyerTools.length, CLIENT_ONLY_TOOL_COUNT);
-  assert.equal(CLIENT_ONLY_TOOL_COUNT, 68);
-  for (const name of ['list_teams', 'get_team', 'list_publications', 'get_publication']) {
+  assert.equal(CLIENT_ONLY_TOOL_COUNT, 72);
+  for (const name of [
+    'list_teams',
+    'get_team',
+    'list_publications',
+    'get_publication',
+    'become_publisher',
+    'complete_onboarding',
+    'create_profile',
+    'quote_order',
+  ]) {
     assert.ok(buyerTools.includes(name), `buyer tools should include ${name}`);
   }
   assert.equal(buyerTools.includes('list_outlets'), false);
 
   const publisherTools = await listToolNames(base, '/mcp', { authorization: 'Bearer publisher-user' });
   assert.equal(publisherTools.length, LEGACY_TOOL_COUNT);
-  assert.equal(LEGACY_TOOL_COUNT, 93);
+  assert.equal(LEGACY_TOOL_COUNT, 97);
   assert.ok(publisherTools.includes('list_outlets'));
 
   const modernBuyerTools = await sendModernMcp(base, '/mcp', 'tools/list', {}, {
