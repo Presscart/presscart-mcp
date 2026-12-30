@@ -21,7 +21,7 @@
   "upload_source_maps": true,
   "vars": {
     "MCP_ALLOWED_HOSTS": "mcp.presscart.com",
-    "MCP_DIRECTORY_PROFILES": "openai",
+    "MCP_DIRECTORY_PROFILES": "openai,claude-directory",
     "MCP_HOST": "0.0.0.0",
     "MCP_OAUTH_AUDIENCE": "https://mcp.presscart.com/mcp",
     "MCP_OAUTH_ENABLED": "true",
