@@ -173,6 +173,63 @@ export const getCampaignArticleStatusResultSchema = z.strictObject({
   ),
 });
 
+const visibilityLatestWaveSchema = z.strictObject({
+  wave_id: nullableString,
+  label: nullableString,
+  status: nullableString,
+  prompt_count: nullableNumber,
+  answer_count: nullableNumber,
+  created_at: nullableString,
+});
+
+const visibilityPanelSummarySchema = z.strictObject({
+  panel_id: nullableString,
+  domain: nullableString,
+  brand_name: nullableString,
+  profile_id: nullableString,
+  wave_count: nullableNumber,
+  latest_wave: visibilityLatestWaveSchema.nullable(),
+});
+
+export const getVisibilityPanelStateResultSchema = z.strictObject({
+  panels: z.array(visibilityPanelSummarySchema),
+  deck_count: nullableNumber,
+});
+
+const visibilityEngineRateSchema = z.strictObject({
+  engine: nullableString,
+  label: nullableString,
+  mention_rate: nullableNumber,
+  mention_rate_prev: nullableNumber,
+  cited_rate: nullableNumber,
+  cited_rate_prev: nullableNumber,
+});
+
+const visibilityCompetitorSchema = z.strictObject({
+  name: nullableString,
+  mentions: nullableNumber,
+  share: nullableNumber,
+  is_brand: nullableBoolean,
+});
+
+export const getVisibilityOverviewResultSchema = z.strictObject({
+  panel: visibilityPanelSummarySchema.nullable(),
+  wave: visibilityLatestWaveSchema.nullable(),
+  kpis: z
+    .strictObject({
+      unbranded_answers: nullableNumber,
+      unbranded_prompts: nullableNumber,
+      mention_rate: nullableNumber,
+      mention_count: nullableNumber,
+      cited_rate: nullableNumber,
+      cited_count: nullableNumber,
+    })
+    .nullable(),
+  engines: z.array(visibilityEngineRateSchema),
+  competitors: z.array(visibilityCompetitorSchema),
+  highlights: z.array(z.string()),
+});
+
 export const DIRECTORY_RESULT_SCHEMAS = {
   get_user: getUserResultSchema,
   list_teams: listTeamsResultSchema,
@@ -184,6 +241,8 @@ export const DIRECTORY_RESULT_SCHEMAS = {
   get_campaign: getCampaignResultSchema,
   list_campaign_articles: listCampaignArticlesResultSchema,
   get_campaign_article_status: getCampaignArticleStatusResultSchema,
+  get_visibility_panel_state: getVisibilityPanelStateResultSchema,
+  get_visibility_overview: getVisibilityOverviewResultSchema,
 } as const satisfies Record<DirectoryToolName, DirectoryResultSchema>;
 
 export type GetUserResult = z.infer<typeof getUserResultSchema>;
@@ -196,3 +255,5 @@ export type ListCampaignsResult = z.infer<typeof listCampaignsResultSchema>;
 export type GetCampaignResult = z.infer<typeof getCampaignResultSchema>;
 export type ListCampaignArticlesResult = z.infer<typeof listCampaignArticlesResultSchema>;
 export type GetCampaignArticleStatusResult = z.infer<typeof getCampaignArticleStatusResultSchema>;
+export type GetVisibilityPanelStateResult = z.infer<typeof getVisibilityPanelStateResultSchema>;
+export type GetVisibilityOverviewResult = z.infer<typeof getVisibilityOverviewResultSchema>;

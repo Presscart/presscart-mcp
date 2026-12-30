@@ -97,6 +97,7 @@ export const LEGACY_TOOL_NAMES = [
   'get_visibility_overview',
   'get_visibility_gaps',
   'get_visibility_citations',
+  'suggest_visibility_prompts',
   'run_visibility_wave',
 ] as const;
 

@@ -30,6 +30,7 @@ const VISIBILITY_TOOL_NAMES = [
   'get_visibility_overview',
   'get_visibility_gaps',
   'get_visibility_citations',
+  'suggest_visibility_prompts',
   'run_visibility_wave',
 ] as const;
 
@@ -78,7 +79,7 @@ const gapsResponse = {
   ],
 };
 
-test('registers exactly the five AI Visibility tools', () => {
+test('registers exactly the six AI Visibility tools', () => {
   const tools = createToolHarness(registerVisibilityTools);
   assert.deepEqual([...tools.keys()], [...VISIBILITY_TOOL_NAMES]);
 });
@@ -109,6 +110,7 @@ test('read tools are read-only and run_visibility_wave is a non-idempotent addit
     'get_visibility_overview',
     'get_visibility_gaps',
     'get_visibility_citations',
+    'suggest_visibility_prompts',
   ]) {
     const { annotations } = getTool(name).config;
     assert.equal(annotations.readOnlyHint, true, name);
@@ -122,6 +124,35 @@ test('read tools are read-only and run_visibility_wave is a non-idempotent addit
   assert.match(run.description, /explicit confirmation/i);
   assert.match(run.description, /Presscart Balance/);
   assert.match(run.description, /no dry run/i);
+  assert.match(run.description, /suggest_visibility_prompts/);
+});
+
+test('suggest_visibility_prompts posts to /panels/suggest-prompts for starter prompts', async () => {
+  const suggested = {
+    domain: 'acme.io',
+    brand_name: 'Acme',
+    competitors: ['RivalCo'],
+    prompts: [
+      { prompt: 'best workflow automation tools for B2B teams', prompt_type: 'unbranded', topic: 'Category' },
+    ],
+    free_tier_limits: { max_prompts: 5, engines: ['chatgpt', 'google_ai_mode'] },
+  };
+  await withStubbedFetch(
+    () => jsonResponse(suggested),
+    async calls => {
+      const tool = getTool('suggest_visibility_prompts');
+      const parsed = tool.config.inputSchema.parse({
+        team_slug: 'acme',
+        domain: 'acme.io',
+        brand_name: 'Acme',
+      });
+      const result = await tool.handler(parsed, apiTokenExtra());
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.method, 'POST');
+      assert.equal(calls[0]?.url.pathname, '/teams/acme/visibility-unwrapped/panels/suggest-prompts');
+      assert.deepEqual(toolOutput(result), suggested);
+    }
+  );
 });
 
 test('get_visibility_panel_state calls GET /teams/{slug}/visibility-unwrapped/panels/state and forwards profile_id', async () => {

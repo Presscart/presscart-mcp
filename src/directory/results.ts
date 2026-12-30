@@ -12,6 +12,8 @@ import type {
   GetOrderResult,
   GetTeamResult,
   GetUserResult,
+  GetVisibilityOverviewResult,
+  GetVisibilityPanelStateResult,
   ListCampaignArticlesResult,
   ListCampaignsResult,
   ListProfileOrdersResult,
@@ -337,6 +339,89 @@ function readNumber(owner: ApiRecord | undefined, key: string) {
 function readBoolean(owner: ApiRecord | undefined, key: string) {
   const value = owner?.[key];
   return typeof value === 'boolean' ? value : null;
+}
+
+function readStringList(owner: ApiRecord | undefined, key: string, maxLength = 20): string[] {
+  const value = owner?.[key];
+  if (!Array.isArray(value)) return [];
+  const items: string[] = [];
+  for (const entry of value) {
+    if (items.length >= maxLength) break;
+    if (typeof entry === 'string') items.push(entry);
+  }
+  return items;
+}
+
+function readVisibilityWave(wave: ApiRecord | undefined) {
+  if (!wave) return null;
+  return {
+    wave_id: readString(wave, 'wave_id'),
+    label: readString(wave, 'label'),
+    status: readString(wave, 'status'),
+    prompt_count: readNumber(wave, 'prompt_count'),
+    answer_count: readNumber(wave, 'answer_count'),
+    created_at: readString(wave, 'created_at'),
+  };
+}
+
+function readVisibilityPanel(panel: ApiRecord | undefined) {
+  if (!panel) return null;
+  return {
+    panel_id: readString(panel, 'panel_id'),
+    domain: readString(panel, 'domain'),
+    brand_name: readString(panel, 'brand_name'),
+    profile_id: readString(panel, 'profile_id'),
+    wave_count: readNumber(panel, 'wave_count'),
+    latest_wave: readVisibilityWave(readRecord(panel, 'latest_wave')),
+  };
+}
+
+export function buildGetVisibilityPanelStateResult(
+  response: unknown
+): GetVisibilityPanelStateResult {
+  const envelope = asRecord(response);
+  return {
+    panels: readRecords(envelope, 'panels', DIRECTORY_RECORDS_CAP)
+      .map(readVisibilityPanel)
+      .filter((panel): panel is NonNullable<typeof panel> => panel !== null),
+    deck_count: readNumber(envelope, 'deck_count'),
+  };
+}
+
+export function buildGetVisibilityOverviewResult(
+  response: unknown
+): GetVisibilityOverviewResult {
+  const overview = asRecord(response);
+  const kpis = readRecord(overview, 'kpis');
+  return {
+    panel: readVisibilityPanel(readRecord(overview, 'panel')),
+    wave: readVisibilityWave(readRecord(overview, 'wave')),
+    kpis: kpis
+      ? {
+          unbranded_answers: readNumber(kpis, 'unbranded_answers'),
+          unbranded_prompts: readNumber(kpis, 'unbranded_prompts'),
+          mention_rate: readNumber(kpis, 'mention_rate'),
+          mention_count: readNumber(kpis, 'mention_count'),
+          cited_rate: readNumber(kpis, 'cited_rate'),
+          cited_count: readNumber(kpis, 'cited_count'),
+        }
+      : null,
+    engines: readRecords(overview, 'engines', 10).map(engine => ({
+      engine: readString(engine, 'engine'),
+      label: readString(engine, 'label'),
+      mention_rate: readNumber(engine, 'mention_rate'),
+      mention_rate_prev: readNumber(engine, 'mention_rate_prev'),
+      cited_rate: readNumber(engine, 'cited_rate'),
+      cited_rate_prev: readNumber(engine, 'cited_rate_prev'),
+    })),
+    competitors: readRecords(overview, 'competitors', 15).map(comp => ({
+      name: readString(comp, 'name'),
+      mentions: readNumber(comp, 'mentions'),
+      share: readNumber(comp, 'share'),
+      is_brand: readBoolean(comp, 'is_brand'),
+    })),
+    highlights: readStringList(overview, 'highlights', 10),
+  };
 }
 
 // Aggregate counts may arrive as numeric strings (Postgres bigint); accept only

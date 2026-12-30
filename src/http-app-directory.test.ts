@@ -133,7 +133,7 @@ test('each route lists only its own tool surface across both 2025-11-25 and 2026
   stubApi();
   const { base } = await start();
 
-  assert.equal(STAGE_A.length, 10);
+  assert.equal(STAGE_A.length, 12);
   assert.equal((await listToolNames(base, '/mcp', tokenHeader)).length, LEGACY_TOOL_COUNT);
   assert.deepEqual(await listToolNames(base, '/mcp/openai', tokenHeader), STAGE_A);
   assert.deepEqual(await listToolNames(base, '/mcp/claude-directory', tokenHeader), STAGE_A);

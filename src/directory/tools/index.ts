@@ -17,6 +17,7 @@ import {
 } from './campaigns.js';
 import type { DirectoryToolDefinition } from './definition.js';
 import { getOrderTool, listProfileOrdersTool } from './orders.js';
+import { getVisibilityOverviewTool, getVisibilityPanelStateTool } from './visibility.js';
 
 export type { DirectoryToolDefinition } from './definition.js';
 
@@ -31,6 +32,8 @@ const DIRECTORY_TOOL_DEFINITION_LIST: readonly DirectoryToolDefinition[] = Objec
   getCampaignTool,
   listCampaignArticlesTool,
   getCampaignArticleStatusTool,
+  getVisibilityPanelStateTool,
+  getVisibilityOverviewTool,
 ]);
 
 export function assertDirectoryToolCoverage(

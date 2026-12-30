@@ -166,7 +166,7 @@ test(`stateless /mcp serves 2025-11-25 initialize, lists ${LEGACY_TOOL_COUNT} to
   assert.equal(del.status, 405);
 });
 
-test('MCP 2026-07-28 serves server/discover, role-filtered tools/list (72 vs 97), Skills over MCP, and cacheHints', async () => {
+test('MCP 2026-07-28 serves server/discover, role-filtered tools/list (73 vs 98), Skills over MCP, and cacheHints', async () => {
   const api = stubApi();
   const { base } = await start(
     baseConfig({
@@ -190,7 +190,7 @@ test('MCP 2026-07-28 serves server/discover, role-filtered tools/list (72 vs 97)
   assert.equal(discoverResult.ttlMs, 300_000);
   assert.equal(discoverResult.cacheScope, 'public');
 
-  // Buyer-only user sees 72 tools with private cacheHints
+  // Buyer-only user sees 73 tools with private cacheHints
   const buyerToolsResp = await sendModernMcp(base, '/mcp', 'tools/list', {}, {
     authorization: 'Bearer buyer-only',
   });
@@ -206,7 +206,7 @@ test('MCP 2026-07-28 serves server/discover, role-filtered tools/list (72 vs 97)
   assert.equal(buyerToolsResult.ttlMs, 60_000);
   assert.equal(buyerToolsResult.cacheScope, 'private');
 
-  // Publisher user and claimless token see all 97 tools
+  // Publisher user and claimless token see all 98 tools
   for (const token of ['publisher-user', 'legacy-claimless']) {
     const allToolsResp = await sendModernMcp(base, '/mcp', 'tools/list', {}, {
       authorization: `Bearer ${token}`,
@@ -693,10 +693,10 @@ test('OAuth discovery regression: anonymous /mcp is challenged with the path-spe
     resource_name: 'Presscart MCP',
   });
 
-  // 4. Authenticated callers enumerate tools: 72 for a buyer-only account, all 97 for a publisher.
+  // 4. Authenticated callers enumerate tools: 73 for a buyer-only account, all 98 for a publisher.
   const buyerTools = await listToolNames(base, '/mcp', { authorization: 'Bearer buyer-only' });
   assert.equal(buyerTools.length, CLIENT_ONLY_TOOL_COUNT);
-  assert.equal(CLIENT_ONLY_TOOL_COUNT, 72);
+  assert.equal(CLIENT_ONLY_TOOL_COUNT, 73);
   for (const name of [
     'list_teams',
     'get_team',
@@ -706,6 +706,7 @@ test('OAuth discovery regression: anonymous /mcp is challenged with the path-spe
     'complete_onboarding',
     'create_profile',
     'quote_order',
+    'suggest_visibility_prompts',
   ]) {
     assert.ok(buyerTools.includes(name), `buyer tools should include ${name}`);
   }
@@ -713,7 +714,7 @@ test('OAuth discovery regression: anonymous /mcp is challenged with the path-spe
 
   const publisherTools = await listToolNames(base, '/mcp', { authorization: 'Bearer publisher-user' });
   assert.equal(publisherTools.length, LEGACY_TOOL_COUNT);
-  assert.equal(LEGACY_TOOL_COUNT, 97);
+  assert.equal(LEGACY_TOOL_COUNT, 98);
   assert.ok(publisherTools.includes('list_outlets'));
 
   const modernBuyerTools = await sendModernMcp(base, '/mcp', 'tools/list', {}, {

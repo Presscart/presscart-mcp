@@ -86,7 +86,7 @@ for (const profileId of DIRECTORY_PROFILE_IDS) {
     const { client, close } = await connectInMemoryClient(directoryServer(profileId));
     try {
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 10);
+      assert.equal(tools.length, 12);
       assert.deepEqual(
         tools.map(tool => tool.name),
         [...DIRECTORY_PROFILES[profileId].tools],
@@ -500,13 +500,13 @@ async function startEdgePostHogFixture() {
   };
 }
 
-test('all 97 canonical tools and 10 directory tools declare object outputSchema and canonical server advertises instructions', async () => {
+test('all 98 canonical tools and 12 directory tools declare object outputSchema and canonical server advertises instructions', async () => {
   const canonical = await connectInMemoryClient(createPresscartMcpServer({}));
   try {
     assert.equal(canonical.client.getInstructions(), CANONICAL_SERVER_INSTRUCTIONS);
     const { tools } = await canonical.client.listTools();
     assert.equal(tools.length, LEGACY_TOOL_COUNT);
-    assert.equal(tools.length, 97);
+    assert.equal(tools.length, 98);
     for (const tool of tools) {
       assert.ok(tool.outputSchema, `${tool.name} must advertise an outputSchema`);
       assert.equal(tool.outputSchema.type, 'object', `${tool.name} outputSchema must be type object`);
@@ -519,7 +519,7 @@ test('all 97 canonical tools and 10 directory tools declare object outputSchema 
     const dir = await connectInMemoryClient(directoryServer(profileId));
     try {
       const { tools } = await dir.client.listTools();
-      assert.equal(tools.length, 10);
+      assert.equal(tools.length, 12);
       for (const tool of tools) {
         assert.ok(tool.outputSchema, `${profileId}:${tool.name} must advertise an outputSchema`);
         assert.equal(tool.outputSchema.type, 'object', `${profileId}:${tool.name} outputSchema must be type object`);
@@ -546,7 +546,7 @@ test('role-filtered tools/list omits the exact 25 publisher-only tools for hasPu
   const expectedClientToolNames = LEGACY_TOOL_NAMES.filter(
     name => !PUBLISHER_ONLY_TOOL_NAMES.has(name),
   );
-  assert.equal(expectedClientToolNames.length, 72);
+  assert.equal(expectedClientToolNames.length, 73);
 
   const clientServer = createPresscartMcpServer({ hasPublisherTeam: false });
   const publisherServer = createPresscartMcpServer({ hasPublisherTeam: true });
@@ -566,24 +566,24 @@ test('role-filtered tools/list omits the exact 25 publisher-only tools for hasPu
     const publisherList = await publisherConn.client.listTools();
     const defaultList = await defaultConn.client.listTools();
 
-    assert.equal(clientList.tools.length, 72);
+    assert.equal(clientList.tools.length, 73);
     assert.deepEqual(
       clientList.tools.map(t => t.name),
       expectedClientToolNames,
     );
     // Cursor fallback path must also omit publisher-only tools in client mode.
     const clientCursorList = await clientConn.client.listTools({ cursor: 'page-2' });
-    assert.equal(clientCursorList.tools.length, 72);
+    assert.equal(clientCursorList.tools.length, 73);
     assert.deepEqual(
       clientCursorList.tools.map(t => t.name),
       expectedClientToolNames,
     );
-    assert.equal(publisherList.tools.length, 97);
+    assert.equal(publisherList.tools.length, 98);
     assert.deepEqual(
       publisherList.tools.map(t => t.name),
       LEGACY_TOOL_NAMES,
     );
-    assert.equal(defaultList.tools.length, 97);
+    assert.equal(defaultList.tools.length, 98);
     assert.deepEqual(
       defaultList.tools.map(t => t.name),
       LEGACY_TOOL_NAMES,
@@ -647,8 +647,8 @@ test('role-filtered tools/list omits the exact 25 publisher-only tools for hasPu
       createPresscartMcpServer({ hasPublisherTeam: true }),
     );
     try {
-      assert.equal((await secondClientConn.client.listTools()).tools.length, 72);
-      assert.equal((await secondAllConn.client.listTools()).tools.length, 97);
+      assert.equal((await secondClientConn.client.listTools()).tools.length, 73);
+      assert.equal((await secondAllConn.client.listTools()).tools.length, 98);
     } finally {
       await secondClientConn.close();
       await secondAllConn.close();

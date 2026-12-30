@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 /**
- * Reusable Zod v4 `z.looseObject(...)` output schemas for all 97 canonical `/mcp` tools.
+ * Reusable Zod v4 `z.looseObject(...)` output schemas for all 98 canonical `/mcp` tools.
  *
  * Upstream-passthrough schemas keep non-structural fields optional/nullish inside loose objects
  * while requiring known envelope and union-discriminator fields (`records`, `users`, `id`,
@@ -392,6 +392,16 @@ export const visibilityCitationsOutputSchema = z.looseObject({
   gaps: z.array(visibilityGapOutputSchema).nullish(),
 });
 
+export const suggestVisibilityPromptsOutputSchema = z.looseObject({
+  domain: z.string().nullish(),
+  brand_name: z.string().nullish(),
+  competitors: z.array(z.string()).nullish(),
+  prompts: z.array(z.unknown()).nullish(),
+  limits: z.looseObject({}).nullish(),
+  free_tier_limits: z.looseObject({}).nullish(),
+  needs_context: z.boolean().nullish(),
+});
+
 export const CANONICAL_TOOL_OUTPUT_SCHEMAS = Object.freeze({
   // Auth (1)
   get_user: getUserOutputSchema,
@@ -511,11 +521,12 @@ export const CANONICAL_TOOL_OUTPUT_SCHEMAS = Object.freeze({
   get_publisher_agreement_status: publisherAgreementStatusOutputSchema,
   get_publisher_onboarding_status: publisherOnboardingStatusOutputSchema,
 
-  // AI Visibility (5)
+  // AI Visibility (6)
   get_visibility_panel_state: visibilityPanelStateOutputSchema,
   get_visibility_overview: entityOutputSchema,
   get_visibility_gaps: visibilityGapsOutputSchema,
   get_visibility_citations: visibilityCitationsOutputSchema,
+  suggest_visibility_prompts: suggestVisibilityPromptsOutputSchema,
   run_visibility_wave: mutationResultOutputSchema,
 } as const);
 

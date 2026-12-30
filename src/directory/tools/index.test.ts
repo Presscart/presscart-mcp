@@ -790,7 +790,7 @@ test('every directory tool advertises a closed additionalProperties=false JSON o
   const { client, close } = await connectInMemoryClient(directoryServer());
   try {
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 10);
+    assert.equal(listed.tools.length, 12);
     for (const tool of listed.tools) {
       assert.ok(tool.outputSchema, `${tool.name} missing outputSchema`);
       assert.equal(tool.outputSchema.type, 'object', `${tool.name} outputSchema must be object`);
@@ -803,6 +803,107 @@ test('every directory tool advertises a closed additionalProperties=false JSON o
   } finally {
     await close();
   }
+});
+
+test('directory AI Visibility tools call panel state and overview and strip unallowlisted fields', async () => {
+  const panelId = '4b0f4d1e-6f3a-4a52-8d57-0a5c6a6d9f11';
+  const waveId = '9a7c2f10-3b55-4f0e-9a1d-7c1c2b8e3d22';
+
+  await withStubbedFetch(
+    request => {
+      if (request.url.pathname.endsWith('/panels/state')) {
+        return jsonResponse({
+          panels: [
+            {
+              panel_id: panelId,
+              domain: 'acme.io',
+              brand_name: 'Acme',
+              profile_id: ids.profileId,
+              wave_count: 2,
+              latest_wave: {
+                wave_id: waveId,
+                label: 'Dec 2026',
+                status: 'completed',
+                prompt_count: 5,
+                answer_count: 30,
+                created_at: '2026-12-30T00:00:00Z',
+                internal_secret: 'must-be-stripped',
+              },
+              schedule: { metered_state: 'off' },
+            },
+          ],
+          deck_count: 1,
+          billing_secret: 'must-be-stripped',
+        });
+      }
+      return jsonResponse({
+        panel: {
+          panel_id: panelId,
+          domain: 'acme.io',
+          brand_name: 'Acme',
+          profile_id: ids.profileId,
+          wave_count: 2,
+          latest_wave: null,
+        },
+        wave: {
+          wave_id: waveId,
+          label: 'Dec 2026',
+          status: 'completed',
+          prompt_count: 5,
+          answer_count: 30,
+          created_at: '2026-12-30T00:00:00Z',
+        },
+        kpis: {
+          unbranded_answers: 30,
+          unbranded_prompts: 5,
+          mention_rate: 40,
+          mention_count: 12,
+          cited_rate: 20,
+          cited_count: 6,
+        },
+        engines: [
+          {
+            engine: 'chatgpt',
+            label: 'ChatGPT',
+            mention_rate: 50,
+            mention_rate_prev: 40,
+            cited_rate: 25,
+            cited_rate_prev: 20,
+          },
+        ],
+        competitors: [{ name: 'Rival', mentions: 10, share: 33, is_brand: false }],
+        highlights: ['ChatGPT mentions Acme in 50% of unbranded prompts.'],
+        checkout_link: 'https://checkout.stripe.com/must-be-stripped',
+      });
+    },
+    async requests => {
+      const { client, close } = await connectInMemoryClient(directoryServer());
+      try {
+        const stateRes = await client.callTool({
+          name: 'get_visibility_panel_state',
+          arguments: { team_slug: ids.teamSlug },
+        });
+        assert.equal(stateRes.isError, undefined, readTextContent(stateRes));
+        assert.equal(
+          'billing_secret' in (stateRes.structuredContent as Record<string, unknown>),
+          false
+        );
+
+        const overviewRes = await client.callTool({
+          name: 'get_visibility_overview',
+          arguments: { team_slug: ids.teamSlug, panel_id: panelId },
+        });
+        assert.equal(overviewRes.isError, undefined, readTextContent(overviewRes));
+        assert.equal(
+          'checkout_link' in (overviewRes.structuredContent as Record<string, unknown>),
+          false
+        );
+        assert.equal(requests.length, 2);
+      } finally {
+        await close();
+      }
+    }
+  );
 });
 
 test('team slugs with internal dots still pass validation', async () => {
