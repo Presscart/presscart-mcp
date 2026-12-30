@@ -1060,7 +1060,7 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
       const buyerToolsRes = await postModern('/mcp', 'tools/list', buyerToken, {}, 2);
       assert.equal(buyerToolsRes.status, 200);
       const buyerTools = buyerToolsRes.body.result?.tools as Array<{ name: string }>;
-      assert.equal(buyerTools.length, 72);
+      assert.equal(buyerTools.length, 73);
       for (const name of ['become_publisher', 'complete_onboarding', 'create_profile', 'quote_order']) {
         assert.equal(
           buyerTools.some(tool => tool.name === name),
@@ -1072,12 +1072,12 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
       const publisherToolsRes = await postModern('/mcp', 'tools/list', publisherToken, {}, 3);
       assert.equal(publisherToolsRes.status, 200);
       const publisherTools = publisherToolsRes.body.result?.tools as Array<{ name: string }>;
-      assert.equal(publisherTools.length, 97);
+      assert.equal(publisherTools.length, 98);
 
       const openaiToolsRes = await postModern('/mcp/openai', 'tools/list', openaiToken, {}, 4);
       assert.equal(openaiToolsRes.status, 200);
       const openaiTools = openaiToolsRes.body.result?.tools as Array<{ name: string }>;
-      assert.equal(openaiTools.length, 10);
+      assert.equal(openaiTools.length, 12);
 
       const buyerSkillsRes = await postModern('/mcp', 'skills/list', buyerToken, {}, 5);
       assert.equal(buyerSkillsRes.status, 200);
@@ -1206,7 +1206,7 @@ test('real workerd (Miniflare) smoke gate: production wrangler.jsonc flags, OAut
       const legacyListBody = (await readMcpResponseBody(legacyListRes)) as {
         result?: { tools?: unknown[] };
       };
-      assert.equal(legacyListBody.result?.tools?.length, 72);
+      assert.equal(legacyListBody.result?.tools?.length, 73);
     });
 
     await t.test('6. PostHog telemetry inside workerd: delayed tool call, deterministic HTTP/SSE client disconnects, and deterministic concurrent overlap', async () => {
