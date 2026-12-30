@@ -12,6 +12,8 @@ export const STAGE_A_TOOLS = Object.freeze([
   'get_campaign',
   'list_campaign_articles',
   'get_campaign_article_status',
+  'get_visibility_panel_state',
+  'get_visibility_overview',
 ] as const);
 export type DirectoryToolName = (typeof STAGE_A_TOOLS)[number];
 

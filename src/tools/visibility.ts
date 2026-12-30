@@ -159,11 +159,46 @@ export function registerVisibilityTools(server: McpServer, options: ServerOption
   );
 
   server.registerTool(
+    'suggest_visibility_prompts',
+    {
+      title: 'Suggest AI Visibility Prompts',
+      description:
+        'Generate starter unbranded commercial buyer prompts and competitor names for a brand domain before starting AI Visibility tracking. Read-only and free ($0/mo, no credit card). Call this when get_visibility_panel_state returns an empty panels array so you can review up to 5 starter unbranded buyer prompts with the user before calling run_visibility_wave.',
+      inputSchema: z.object({
+        team_slug: teamSlugSchema,
+        domain: z
+          .string()
+          .trim()
+          .min(1)
+          .max(255)
+          .describe('Brand website domain, for example example.com.'),
+        brand_name: z.string().trim().min(1).max(120).optional(),
+        profile_id: uuidSchema.optional().describe('Optional brand profile ID from list_profiles.'),
+      }),
+      outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.suggest_visibility_prompts,
+      annotations: readOnlyTool,
+    },
+    async (input, extra) => {
+      requirePermission(extra, options, 'visibility.read');
+      const { team_slug, ...rest } = input;
+      const body = Object.fromEntries(
+        Object.entries(rest).filter(([, value]) => value !== undefined)
+      );
+      const api = createPresscartApiClient(extra, options);
+      const response = await api.post(
+        teamRoute(team_slug, `${VISIBILITY_BASE}/panels/suggest-prompts`),
+        body
+      );
+      return jsonResult(response);
+    }
+  );
+
+  server.registerTool(
     'run_visibility_wave',
     {
       title: 'Run AI Visibility Wave',
       description:
-        'Start a new AI Visibility measurement wave for a brand domain, used to check whether AI answers changed after placements were published. The wave is queued and returns status "queued"; it takes a while to finish, so poll get_visibility_panel_state until latest_wave.status is "completed", then call get_visibility_overview. This is a side-effecting call that starts a measurement run and may use account resources such as Presscart Balance, so there is no dry run: tell the user what will run (domain, prompts, engines) and get their explicit confirmation before calling, and never call it just to refresh data you can already read. Do not call it again while latest_wave.status is "queued" or "running". Take domain, brand_name, profile_id, and the prompts (from schedule.ordered_prompts, at most 5) from get_visibility_panel_state so the wave matches the existing panel; competitors is optional (up to 10 names). Set save_domain_to_profile only if the user asks to store the domain on the profile. Results are measurements of what AI engines answered on that run and are not a guarantee of future citations.',
+        'Create a brand AI Visibility panel or start a new measurement wave. The first panel tracks up to 5 unbranded buyer prompts daily on ChatGPT and Google AI Mode for $0/mo with no credit card required; extra prompts or engines beyond the free tier may draw from Presscart Balance. The wave is queued and returns status "queued"; poll get_visibility_panel_state until latest_wave.status is "completed", then call get_visibility_overview and get_visibility_gaps. This is a side-effecting call with no dry run: tell the user what will run (domain, prompts, engines, and whether it is inside the $0/mo free tier) and get their explicit confirmation before calling, and never call it just to refresh data you can already read. Do not call it again while latest_wave.status is "queued" or "running". If get_visibility_panel_state returns an empty panels array, call suggest_visibility_prompts first to generate up to 5 starter prompts. For an existing panel, take domain, brand_name, profile_id, and prompts (from schedule.ordered_prompts, at most 5) from get_visibility_panel_state. Competitors is optional (up to 10 names). Set save_domain_to_profile only if the user asks to store the domain on the profile. Results are measurements of what AI engines answered on that run and are not a guarantee of future citations.',
       inputSchema: z.object({
         team_slug: teamSlugSchema,
         domain: z

@@ -19,6 +19,8 @@ const expectedStageATools = [
   'get_campaign',
   'list_campaign_articles',
   'get_campaign_article_status',
+  'get_visibility_panel_state',
+  'get_visibility_overview',
 ];
 
 test('defines exactly the openai and claude-directory profiles', () => {
@@ -26,7 +28,7 @@ test('defines exactly the openai and claude-directory profiles', () => {
   assert.deepEqual(Object.keys(DIRECTORY_PROFILES), ['openai', 'claude-directory']);
 });
 
-test('pins the Stage A allowlist to the ten approved read tools', () => {
+test('pins the Stage A allowlist to the twelve approved read tools', () => {
   assert.deepEqual([...STAGE_A_TOOLS], expectedStageATools);
 });
 
