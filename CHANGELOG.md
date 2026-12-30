@@ -1,3 +1,10 @@
+## [1.8.1](https://github.com/Presscart/presscart-mcp/compare/v1.8.0...v1.8.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* **mcp:** include business and individual buyer teams in media-list NDA guidance ([#60](https://github.com/Presscart/presscart-mcp/issues/60)) ([df15418](https://github.com/Presscart/presscart-mcp/commit/df15418ba228efbad0338025cf99e41f2afa8adb))
+
 # [1.8.0](https://github.com/Presscart/presscart-mcp/compare/v1.7.0...v1.8.0) (2026-12-23)
 
 
