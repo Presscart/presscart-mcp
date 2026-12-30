@@ -1,3 +1,10 @@
+## [1.8.2](https://github.com/Presscart/presscart-mcp/compare/v1.8.1...v1.8.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **mcp:** link media-list NDA guidance to /marketplace deep link instead of nonexistent team path ([#61](https://github.com/Presscart/presscart-mcp/issues/61)) ([f625d7e](https://github.com/Presscart/presscart-mcp/commit/f625d7ea8272950777c22b97a20e8d3b68e6b1c3))
+
 ## [1.8.1](https://github.com/Presscart/presscart-mcp/compare/v1.8.0...v1.8.1) (2026-12-30)
 
 
