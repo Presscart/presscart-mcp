@@ -1,0 +1,16 @@
+{
+  "name": "presscart",
+  "owner": {
+    "name": "Presscart",
+    "url": "https://www.presscart.com"
+  },
+  "description": "Presscart's official Claude Code plugin marketplace for AI visibility audits, media monitoring, and vetted editorial media placements.",
+  "plugins": [
+    {
+      "name": "presscart",
+      "source": "./plugins/presscart",
+      "description": "Close AI visibility and off-site authority gaps from your agent. Keyless visibility & agent readiness audits plus OAuth 2.1 access to 1,700+ vetted publications with upfront pricing and Placement Assurance.",
+      "category": "Marketing & PR"
+    }
+  ]
+}

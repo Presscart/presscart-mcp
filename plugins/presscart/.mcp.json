@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "presscart": {
+      "type": "http",
+      "url": "https://mcp.presscart.com/mcp"
+    },
+    "presscart-public": {
+      "type": "http",
+      "url": "https://www.presscart.com/api/public/mcp"
+    }
+  }
+}

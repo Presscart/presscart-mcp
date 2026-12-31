@@ -38,6 +38,21 @@ export async function syncVersion(repoRootUrl = new URL('..', import.meta.url)) 
   serverJson.version = version;
   await writeFile(serverJsonUrl, `${JSON.stringify(serverJson, null, 2)}\n`, 'utf8');
 
+  for (const manifestPath of [
+    'plugins/presscart/.claude-plugin/plugin.json',
+    'plugins/presscart/.cursor-plugin/plugin.json',
+    'plugins/presscart/.codex-plugin/plugin.json',
+  ]) {
+    const manifestUrl = new URL(manifestPath, baseUrl);
+    try {
+      const manifest = JSON.parse(await readFile(manifestUrl, 'utf8'));
+      manifest.version = version;
+      await writeFile(manifestUrl, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    } catch {
+      // Optional plugin manifest not present in isolated test fixtures.
+    }
+  }
+
   const lockUrl = new URL('package-lock.json', baseUrl);
   const lockText = await readFile(lockUrl, 'utf8');
   if (!ROOT_ENGINE_PATTERN.test(lockText)) {

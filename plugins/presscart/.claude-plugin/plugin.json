@@ -1,0 +1,26 @@
+{
+  "name": "presscart",
+  "displayName": "Presscart",
+  "version": "1.11.0",
+  "description": "Audit AI visibility, media mentions, and agent readiness with zero login, then shortlist, quote, order, and track disclosed editorial placements across 1,700+ vetted publications.",
+  "author": {
+    "name": "Presscart",
+    "url": "https://www.presscart.com"
+  },
+  "homepage": "https://www.presscart.com",
+  "privacyPolicyUrl": "https://www.presscart.com/privacy",
+  "icon": "./assets/icon.png",
+  "repository": "https://github.com/Presscart/presscart-mcp",
+  "license": "MIT",
+  "keywords": [
+    "pr",
+    "aeo",
+    "geo",
+    "ai-visibility",
+    "media-placements",
+    "digital-pr",
+    "backlinks",
+    "agent-readiness",
+    "presscart"
+  ]
+}
