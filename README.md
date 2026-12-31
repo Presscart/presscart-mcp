@@ -117,6 +117,22 @@ Notes:
 - `OPENAI_APPS_CHALLENGE_TOKEN` is the domain-verification token shown in OpenAI's plugin portal. When set, `GET /.well-known/openai-apps-challenge` returns it as `text/plain` with no authentication on the MCP hostname's origin. Surrounding whitespace is trimmed; when unset or blank, the route returns `404`.
 - `GET /mcp/server-card` and `GET /.well-known/mcp/server-card.json` both return the MCP Server Card (`application/mcp-server-card+json`) with no authentication: server identity, canonical `MCP_SERVER_URL`, and `supportedProtocolVersions` (including `2026-07-28`), never the tool list. Both send `Access-Control-Allow-Origin: *`, `Cache-Control: public, max-age=3600`, and a strong SHA-256 `ETag` (`304` on a matching `If-None-Match`). `presscart.com`'s `/.well-known/ai-catalog.json` can point at it instead of embedding a copy.
 
+## Plugin Marketplace Install (Claude Code, Cursor, Codex)
+
+Install the official multi-client Presscart plugin bundle (`plugins/presscart/`) to get both the authenticated buying MCP (`https://mcp.presscart.com/mcp`), the keyless public visibility MCP (`https://www.presscart.com/api/public/mcp`), and bundled skills (`audit-brand-visibility`, `close-visibility-gap`):
+
+- **Claude Code:**
+  ```bash
+  /plugin marketplace add Presscart/presscart-mcp
+  /plugin install presscart@presscart
+  ```
+- **Cursor / Grok Bot:** Add `Presscart/presscart-mcp` as a plugin marketplace (reads `.cursor-plugin/marketplace.json`) and install `presscart`.
+- **Codex CLI:**
+  ```bash
+  codex mcp add presscart --url https://mcp.presscart.com/mcp
+  codex mcp add presscart-public --url https://www.presscart.com/api/public/mcp
+  ```
+
 ## Install & Verify
 
 ```bash

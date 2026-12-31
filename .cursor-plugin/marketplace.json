@@ -1,0 +1,17 @@
+{
+  "name": "presscart",
+  "owner": {
+    "name": "Presscart",
+    "email": "support@presscart.com"
+  },
+  "metadata": {
+    "description": "Presscart's official plugin marketplace for Cursor and Grok Bot."
+  },
+  "plugins": [
+    {
+      "name": "presscart",
+      "source": "plugins/presscart",
+      "description": "Audit AI visibility and agent readiness with zero login, then shortlist, quote, and track disclosed editorial placements across 1,700+ vetted publications."
+    }
+  ]
+}

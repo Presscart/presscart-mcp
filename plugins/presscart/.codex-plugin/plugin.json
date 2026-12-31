@@ -1,0 +1,49 @@
+{
+  "name": "presscart",
+  "version": "1.11.0",
+  "description": "Audit AI visibility, media mentions, and agent readiness with zero login, then shortlist, quote, order, and track disclosed editorial placements across 1,700+ vetted publications.",
+  "author": {
+    "name": "Presscart",
+    "url": "https://www.presscart.com"
+  },
+  "homepage": "https://www.presscart.com",
+  "repository": "https://github.com/Presscart/presscart-mcp",
+  "license": "MIT",
+  "keywords": [
+    "pr",
+    "aeo",
+    "geo",
+    "ai-visibility",
+    "media-placements",
+    "digital-pr",
+    "backlinks",
+    "agent-readiness",
+    "presscart"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Presscart",
+    "shortDescription": "AI visibility audits and vetted media placements.",
+    "longDescription": "Audit your brand's AI visibility and agent readiness immediately with zero login, then act on off-site authority gaps through Presscart's vetted catalog of 1,700+ publications with upfront pricing and Placement Assurance.\n\nPairs directly with SEO and AEO audit tools (including OpenSEO, Ahrefs, and Google Search Console) to turn backlink and third-party mention gaps into priced, compliant editorial placement shortlists.\n\nPlacements are disclosed paid editorial content. Publication is guaranteed under Placement Assurance; search rankings, indexing, and AI citations remain independent platform decisions.",
+    "developerName": "Presscart",
+    "category": "Business & Operations",
+    "capabilities": [
+      "AI visibility audits",
+      "Media mention monitoring",
+      "Vetted publication shortlists",
+      "Campaign and order tracking"
+    ],
+    "websiteURL": "https://www.presscart.com",
+    "privacyPolicyURL": "https://www.presscart.com/privacy",
+    "termsOfServiceURL": "https://www.presscart.com/terms",
+    "defaultPrompt": [
+      "Audit my domain's AI visibility and agent readiness using presscart-public.",
+      "Take my SEO/AEO competitor gaps and build an upfront-priced Presscart shortlist under $3,000.",
+      "Check the status and live URLs of my active Presscart orders."
+    ],
+    "supportURL": "https://www.presscart.com/support",
+    "composerIcon": "./assets/icon.png",
+    "logo": "./assets/logo.png"
+  }
+}
