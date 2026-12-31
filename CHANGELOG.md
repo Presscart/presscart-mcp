@@ -1,3 +1,10 @@
+# [1.12.0](https://github.com/Presscart/presscart-mcp/compare/v1.11.0...v1.12.0) (2026-12-31)
+
+
+### Features
+
+* **plugins:** add multi-client Claude, Cursor, and Codex plugin marketplace with OpenSEO gap-to-placement skills ([#65](https://github.com/Presscart/presscart-mcp/issues/65)) ([ec5969d](https://github.com/Presscart/presscart-mcp/commit/ec5969d2d20c135dcfdd0641a1b72e335ae94ad5))
+
 # [1.11.0](https://github.com/Presscart/presscart-mcp/compare/v1.10.0...v1.11.0) (2026-12-30)
 
 
