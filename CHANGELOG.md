@@ -1,3 +1,10 @@
+## [1.12.1](https://github.com/Presscart/presscart-mcp/compare/v1.12.0...v1.12.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **registry:** keep server.json description within 100-char MCP registry limit ([#66](https://github.com/Presscart/presscart-mcp/issues/66)) ([1c78599](https://github.com/Presscart/presscart-mcp/commit/1c78599366643b3d8cfa564cd3a68b9e56d95bee))
+
 # [1.12.0](https://github.com/Presscart/presscart-mcp/compare/v1.11.0...v1.12.0) (2026-12-31)
 
 
