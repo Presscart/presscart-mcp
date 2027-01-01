@@ -4,14 +4,15 @@ import { z } from 'zod';
 import {
   createPresscartApiClient,
   requirePermission,
-  requireTeamId,
+  resolveTeamId,
+  resolveTeamSlug,
   type ServerOptions,
 } from '../utils/tool-context.js';
 import { isRecord } from '../utils/is-record.js';
 import { sanitizeSensitiveFields } from '../utils/sensitive-fields.js';
 import { jsonResult } from '../utils/tool-result.js';
 import { toTeamDetailsResponse } from '../utils/team-details.js';
-import { teamBySlugRoute, teamRoute } from '../utils/team-routes.js';
+import { teamBySlugRoute, teamIdRoute, teamRoute } from '../utils/team-routes.js';
 import { additiveWriteTool, readOnlyTool, updateTool } from './metadata.js';
 import { CANONICAL_TOOL_OUTPUT_SCHEMAS } from './output-schemas.js';
 import { paginationSchema, sortSchema, teamSlugSchema, uuidSchema } from './schemas.js';
@@ -91,9 +92,9 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Get Team',
       description:
-        'Fetch a team workspace by slug. Use list_teams first if the team slug is unknown. has_media_list_access reports whether the team can use the marketplace tools (list_publications, get_publication). When it is false those tools answer 403 and media_list_access_guidance explains what the user must do in Presscart, usually accepting the media-list NDA. An agent cannot accept the NDA, so relay the guidance to the user instead of retrying.',
+        'Fetch a team workspace by slug. Optional when the authenticated account has a single team (auto-resolved); use list_teams first if multiple teams exist and the team slug is unknown. has_media_list_access reports whether the team can use the marketplace tools (list_publications, get_publication). When it is false those tools answer 403 and media_list_access_guidance explains what the user must do in Presscart, usually accepting the media-list NDA. An agent cannot accept the NDA, so relay the guidance to the user instead of retrying.',
       inputSchema: z.object({
-        team_slug: teamSlugSchema,
+        team_slug: teamSlugSchema.optional(),
       }),
       outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_team,
       annotations: readOnlyTool,
@@ -101,7 +102,8 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
     async (input, extra) => {
       requirePermission(extra, options, 'teams.read');
       const api = createPresscartApiClient(extra, options);
-      const response = await api.get(teamBySlugRoute(input.team_slug));
+      const teamSlug = await resolveTeamSlug(api, input.team_slug, extra, options);
+      const response = await api.get(teamBySlugRoute(teamSlug));
       return jsonResult(toTeamDetailsResponse(response, options.runtimeEnv));
     }
   );
@@ -238,7 +240,7 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
     {
       title: 'List Profiles',
       description:
-        'List profiles for a Presscart team. If team_id is unknown, call list_teams first and use one of the returned team IDs. Use this to choose a real profile when list_teams is ambiguous; do not call campaigns or orders solely to recommend marketplace publications.',
+        'List profiles for a Presscart team. team_id is optional when the authenticated account has a single team (auto-resolved); if multiple teams exist, call list_teams first and pass one of the returned team IDs. Use this to choose a real profile when list_teams is ambiguous; do not call campaigns or orders solely to recommend marketplace publications.',
       inputSchema: z.object({
         team_id: uuidSchema.optional(),
         ...paginationSchema,
@@ -251,8 +253,8 @@ export function registerTeamTools(server: McpServer, options: ServerOptions) {
     async (input, extra) => {
       requirePermission(extra, options, 'profiles.lists');
       const api = createPresscartApiClient(extra, options);
-      const teamId = input.team_id ?? requireTeamId(extra, options);
-      const response = await api.get(`/teams/${teamId}/profiles`, {
+      const teamId = await resolveTeamId(api, input.team_id, extra, options);
+      const response = await api.get(teamIdRoute(teamId, '/profiles'), {
         limit: input.limit,
         page: input.page,
         sort_by: input.sort_by,

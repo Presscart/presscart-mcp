@@ -9,6 +9,8 @@ import {
   requireTeamId,
   resolveProfileId,
   resolveRuntimeApiConfig,
+  resolveTeamId,
+  resolveTeamSlug,
 } from './tool-context.js';
 
 test('leaves MCP sessions to upstream API authorization checks', () => {
@@ -270,5 +272,208 @@ test('createPresscartApiClient threads runtimeEnv.presscartApiFetch to Presscart
     assert.equal(captured[0]?.headers.get('x-presscart-oauth-grant-id'), 'grant-binding-1');
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('resolveTeamId and resolveTeamSlug auto-resolve single-team OAuth accounts and reject multi-team ambiguity without leaking PII', async () => {
+  const teamA = '0f9f6c55-4f8c-4c55-9a0a-3a7c1b2d4e5f';
+  const teamB = '1a2b3c4d-5e6f-4789-9abc-def012345678';
+  const oauthExtra = {
+    http: {
+      authInfo: {
+        token: 'oauth-jwt',
+        extra: { source: 'mcp', oauth_grant_id: 'grant-1' },
+      },
+    },
+  };
+
+  const makeClient = (payload: unknown, seen: string[]) =>
+    createPresscartApiClient(oauthExtra, {
+      runtimeEnv: {
+        presscartApiUrl: 'https://api.presscart.test',
+        presscartApiTimeoutMs: 5_000,
+        mcpInternalAuthToken: 'internal-secret',
+        presscartApiFetch: async input => {
+          seen.push(input instanceof Request ? input.url : String(input));
+          return new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      },
+    });
+
+  // Explicit arguments make zero extra /teams requests
+  {
+    const seen: string[] = [];
+    const api = makeClient({ records: [] }, seen);
+    assert.equal(await resolveTeamId(api, teamA, oauthExtra, {}), teamA);
+    assert.equal(await resolveTeamSlug(api, 'raintech', oauthExtra, {}), 'raintech');
+    assert.equal(seen.length, 0);
+  }
+
+  // Single-team OAuth account auto-resolves both team_id and team_slug
+  {
+    const seen: string[] = [];
+    const api = makeClient(
+      { records: [{ id: teamA, slug: 'viewengine', name: 'ViewEngine' }], total_records: 1 },
+      seen,
+    );
+    assert.equal(await resolveTeamId(api, undefined, oauthExtra, {}), teamA);
+    assert.equal(await resolveTeamSlug(api, undefined, oauthExtra, {}), 'viewengine');
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0], 'https://api.presscart.test/teams?limit=10');
+  }
+
+  // Single record on page with total_records > 1 refuses to guess
+  {
+    const seen: string[] = [];
+    const api = makeClient(
+      { records: [{ id: teamA, slug: 'viewengine', name: 'ViewEngine' }], total_records: 2 },
+      seen,
+    );
+    await assert.rejects(
+      () => resolveTeamId(api, undefined, oauthExtra, {}),
+      /Multiple Presscart teams are available.*viewengine.*and 1 more/,
+    );
+    await assert.rejects(
+      () => resolveTeamSlug(api, undefined, oauthExtra, {}),
+      /Multiple Presscart teams are available.*Pass team_slug explicitly/,
+    );
+  }
+
+  // Multi-team account lists safe team identifiers and strips emails/PII
+  {
+    const seen: string[] = [];
+    const api = makeClient(
+      {
+        records: [
+          { id: teamA, slug: 'alpha', name: 'Alpha\nAgency', billing_email: 'secret@alpha.test' },
+          { id: teamB, slug: 'beta', name: 'Beta Co', billing_email: 'secret@beta.test' },
+        ],
+        total_records: 2,
+      },
+      seen,
+    );
+    await assert.rejects(
+      () => resolveTeamId(api, undefined, oauthExtra, {}),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /Alpha Agency \(slug: alpha, id: 0f9f6c55-4f8c-4c55-9a0a-3a7c1b2d4e5f\)/);
+        assert.match(error.message, /Beta Co \(slug: beta, id: 1a2b3c4d-5e6f-4789-9abc-def012345678\)/);
+        assert.doesNotMatch(error.message, /secret@alpha\.test|secret@beta\.test/);
+        return true;
+      },
+    );
+  }
+
+  // Zero-team account directs user to onboarding
+  {
+    const seen: string[] = [];
+    const api = makeClient({ records: [], total_records: 0 }, seen);
+    await assert.rejects(
+      () => resolveTeamId(api, undefined, oauthExtra, {}),
+      /No Presscart team workspace was found.*complete_onboarding/,
+    );
+    await assert.rejects(
+      () => resolveTeamSlug(api, undefined, oauthExtra, {}),
+      /No Presscart team workspace was found.*complete_onboarding/,
+    );
+  }
+
+  // Hostile/malformed slug or non-UUID id from upstream is rejected
+  {
+    const seen: string[] = [];
+    const api = makeClient(
+      { records: [{ id: 'not-a-uuid', slug: '../admin', name: 'Bad' }], total_records: 1 },
+      seen,
+    );
+    await assert.rejects(
+      () => resolveTeamId(api, undefined, oauthExtra, {}),
+      /team_id is required\. Call list_teams/,
+    );
+    await assert.rejects(
+      () => resolveTeamSlug(api, undefined, oauthExtra, {}),
+      /team_slug is required\. Call list_teams/,
+    );
+  }
+
+  // Malformed pagination metadata refuses to guess
+  for (const badTotal of ['2', -1, 1.5, null, Number.NaN]) {
+    const seen: string[] = [];
+    const api = makeClient(
+      { records: [{ id: teamA, slug: 'viewengine', name: 'ViewEngine' }], total_records: badTotal },
+      seen,
+    );
+    await assert.rejects(
+      () => resolveTeamId(api, undefined, oauthExtra, {}),
+      /team_id is required\. Call list_teams/,
+    );
+    await assert.rejects(
+      () => resolveTeamSlug(api, undefined, oauthExtra, {}),
+      /team_slug is required\. Call list_teams/,
+    );
+  }
+
+  // Inconsistent pagination (empty records with positive total_records) does not claim zero teams
+  {
+    const seen: string[] = [];
+    const api = makeClient({ records: [], total_records: 2 }, seen);
+    await assert.rejects(
+      () => resolveTeamId(api, undefined, oauthExtra, {}),
+      /team_id is required\. Call list_teams/,
+    );
+    await assert.rejects(
+      () => resolveTeamSlug(api, undefined, oauthExtra, {}),
+      /team_slug is required\. Call list_teams/,
+    );
+  }
+
+  // Bound session team_id looks up GET /teams/{boundTeamId} directly and never falls through to another team
+  {
+    const boundExtra = {
+      http: {
+        authInfo: {
+          token: 'api-token',
+          extra: { source: 'api_token', presscart_api_token: 'tok', team_id: teamB },
+        },
+      },
+    };
+    const seen: string[] = [];
+    const api = createPresscartApiClient(boundExtra, {
+      runtimeEnv: {
+        presscartApiUrl: 'https://api.presscart.test',
+        presscartApiTimeoutMs: 5_000,
+        presscartApiFetch: async input => {
+          const url = input instanceof Request ? input.url : String(input);
+          seen.push(url);
+          if (url === `https://api.presscart.test/teams/${teamB}`) {
+            return new Response(JSON.stringify({ id: teamB, slug: 'team-b' }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ records: [{ id: teamA, slug: 'team-a' }], total_records: 1 }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      },
+    });
+    assert.equal(await resolveTeamSlug(api, undefined, boundExtra, {}), 'team-b');
+    assert.deepEqual(seen, [`https://api.presscart.test/teams/${teamB}`]);
+
+    // When bound team lookup fails or returns invalid slug, fail closed instead of picking another team
+    const failingApi = createPresscartApiClient(boundExtra, {
+      runtimeEnv: {
+        presscartApiUrl: 'https://api.presscart.test',
+        presscartApiTimeoutMs: 5_000,
+        presscartApiFetch: async () => new Response('Not found', { status: 404 }),
+      },
+    });
+    await assert.rejects(
+      () => resolveTeamSlug(failingApi, undefined, boundExtra, {}),
+      /team_slug is required\. Call list_teams/,
+    );
   }
 });

@@ -6,6 +6,8 @@ import {
   createPresscartApiClient,
   requirePermission,
   resolveProfileId,
+  resolveTeamId,
+  resolveTeamSlug,
   type ServerOptions,
 } from '../utils/tool-context.js';
 import { CONTROL_CHAR_PATTERN, getPresscartAppUrl, type AppUrlConfig } from '../utils/article-urls.js';
@@ -278,9 +280,9 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Get Team Credits',
       description:
-        "Check a team's available Presscart credit balance, held credits, promotional credits and expiration, and net balance before placing orders with create_order or checking whether Team Credits will auto-apply. Use list_credit_transactions to inspect credit ledger history and get_team_funding to inspect credit funding options and packs. Call list_teams first if team_slug is unknown.",
+        "Check a team's available Presscart credit balance, held credits, promotional credits and expiration, and net balance before placing orders with create_order or checking whether Team Credits will auto-apply. Use list_credit_transactions to inspect credit ledger history and get_team_funding to inspect credit funding options and packs. team_slug is optional when the authenticated account has a single team (auto-resolved); call list_teams first if multiple teams exist.",
       inputSchema: z.object({
-        team_slug: teamSlugSchema,
+        team_slug: teamSlugSchema.optional(),
       }),
       outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_team_credits,
       annotations: readOnlyTool,
@@ -288,7 +290,8 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
     async (input, extra) => {
       requirePermission(extra, options, 'credits.read');
       const api = createPresscartApiClient(extra, options);
-      const response = await api.get(teamRoute(input.team_slug, '/credits/total'));
+      const teamSlug = await resolveTeamSlug(api, input.team_slug, extra, options);
+      const response = await api.get(teamRoute(teamSlug, '/credits/total'));
       return jsonResult(sanitizeSensitiveFields(response));
     }
   );
@@ -366,9 +369,11 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
     {
       title: 'List Credit Transactions',
       description:
-        'List credit ledger transactions (credits, debits, refunds, promotional grants, and order spends with order_reference_number) for a Presscart team. Requires team_id (call list_teams first to get the team UUID). Supported sort_by values: created_at, amount, type. Use get_team_credits for the current available balance summary.',
+        'List credit ledger transactions (credits, debits, refunds, promotional grants, and order spends with order_reference_number) for a Presscart team. team_id is optional when the authenticated account has a single team (auto-resolved); if multiple teams exist, call list_teams first to get the team UUID. Supported sort_by values: created_at, amount, type. Use get_team_credits for the current available balance summary.',
       inputSchema: z.object({
-        team_id: uuidSchema.describe('Required team UUID from list_teams.'),
+        team_id: uuidSchema
+          .optional()
+          .describe('Optional team UUID from list_teams (auto-resolved for single-team accounts).'),
         ...paginationSchema,
         ...sortSchema,
         type: z
@@ -390,6 +395,7 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
     async (input, extra) => {
       requirePermission(extra, options, 'credits.read');
       const api = createPresscartApiClient(extra, options);
+      const teamId = await resolveTeamId(api, input.team_id, extra, options);
       const query = appendQueryFilters(
         {
           limit: input.limit,
@@ -404,7 +410,7 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
           entity_id: input.entity_id,
         }
       );
-      const response = await api.get(teamIdRoute(input.team_id, '/credits'), query);
+      const response = await api.get(teamIdRoute(teamId, '/credits'), query);
       return jsonResult(sanitizeSensitiveFields(response));
     }
   );
@@ -414,9 +420,9 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
     {
       title: 'Get Team Funding',
       description:
-        "Inspect a team's credit funding options: whether funding is enabled, min/max amounts, preset amounts, available credit packs with bonus/processing fee/total, first-funding match offer eligibility, processing purchases, and processing order holds. Read-only; funding purchases are completed in the Presscart web app. Call list_teams first if team_slug is unknown.",
+        "Inspect a team's credit funding options: whether funding is enabled, min/max amounts, preset amounts, available credit packs with bonus/processing fee/total, first-funding match offer eligibility, processing purchases, and processing order holds. Read-only; funding purchases are completed in the Presscart web app. team_slug is optional when the authenticated account has a single team (auto-resolved); call list_teams first if multiple teams exist.",
       inputSchema: z.object({
-        team_slug: teamSlugSchema,
+        team_slug: teamSlugSchema.optional(),
       }),
       outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_team_funding,
       annotations: readOnlyTool,
@@ -424,7 +430,8 @@ export function registerOrderTools(server: McpServer, options: ServerOptions) {
     async (input, extra) => {
       requirePermission(extra, options, 'credits.read');
       const api = createPresscartApiClient(extra, options);
-      const response = await api.get(teamRoute(input.team_slug, '/funding'));
+      const teamSlug = await resolveTeamSlug(api, input.team_slug, extra, options);
+      const response = await api.get(teamRoute(teamSlug, '/funding'));
       return jsonResult(sanitizeSensitiveFields(response));
     }
   );

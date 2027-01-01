@@ -226,6 +226,73 @@ test('list_profiles uses explicit team_id or falls back to bound session team_id
   );
 });
 
+test('list_profiles and get_team auto-resolve single-team OAuth sessions when team_id or team_slug is omitted', async () => {
+  await withStubbedFetch(
+    req => {
+      if (req.url.pathname === '/teams') {
+        return jsonResponse({
+          records: [{ id: ids.teamId, slug: 'viewengine', name: 'ViewEngine' }],
+          total_records: 1,
+        });
+      }
+      if (req.url.pathname === `/teams/${ids.teamId}/profiles`) {
+        return jsonResponse({ records: [{ id: ids.profileId, name: 'ViewEngine' }] });
+      }
+      if (req.url.pathname === '/teams/slug/viewengine') {
+        return jsonResponse({
+          id: ids.teamId,
+          slug: 'viewengine',
+          name: 'ViewEngine',
+          type: 'business',
+          billing_email: 'billing@viewengine.test',
+          contact_email: 'contact@viewengine.test',
+        });
+      }
+      throw new Error(`Unexpected path: ${req.url.pathname}`);
+    },
+    async calls => {
+      const oauthWithoutBoundTeam = {
+        authInfo: {
+          token: 'oauth-token',
+          extra: { source: 'mcp', oauth_grant_id: 'grant-1' },
+        },
+      };
+      const runtimeOptions = {
+        runtimeEnv: {
+          presscartApiUrl: 'https://api.presscart.test',
+          presscartApiTimeoutMs: 5_000,
+          mcpInternalAuthToken: 'internal-secret',
+        },
+      };
+      const profilesTool = getRegisteredTool(registerTeamTools, 'list_profiles', runtimeOptions);
+      const profilesResult = await profilesTool.handler(
+        profilesTool.config.inputSchema.parse({}),
+        oauthWithoutBoundTeam
+      );
+      assert.deepEqual(toolOutput(profilesResult), {
+        records: [{ id: ids.profileId, name: 'ViewEngine' }],
+      });
+
+      const teamTool = getRegisteredTool(registerTeamTools, 'get_team', runtimeOptions);
+      const teamResult = await teamTool.handler(
+        teamTool.config.inputSchema.parse({}),
+        oauthWithoutBoundTeam
+      );
+      assert.deepEqual(toolOutput(teamResult), {
+        name: 'ViewEngine',
+        type: 'business',
+        billing_email: 'billing@viewengine.test',
+        contact_email: 'contact@viewengine.test',
+      });
+
+      assert.deepEqual(
+        calls.map(c => c.url.pathname),
+        ['/teams', `/teams/${ids.teamId}/profiles`, '/teams', '/teams/slug/viewengine']
+      );
+    }
+  );
+});
+
 test('get_profile fetches full profile details, preserves customer_retention_strategy, and strips sensitive fields', async () => {
   await withStubbedFetch(
     () =>
