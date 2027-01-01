@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
   "name": "com.presscart/presscart",
-  "description": "Track free daily AI Visibility ($0/mo), browse 1,700+ vetted publications, and manage Presscart media placement campaigns, orders, and articles.",
+  "description": "Free daily AI visibility tracking, 1,700+ vetted outlets, and Presscart media placement orders.",
   "repository": {
     "url": "https://github.com/Presscart/presscart-mcp",
     "source": "github"
