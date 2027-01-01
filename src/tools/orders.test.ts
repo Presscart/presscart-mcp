@@ -1024,7 +1024,7 @@ test('list_credit_transactions routes with required team_id over OAuth, maps fil
     async calls => {
       const tool = getTool('list_credit_transactions');
       assert.equal(tool.config.annotations.readOnlyHint, true);
-      assert.match(tool.config.description, /Requires team_id/i);
+      assert.match(tool.config.description, /team_id/i);
       assert.match(tool.config.description, /list_teams/);
       assert.match(tool.config.description, /created_at, amount, type/);
 
@@ -1092,10 +1092,10 @@ test('list_credit_transactions routes with required team_id over OAuth, maps fil
   );
 });
 
-test('list_credit_transactions validates schema inputs and requires team_id', () => {
+test('list_credit_transactions validates schema inputs and allows omitted team_id for single-team auto-resolution', () => {
   const schema = getTool('list_credit_transactions').config.inputSchema;
-  assert.equal(schema.safeParse({}).success, false);
-  assert.equal(schema.safeParse({ type: 'CREDIT' }).success, false);
+  assert.equal(schema.safeParse({}).success, true);
+  assert.equal(schema.safeParse({ type: 'CREDIT' }).success, true);
   assert.equal(schema.safeParse({ team_id: 'not-a-uuid' }).success, false);
   assert.equal(schema.safeParse({ team_id: ids.teamId }).success, true);
   assert.equal(schema.safeParse({ team_id: ids.teamId, entity_id: 'not-a-uuid' }).success, false);
@@ -1105,6 +1105,61 @@ test('list_credit_transactions validates schema inputs and requires team_id', ()
   assert.equal(schema.safeParse({ team_id: ids.teamId, type: 'credit' }).success, false);
   assert.equal(schema.safeParse({ team_id: ids.teamId, reason: '   ' }).success, false);
   assert.equal(schema.safeParse({ team_id: ids.teamId, entity_type: '' }).success, false);
+});
+
+test('get_team_credits, get_team_funding, and list_credit_transactions auto-resolve single-team OAuth accounts when team identifier is omitted', async () => {
+  await withStubbedFetch(
+    req => {
+      if (req.url.pathname === '/teams') {
+        return jsonResponse({
+          records: [{ id: ids.teamId, slug: 'viewengine', name: 'ViewEngine' }],
+          total_records: 1,
+        });
+      }
+      if (req.url.pathname === '/teams/viewengine/credits/total') {
+        return jsonResponse({ balance: 1000, available: 1000, held: 0, spent: 0, net: 1000 });
+      }
+      if (req.url.pathname === '/teams/viewengine/funding') {
+        return jsonResponse({ funding_enabled: true, currency: 'USD', packs: [] });
+      }
+      if (req.url.pathname === `/teams/${ids.teamId}/credits`) {
+        return jsonResponse({
+          records: [],
+          total_records: 0,
+          total_pages: 0,
+          current_page: 1,
+          next_page: null,
+          previous_page: null,
+        });
+      }
+      throw new Error(`Unexpected path: ${req.url.pathname}`);
+    },
+    async calls => {
+      const creditsTool = getTool('get_team_credits');
+      const creditsRes = await creditsTool.handler(creditsTool.config.inputSchema.parse({}), oauthExtra());
+      assert.equal(toolOutput(creditsRes).available, 1000);
+
+      const fundingTool = getTool('get_team_funding');
+      const fundingRes = await fundingTool.handler(fundingTool.config.inputSchema.parse({}), oauthExtra());
+      assert.equal(toolOutput(fundingRes).funding_enabled, true);
+
+      const txTool = getTool('list_credit_transactions');
+      const txRes = await txTool.handler(txTool.config.inputSchema.parse({ type: 'DEBIT' }), oauthExtra());
+      assert.deepEqual(toolOutput(txRes).records, []);
+
+      assert.deepEqual(
+        calls.map(c => c.url.pathname),
+        [
+          '/teams',
+          '/teams/viewengine/credits/total',
+          '/teams',
+          '/teams/viewengine/funding',
+          '/teams',
+          `/teams/${ids.teamId}/credits`,
+        ]
+      );
+    }
+  );
 });
 
 test('get_team_funding fetches team funding options over OAuth and strips sensitive fields', async () => {

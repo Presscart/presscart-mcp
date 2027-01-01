@@ -9,7 +9,8 @@ import { teamBySlugRoute, teamRoute } from '../utils/team-routes.js';
 import {
   createPresscartApiClient,
   requirePermission,
-  requireTeamId,
+  resolveTeamId,
+  resolveTeamSlug,
   type ServerOptions,
 } from '../utils/tool-context.js';
 import { jsonResult } from '../utils/tool-result.js';
@@ -70,7 +71,7 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
     async (input, extra) => {
       requirePermission(extra, options, 'agreements.read');
       const api = createPresscartApiClient(extra, options);
-      const teamId = input.team_id ?? requireTeamId(extra, options);
+      const teamId = await resolveTeamId(api, input.team_id, extra, options);
       const rawResponse = await api.get<unknown>(`/agreements/${PUBLISHER_AGREEMENT_KEY}`, {
         team_id: teamId,
       });
@@ -94,9 +95,9 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
     {
       title: 'Get Publisher Onboarding Status',
       description:
-        "Inspect a publisher team's complete onboarding status in one call: publisher flag, application status, publisher agreement acceptance (status: accepted/unsigned/unknown, with is_accepted=null when unchecked and agreement_page_url if unsigned), outlet counts by status, pending outlet cap, any incomplete_checks, and the concrete next_step. Use this before guiding a publisher through onboarding or checking why outlets are not live yet. Use list_teams first if team_slug is unknown.",
+        "Inspect a publisher team's complete onboarding status in one call: publisher flag, application status, publisher agreement acceptance (status: accepted/unsigned/unknown, with is_accepted=null when unchecked and agreement_page_url if unsigned), outlet counts by status, pending outlet cap, any incomplete_checks, and the concrete next_step. Use this before guiding a publisher through onboarding or checking why outlets are not live yet. team_slug is optional when the account has a single team (auto-resolved); use list_teams first if multiple teams exist.",
       inputSchema: z.object({
-        team_slug: teamSlugSchema,
+        team_slug: teamSlugSchema.optional(),
       }),
       outputSchema: CANONICAL_TOOL_OUTPUT_SCHEMAS.get_publisher_onboarding_status,
       annotations: readOnlyTool,
@@ -104,7 +105,8 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
     async (input, extra) => {
       requirePermission(extra, options, 'teams.read');
       const api = createPresscartApiClient(extra, options);
-      const team = await api.get<unknown>(teamBySlugRoute(input.team_slug));
+      const requestedTeamSlug = await resolveTeamSlug(api, input.team_slug, extra, options);
+      const team = await api.get<unknown>(teamBySlugRoute(requestedTeamSlug));
       const teamRecord = isRecord(team) ? team : {};
 
       const teamId =
@@ -114,7 +116,7 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
       const slug =
         typeof teamRecord.slug === 'string' && teamRecord.slug.trim().length > 0
           ? teamRecord.slug.trim()
-          : input.team_slug;
+          : requestedTeamSlug;
       const name = typeof teamRecord.name === 'string' ? teamRecord.name : null;
       const isPublisher = teamRecord.is_publisher === true;
       const appliedAt = parseOptionalIsoTimestamp(teamRecord.applied_at);
@@ -138,7 +140,7 @@ export function registerAgreementTools(server: McpServer, options: ServerOptions
             })
           : Promise.resolve(null),
         isPublisher
-          ? api.get<unknown>(teamRoute(input.team_slug, '/outlets/stats'))
+          ? api.get<unknown>(teamRoute(requestedTeamSlug, '/outlets/stats'))
           : Promise.resolve(null),
       ]);
 
