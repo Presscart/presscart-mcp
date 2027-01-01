@@ -1,3 +1,10 @@
+## [1.12.2](https://github.com/Presscart/presscart-mcp/compare/v1.12.1...v1.12.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* **mcp:** auto-resolve single-team accounts when team_id or team_slug is omitted ([#67](https://github.com/Presscart/presscart-mcp/issues/67)) ([7e65550](https://github.com/Presscart/presscart-mcp/commit/7e6555009f57ecbeed207bc671b7bcb1c709708a))
+
 ## [1.12.1](https://github.com/Presscart/presscart-mcp/compare/v1.12.0...v1.12.1) (2027-01-01)
 
 
